@@ -137,4 +137,3 @@ fn malformed_secondary_prefix_and_truncated_escape_bitstreams_fail() {
     assert_eq!(trunc_after_char.len(), 2);
     assert_eq!(Reader::new(&trunc_after_char).item_code_huffman_extended("code").unwrap_err().kind, ErrorKind::Eof);
 }
-

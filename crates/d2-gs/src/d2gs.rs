@@ -1128,6 +1128,12 @@ pub enum WorldEvent {
         id: u16,
         raw: u32,
     },
+    /// 0x20 under [`d2_tables::DataProfile::D2r34Extended`]: another unit's stat with a 2-byte stat id.
+    WideUnitStat {
+        unit_id: u32,
+        stat: u16,
+        value: i32,
+    },
     /// A local player XP gain (0x1A / 0x1B), relative to the last confirmed total.
     ExperienceGain(u32),
     /// Server messages 0x4C / 0x4D / 0x99 / 0x9A casts and 0x0C / 0x0D / 0x0E / 0x10 / 0x11 hits, object states,
@@ -1147,6 +1153,17 @@ pub enum WorldEvent {
     Other(u8),
 }
 
+impl WorldEvent {
+    /// The stat and value of a local stat update (0x1D..0x1F, or the 0x1C XP total), whichever stat id width carried it.
+    pub fn attribute(&self) -> Option<(u16, u32)> {
+        match *self {
+            Self::Attribute { id, raw } => Some((u16::from(id), raw)),
+            Self::WideAttribute { id, raw } => Some((id, raw)),
+            _ => None,
+        }
+    }
+}
+
 /// One server world frame from the front of `data` (classic 1.14d, uncompressed).
 ///
 /// The frame is sized first. A fixed-width opcode (`d2gs_s2c_lengths::fixed_len`, 128 ids) gives its
@@ -1162,7 +1179,7 @@ pub fn decode_world(data: &[u8]) -> io::Result<Option<(WorldEvent, usize)>> {
 
 /// [`decode_world`] for a data profile. Under [`d2_tables::DataProfile::D2r34Extended`] the stat messages carry a
 /// 2-byte stat id: 0x1D / 0x1E / 0x1F are 4 / 5 / 7 bytes and decode to [`WorldEvent::WideAttribute`], 0x20 is 11
-/// bytes (consumed as `Other`), and the 0x3E item stat has a 10-bit stat id. Legacy and vanilla profiles behave
+/// bytes (decoded to [`WorldEvent::WideUnitStat`]), and the 0x3E item stat has a 10-bit stat id. Legacy and vanilla profiles behave
 /// exactly as [`decode_world`].
 #[cfg(feature = "client")]
 pub fn decode_world_for_profile(data: &[u8], profile: d2_tables::DataProfile) -> io::Result<Option<(WorldEvent, usize)>> {
@@ -1214,7 +1231,7 @@ pub fn decode_world_typed(data: &[u8]) -> io::Result<Option<(WorldEvent, usize)>
 }
 
 /// [`decode_world_typed`] for a data profile (see [`decode_world_for_profile`]). The 1.14d catalogue has no
-/// extended 0x20, so under [`d2_tables::DataProfile::D2r34Extended`] that frame stays `Other` at 11 bytes.
+/// extended 0x20, so under [`d2_tables::DataProfile::D2r34Extended`] a malformed 0x1D..0x20 frame stays `Other`.
 #[cfg(feature = "client")]
 pub fn decode_world_typed_for_profile(data: &[u8], profile: d2_tables::DataProfile) -> io::Result<Option<(WorldEvent, usize)>> {
     use crate::d2gs_messages::{s2c_frame_len_for_profile, FrameLen, ServerMessage};
@@ -1308,6 +1325,18 @@ fn decode_world_frame(
             _ => return Ok(None),
         };
         return Ok(Some((event, len)));
+    }
+    if opcode == 0x20 && profile.is_extended() {
+        let Some(&[_, a, b, c, d, lo, hi, v0, v1, v2, v3]) = data.first_chunk::<11>() else { return Ok(None) };
+        let stat = u16::from_le_bytes([lo, hi]);
+        if stat > profile.max_stat_id() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("D2GS wide unit stat id {stat} exceeds profile maximum {}", profile.max_stat_id()),
+            ));
+        }
+        let event = WorldEvent::WideUnitStat { unit_id: u32::from_le_bytes([a, b, c, d]), stat, value: i32::from_le_bytes([v0, v1, v2, v3]) };
+        return Ok(Some((event, 11)));
     }
     if crate::skill_packets::is_skill_opcode(opcode) {
         use crate::skill_packets::{Parsed, SkillPacket};
@@ -2961,12 +2990,20 @@ mod wide_stat_tests {
             let [lo, hi] = stat.to_le_bytes();
             let frame = [0x20, 1, 2, 3, 4, lo, hi, 0x10, 0, 0, 0];
             let stream = [frame.as_slice(), &[0x04]].concat();
-            let expected = Some((WorldEvent::Other(0x20), 11));
+            let expected = Some((WorldEvent::WideUnitStat { unit_id: 0x0403_0201, stat, value: 0x10 }, 11));
             assert_eq!(decode_world_for_profile(&stream, D2r34Extended).unwrap(), expected);
             assert_eq!(decode_world_typed_for_profile(&stream, D2r34Extended).unwrap(), expected);
             assert_eq!(decode_world_typed_for_profile(&frame[..10], D2r34Extended).unwrap(), None);
             assert_eq!(decode_world_for_profile(&stream[11..], D2r34Extended).unwrap(), Some((WorldEvent::LoadComplete, 1)));
         }
+    }
+
+    #[test]
+    fn extended_unit_stat_rejects_stat_ids_above_profile_maximum() {
+        let frame = [0x20, 1, 2, 3, 4, 0xFF, 0x03, 0x10, 0, 0, 0];
+        let expected = Some((WorldEvent::Other(0x20), 11));
+        assert_eq!(decode_world_for_profile(&frame, D2r34Extended).unwrap(), expected);
+        assert_eq!(decode_world_typed_for_profile(&frame, D2r34Extended).unwrap(), expected);
     }
 
     #[test]
