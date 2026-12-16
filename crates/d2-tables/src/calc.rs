@@ -191,6 +191,8 @@ impl CalcKind {
         let stat = || {
             if let Some(index) = r.stat_index(name) {
                 Operand::found(index, true)
+            } else if name.eq_ignore_ascii_case(b"accr") {
+                Operand::found(0, false)
             } else if name.eq_ignore_ascii_case(b"base") {
                 Operand::found(1, false)
             } else if name.eq_ignore_ascii_case(b"mod") {
@@ -1336,5 +1338,22 @@ mod tests {
         assert_eq!(r.stat_index(b"maxhp"), Some(7));
         assert_eq!(r.skill_index(b"beta"), None);
         assert!(!r.has_skills_columns() && r.skills_column_index(b"x").is_none() && !r.uses_d2r_schema());
+    }
+
+    #[test]
+    fn stat_accr_selector_compiles_strictly_to_part_zero() {
+        // Real itemstatcost.txt has no stat named "accr"; .accr is the accrued (part 0) selector.
+        let r = MapResolver::default().stat("strength", 0);
+        let strict = compile_strict(b"stat('strength'.accr)", CalcKind::Skills, &r).expect("accr compiles strictly");
+        let lenient = compile(b"stat('strength'.accr)", CalcKind::Skills, &r).expect("accr compiles leniently");
+        assert_eq!(strict, lenient);
+        let mut u = Unit::with_frame(1, 4);
+        u.stats.insert(0, 77);
+        assert_eq!(eval_formula_str("stat('strength'.accr)", &r, &mut u).unwrap(), 77);
+        assert_eq!(eval_formula_str("stat('strength'.base)", &r, &mut u).unwrap(), 77);
+        assert_eq!(
+            compile_strict(b"stat('strength'.bogus)", CalcKind::Skills, &r),
+            Err(CalcError::UnknownSymbol("bogus".into()))
+        );
     }
 }
