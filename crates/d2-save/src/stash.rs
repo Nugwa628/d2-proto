@@ -1,9 +1,11 @@
-//! Version 105 shared stash. A file is a concatenation of independently
-//! length-prefixed sections. Keep section order, flags and padding intact.
-//! Tab edits never rewrite the Chronicle and discoveries never rewrite item records.
+//! Shared stash codec: vanilla version 105 ([`Stash`]) and extended profile ([`ExtendedStash`]).
+//! A file is a concatenation of independently length-prefixed sections. Keep section order, flags
+//! and padding intact. Tab edits never rewrite the Chronicle and discoveries never rewrite item records.
 
 mod chronicle;
+mod extended;
 pub use chronicle::{ChronicleEntry, ChronicleKind};
+pub use extended::{ExtendedSection, ExtendedStash};
 
 use std::io::{self, Error, ErrorKind};
 use d2_bits::{Reader, Writer};
@@ -16,9 +18,21 @@ pub const SHARED_PAGES: usize = 5;
 pub const SECTION_COUNT: usize = SHARED_PAGES + 2;
 pub const GOLD_LIMIT: u32 = 2_500_000;
 pub const MATERIAL_LIMIT: u8 = 99;
-const REGULAR: u8 = 0;
-const ADVANCED: u8 = 1;
-const CHRONICLE: u8 = 2;
+pub const VANILLA_STASH_FORMAT: u32 = 2;
+pub const VANILLA_STASH_VERSION: u32 = 105;
+pub const EXTENDED_STASH_FORMAT: u32 = 2;
+pub const EXTENDED_STASH_VERSION: u32 = crate::d2r::EXTENDED_VERSION;
+pub const TAB_KIND_REGULAR: u8 = 0;
+pub const TAB_KIND_ADVANCED: u8 = 1;
+pub const TAB_KIND_CHRONICLE: u8 = 2;
+pub const TAB_KIND_EXTENDED_GRID: u8 = 3;
+pub const TAB_KIND_EXTENDED_ADVANCED: u8 = 4;
+pub const EXTENDED_GRID_WIDTH: u8 = crate::d2r::EXTENDED_CUSTOM_GRID_WIDTH;
+pub const EXTENDED_GRID_HEIGHT: u8 = crate::d2r::EXTENDED_CUSTOM_GRID_HEIGHT;
+pub const EXTENDED_GRID_MAX_ITEMS: usize = (EXTENDED_GRID_WIDTH as usize) * (EXTENDED_GRID_HEIGHT as usize);
+const REGULAR: u8 = TAB_KIND_REGULAR;
+const ADVANCED: u8 = TAB_KIND_ADVANCED;
+const CHRONICLE: u8 = TAB_KIND_CHRONICLE;
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::new(ErrorKind::InvalidData, message.to_string())
@@ -48,17 +62,52 @@ pub struct Entry {
     pub count: u32,
 }
 
-fn header(kind: u8) -> Header {
-    Header { kind, reserved: vec![0; 3], extra: vec![0; 36], ..Header::default() }
+pub(super) fn header_with(format: u32, version: u32, kind: u8) -> Header {
+    Header { format, version, kind, reserved: vec![0; 3], extra: vec![0; 36], ..Header::default() }
 }
 
-/// Return the exact file slices used by the native transfer. A length in
+pub(super) fn check_header_version(h: &Header, extended: bool) -> io::Result<()> {
+    if extended {
+        if h.version == VANILLA_STASH_VERSION {
+            return Err(invalid(
+                "raw retail/unimported stash (version 105); convert it with d2r_extended_save_import first",
+            ));
+        }
+        if h.format != EXTENDED_STASH_FORMAT || h.version != EXTENDED_STASH_VERSION {
+            return Err(invalid(format!(
+                "expected extended shared stash format {EXTENDED_STASH_FORMAT} version {EXTENDED_STASH_VERSION:#x}, got {} {:#x}",
+                h.format, h.version
+            )));
+        }
+    } else {
+        if h.version == EXTENDED_STASH_VERSION {
+            return Err(invalid("extended shared stash format; vanilla readers cannot open it"));
+        }
+        if h.format != VANILLA_STASH_FORMAT || h.version != VANILLA_STASH_VERSION {
+            return Err(invalid(format!(
+                "expected vanilla shared stash format {VANILLA_STASH_FORMAT} version {VANILLA_STASH_VERSION}, got {} {}",
+                h.format, h.version
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Return the exact file slices used by the native vanilla transfer. A length in
 /// the header includes that header. Never search item bytes for the next magic.
-pub fn sections(mut bytes: &[u8]) -> io::Result<[&[u8]; SECTION_COUNT]> {
+pub fn sections(bytes: &[u8]) -> io::Result<[&[u8]; SECTION_COUNT]> {
+    sections_fixed(bytes, false)
+}
+
+fn sections_fixed(mut bytes: &[u8], extended: bool) -> io::Result<[&[u8]; SECTION_COUNT]> {
     let mut files = [&[][..]; SECTION_COUNT];
     let mut counts = [0; 3];
     for file in &mut files {
         let h = Header::read(&mut Reader::new(bytes), &Params {}).map_err(invalid)?;
+        check_header_version(&h, extended)?;
+        if h.kind > CHRONICLE {
+            return Err(invalid("extended stash tab kind requires ExtendedStash"));
+        }
         let (part, rest) = bytes.split_at_checked(usize::from(h.length))
             .ok_or_else(|| invalid("truncated stash section"))?;
         counts[usize::from(h.kind)] += 1;
@@ -119,8 +168,8 @@ pub fn set_stack_count(item: &mut D2rItem, count: Option<u8>) -> io::Result<()> 
     Ok(())
 }
 
-fn read_record(reader: &mut Reader<'_>, tables: &dyn SaveTables, socket: bool) -> io::Result<Record> {
-    let item = D2rItem::read(reader, &ItemParams { version: 105 }, tables).map_err(invalid)?;
+fn read_record(reader: &mut Reader<'_>, tables: &dyn SaveTables, item_version: u32, socket: bool) -> io::Result<Record> {
+    let item = D2rItem::read(reader, &ItemParams { version: i64::from(item_version) }, tables).map_err(invalid)?;
     let count = item.complete.as_ref().map_or(0, |b| b.rest.n_socketed);
     if socket && (count != 0 || item.mode != 6) {
         return Err(invalid("invalid or nested socket filler"));
@@ -131,12 +180,27 @@ fn read_record(reader: &mut Reader<'_>, tables: &dyn SaveTables, socket: bool) -
     }
     let mut socketed = Vec::new();
     for _ in 0..count {
-        socketed.push(read_record(reader, tables, true)?);
+        socketed.push(read_record(reader, tables, item_version, true)?);
     }
     Ok(Record { item, socketed })
 }
 
 impl Tab {
+    /// Creates an empty extended stash tab with the specified kind (`TAB_KIND_*`).
+    pub fn empty_extended(kind: u8) -> Self {
+        Self { header: header_with(EXTENDED_STASH_FORMAT, EXTENDED_STASH_VERSION, kind), gold: 0, items: Vec::new() }
+    }
+
+    pub(crate) fn from_parts(gold: u32, items: Vec<Record>, mut header: Header) -> Self {
+        header.gold = 0;
+        header.length = 0;
+        Self { gold, items, header }
+    }
+
+    pub fn kind(&self) -> u8 {
+        self.header.kind
+    }
+
     pub fn withdraw_only(&self) -> bool {
         self.header.withdraw_only != 0
     }
@@ -156,7 +220,7 @@ impl Tab {
         }).collect()
     }
 
-    fn parse(section: D2rStash, tables: &dyn SaveTables) -> io::Result<Self> {
+    pub(super) fn parse(section: D2rStash, tables: &dyn SaveTables, item_version: u32) -> io::Result<Self> {
         let mut h = section.header;
         let gold = std::mem::take(&mut h.gold);
         h.length = 0;
@@ -164,9 +228,14 @@ impl Tab {
         let mut reader = Reader::new(&section.trailing);
         let count = section.items.ok_or_else(|| invalid("missing stash list"))?.count;
         for _ in 0..count {
-            let record = read_record(&mut reader, tables, false)?;
+            let record = read_record(&mut reader, tables, item_version, false)?;
             let pos = record.item.stored.as_ref().ok_or_else(|| invalid("missing stored position"))?;
-            if record.item.mode != 0 || (h.kind == REGULAR && (pos.x >= 10 || pos.y >= 10)) {
+            let bad_pos = match h.kind {
+                TAB_KIND_REGULAR => pos.x >= 10 || pos.y >= 10,
+                TAB_KIND_EXTENDED_GRID => pos.x >= EXTENDED_GRID_WIDTH || pos.y >= EXTENDED_GRID_HEIGHT,
+                _ => false,
+            };
+            if record.item.mode != 0 || bad_pos {
                 return Err(invalid("invalid stash item position"));
             }
             stack_count(&record.item)?;
@@ -178,7 +247,7 @@ impl Tab {
         Ok(Self { gold, items, header: h })
     }
 
-    fn write(&self, out: &mut Vec<u8>, tables: Option<&dyn SaveTables>) -> io::Result<()> {
+    pub(super) fn write(&self, out: &mut Vec<u8>, tables: Option<&dyn SaveTables>) -> io::Result<()> {
         let count = u16::try_from(self.items.len()).map_err(invalid)?;
         let mut writer = Writer::default();
         for r in &self.items {
@@ -197,11 +266,20 @@ impl Tab {
 }
 
 impl Stash {
-    /// A new non-seasonal stash, with an empty Chronicle and deterministic padding.
+    /// A new non-seasonal vanilla stash, with an empty Chronicle and deterministic padding.
     pub fn empty() -> Self {
-        let tab = |kind| Tab { header: header(kind), gold: 0, items: Vec::new() };
+        Self::empty_with(VANILLA_STASH_FORMAT, VANILLA_STASH_VERSION)
+    }
+
+    /// A new non-seasonal extended stash with the fixed 5+1+1 layout and extended version header.
+    pub fn empty_extended() -> Self {
+        Self::empty_with(EXTENDED_STASH_FORMAT, EXTENDED_STASH_VERSION)
+    }
+
+    fn empty_with(format: u32, version: u32) -> Self {
+        let tab = |kind| Tab { header: header_with(format, version, kind), gold: 0, items: Vec::new() };
         let chronicle = D2rStash {
-            header: Header { length: 148, ..header(CHRONICLE) },
+            header: Header { length: 148, ..header_with(format, version, CHRONICLE) },
             items: None,
             chronicle: Some(Chronicle { reserved: vec![0; 8], ..Chronicle::default() }),
             trailing: vec![0; 64],
@@ -222,14 +300,16 @@ impl Stash {
     }
 
     pub fn parse_native(bytes: &[u8], tables: &dyn SaveTables) -> io::Result<Self> {
-        let mut stash = Self::empty();
+        let extended = tables.data_profile().is_extended();
+        let item_version = if extended { EXTENDED_STASH_VERSION } else { VANILLA_STASH_VERSION };
+        let mut stash = if extended { Self::empty_extended() } else { Self::empty() };
         let mut pages = stash.pages.iter_mut();
-        for (i, part) in sections(bytes)?.into_iter().enumerate() {
+        for (i, part) in sections_fixed(bytes, extended)?.into_iter().enumerate() {
             let section = D2rStash::decode(part).map_err(invalid)?;
             stash.order[i] = section.header.kind;
             match section.header.kind {
-                REGULAR => *pages.next().ok_or_else(|| invalid("extra stash page"))? = Tab::parse(section, tables)?,
-                ADVANCED => stash.materials = Tab::parse(section, tables)?,
+                REGULAR => *pages.next().ok_or_else(|| invalid("extra stash page"))? = Tab::parse(section, tables, item_version)?,
+                ADVANCED => stash.materials = Tab::parse(section, tables, item_version)?,
                 CHRONICLE => stash.chronicle = part.to_vec(),
                 _ => return Err(invalid("unknown stash section")),
             }
@@ -252,6 +332,12 @@ impl Stash {
     }
 
     pub fn encode_native(&self, tables: &dyn SaveTables) -> io::Result<Vec<u8>> {
+        let extended = tables.data_profile().is_extended();
+        for tab in self.pages.iter().chain([&self.materials]) {
+            check_header_version(&tab.header, extended)?;
+        }
+        let ch = Header::read(&mut Reader::new(&self.chronicle), &Params {}).map_err(invalid)?;
+        check_header_version(&ch, extended)?;
         let out = self.write(Some(tables))?;
         if &Self::parse_native(&out, tables)? != self {
             return Err(invalid("stash fields changed during encoding"));

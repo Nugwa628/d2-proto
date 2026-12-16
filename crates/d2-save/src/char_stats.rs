@@ -1,11 +1,12 @@
-//! The "gf" character stats of a v96 save through the generated layout (`spec/save/char_stats.toml`) and the
-//! installed tables ([`SaveTables`]: the `CSvBits` and `CSvParam` columns of itemstatcost.txt).
+//! The "gf" character stats of a save through the generated layout (`spec/save/char_stats.toml`) and the
+//! installed tables ([`SaveTables`]: the `CSvBits` and `CSvParam` columns of itemstatcost.txt, plus the
+//! active profile's stat-id bit width and terminator).
 
 pub use crate::layout::char_stats::{CharStat, CharStats};
 pub use d2_bits::{Error, ErrorKind, Reader, Writer};
 pub use d2_tables::{BaseColumns, SaveTables, StatColumns};
 
-/// Reads the "gf" character stats of a v96 save (from the "gf" marker to the byte after stat id 511).
+/// Reads the "gf" character stats of a save (from the "gf" marker to the byte after the profile stat terminator).
 pub fn read_char_stats(r: &mut Reader, t: &impl SaveTables) -> Result<CharStats, Error> {
     CharStats::read(r, &crate::layout::char_stats::Params {}, t)
 }

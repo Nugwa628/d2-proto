@@ -417,7 +417,7 @@ impl DemonSection {
     }
 }
 
-/// A demon: the length of its stat list, a 90-byte monster record and the stat list ("gf", 9-bit ids, `CSvParam`-bit params and 32-bit values), kept as bytes.
+/// A demon: the length of its stat list, a 90-byte monster record and the stat list ("gf", profile-width stat ids, `CSvParam`-bit params and 32-bit values), kept as bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Demon {
     pub stats_size: u16,

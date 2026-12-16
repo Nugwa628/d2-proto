@@ -881,6 +881,10 @@ impl Gen<'_> {
                     _ => read,
                 }
             }
+            Kind::Huffman if self.s.tables => format!(
+                "(if t.data_profile().is_extended() {{ {rv}.item_code_huffman_extended(\"{}\")? }} else {{ {rv}.item_code_huffman(\"{}\")? }}) as u32",
+                a.id, a.id
+            ),
             Kind::Huffman => format!("{rv}.item_code_huffman(\"{}\")? as u32", a.id),
             Kind::Bytes => format!("{rv}.rest()"),
             Kind::Strz { .. } => unreachable!("handled by the caller"),
@@ -1169,7 +1173,10 @@ impl Gen<'_> {
                     format!("w.bits({val}, ({width}) as u32);")
                 }
             }
-            Kind::Huffman if self.s.tables => format!("w.item_code_huffman(u64::from(*{v}), \"{}\")?;", a.id),
+            Kind::Huffman if self.s.tables => format!(
+                "if t.data_profile().is_extended() {{ w.item_code_huffman_extended(u64::from(*{v}), \"{}\")?; }} else {{ w.item_code_huffman(u64::from(*{v}), \"{}\")?; }}",
+                a.id, a.id
+            ),
             Kind::Huffman => return Err(format!("{}: {}: item_code_huffman needs a fallible writer (meta.tables)", self.s.id, a.id)),
             Kind::Bytes => format!("w.bytes({v});"),
             Kind::Strz { term, .. } => format!("w.bytes({v}); w.byte({term});"),
@@ -1423,6 +1430,7 @@ fn tables_member(g: &Gen, member: &str) -> Result<(String, Ty), String> {
     match member {
         "stat_id_bits" => Ok(("i64::from(t.stat_id_bits())".into(), Ty::Int)),
         "stat_id_terminator" => Ok(("i64::from(t.stat_id_terminator())".into(), Ty::Int)),
+        "is_extended" => Ok(("t.data_profile().is_extended()".into(), Ty::Bool)),
         _ => Err(format!("{}: unknown _tables.{member}", g.s.id)),
     }
 }

@@ -866,7 +866,7 @@ impl CompactCoded {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.item_code_huffman("code")? as u32;
+                    let e = (if t.data_profile().is_extended() { r.item_code_huffman_extended("code")? } else { r.item_code_huffman("code")? }) as u32;
                     v_code = e;
                 }
                 Ok(())
@@ -903,7 +903,7 @@ impl CompactCoded {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.item_code_huffman(u64::from(*&self.code), "code")?;
+        if t.data_profile().is_extended() { w.item_code_huffman_extended(u64::from(*&self.code), "code")?; } else { w.item_code_huffman(u64::from(*&self.code), "code")?; }
         if let Some(x) = &self.gold {
             (x).write(w, t)?;
         }
@@ -938,7 +938,7 @@ impl CompleteBody {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.item_code_huffman("code")? as u32;
+                    let e = (if t.data_profile().is_extended() { r.item_code_huffman_extended("code")? } else { r.item_code_huffman("code")? }) as u32;
                     v_code = e;
                 }
                 Ok(())
@@ -964,7 +964,7 @@ impl CompleteBody {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.item_code_huffman(u64::from(*&self.code), "code")?;
+        if t.data_profile().is_extended() { w.item_code_huffman_extended(u64::from(*&self.code), "code")?; } else { w.item_code_huffman(u64::from(*&self.code), "code")?; }
         (&self.rest).write(w, t)?;
         Ok(())
     }
@@ -1201,7 +1201,7 @@ impl CompleteRest {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 if v_has_auto_affix {
-                    let e = r.bits(11)? as u16;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "auto_affix")?)? as u16;
                     v_auto_affix = Some(e);
                 }
                 Ok(())
@@ -1400,7 +1400,7 @@ impl CompleteRest {
         }
         w.bits(u64::from(*&self.has_auto_affix), 1);
         if let Some(x) = &self.auto_affix {
-            w.bits(u64::from(*x), 11);
+            w.bits_checked(u64::from(*x), bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "auto_affix")?, "auto_affix")?;
         }
         (&self.quality_data).write(w, t)?;
         if let Some(x) = &self.runeword {
@@ -1849,7 +1849,7 @@ impl CharmAffix {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(11)? as u16;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "affix")?)? as u16;
                     v_affix = e;
                 }
                 Ok(())
@@ -1864,7 +1864,7 @@ impl CharmAffix {
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
         w.bits(u64::from(*&self.prefix), 1);
-        w.bits(u64::from(*&self.affix), 11);
+        w.bits_checked(u64::from(*&self.affix), bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "affix")?, "affix")?;
         Ok(())
     }
 }
@@ -1892,7 +1892,7 @@ impl Magic {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(11)? as u16;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "prefix")?)? as u16;
                     v_prefix = e;
                 }
                 Ok(())
@@ -1903,7 +1903,7 @@ impl Magic {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(11)? as u16;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "suffix")?)? as u16;
                     v_suffix = e;
                 }
                 Ok(())
@@ -1917,15 +1917,15 @@ impl Magic {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.bits(u64::from(*&self.prefix), 11);
-        w.bits(u64::from(*&self.suffix), 11);
+        w.bits_checked(u64::from(*&self.prefix), bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "prefix")?, "prefix")?;
+        w.bits_checked(u64::from(*&self.suffix), bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "suffix")?, "suffix")?;
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QualityRow {
-    /// uniqueitems / setitems row (4095: none).
+    /// uniqueitems / setitems row (4095: none in vanilla).
     pub row: u16,
 }
 
@@ -1945,7 +1945,7 @@ impl QualityRow {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(12)? as u16;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 12i64 }), "row")?)? as u16;
                     v_row = e;
                 }
                 Ok(())
@@ -1959,16 +1959,16 @@ impl QualityRow {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.bits(u64::from(*&self.row), 12);
+        w.bits_checked(u64::from(*&self.row), bit_width((if t.data_profile().is_extended() { 16i64 } else { 12i64 }), "row")?, "row")?;
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rare {
-    pub name1: u8,
-    pub name2: u8,
-    /// Prefix, suffix, prefix, suffix, prefix, suffix.
+    pub name1: u16,
+    pub name2: u16,
+    /// Alternating prefix and suffix slots (6 in vanilla, 8 in extended).
     pub affixes: Vec<RareSlot>,
 }
 
@@ -1983,14 +1983,14 @@ impl Rare {
     /// [`Self::read`] that keeps what it read up to an error, and where it stopped ([`Stop`]).
     #[allow(unused_variables, unused_mut, clippy::all)]
     pub fn read_partial(r: &mut Reader, p: &Params, t: &dyn SaveTables) -> (Self, Option<Stop>) {
-        let mut v_name1: u8 = Default::default();
-        let mut v_name2: u8 = Default::default();
+        let mut v_name1: u16 = Default::default();
+        let mut v_name2: u16 = Default::default();
         let mut v_affixes: Vec<RareSlot> = Default::default();
         let stop: Option<Stop> = 'read: {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(8)? as u8;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name1")?)? as u16;
                     v_name1 = e;
                 }
                 Ok(())
@@ -2001,7 +2001,7 @@ impl Rare {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(8)? as u8;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name2")?)? as u16;
                     v_name2 = e;
                 }
                 Ok(())
@@ -2013,7 +2013,7 @@ impl Rare {
             let res = (|| -> Result<(), Stop> {
                 {
                     let items = &mut v_affixes;
-                    for _ in 0..6i64 {
+                    for _ in 0..(if t.data_profile().is_extended() { 8i64 } else { 6i64 }) {
                         let (e, s) = RareSlot::read_partial(r, p, t);
                         items.push(e);
                         if let Some(s) = s { return Err(s); }
@@ -2030,8 +2030,8 @@ impl Rare {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.bits(u64::from(*&self.name1), 8);
-        w.bits(u64::from(*&self.name2), 8);
+        w.bits_checked(u64::from(*&self.name1), bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name1")?, "name1")?;
+        w.bits_checked(u64::from(*&self.name2), bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name2")?, "name2")?;
         for e in (&self.affixes).iter() {
             (e).write(w, t)?;
         }
@@ -2073,7 +2073,7 @@ impl RareSlot {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 if v_present {
-                    let e = r.bits(11)? as u16;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "affix")?)? as u16;
                     v_affix = Some(e);
                 }
                 Ok(())
@@ -2089,7 +2089,7 @@ impl RareSlot {
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
         w.bits(u64::from(*&self.present), 1);
         if let Some(x) = &self.affix {
-            w.bits(u64::from(*x), 11);
+            w.bits_checked(u64::from(*x), bit_width((if t.data_profile().is_extended() { 16i64 } else { 11i64 }), "affix")?, "affix")?;
         }
         Ok(())
     }
@@ -2097,8 +2097,8 @@ impl RareSlot {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tempered {
-    pub name1: u8,
-    pub name2: u8,
+    pub name1: u16,
+    pub name2: u16,
 }
 
 impl Tempered {
@@ -2112,13 +2112,13 @@ impl Tempered {
     /// [`Self::read`] that keeps what it read up to an error, and where it stopped ([`Stop`]).
     #[allow(unused_variables, unused_mut, clippy::all)]
     pub fn read_partial(r: &mut Reader, p: &Params, t: &dyn SaveTables) -> (Self, Option<Stop>) {
-        let mut v_name1: u8 = Default::default();
-        let mut v_name2: u8 = Default::default();
+        let mut v_name1: u16 = Default::default();
+        let mut v_name2: u16 = Default::default();
         let stop: Option<Stop> = 'read: {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(8)? as u8;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name1")?)? as u16;
                     v_name1 = e;
                 }
                 Ok(())
@@ -2129,7 +2129,7 @@ impl Tempered {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(8)? as u8;
+                    let e = r.bits(bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name2")?)? as u16;
                     v_name2 = e;
                 }
                 Ok(())
@@ -2143,8 +2143,8 @@ impl Tempered {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.bits(u64::from(*&self.name1), 8);
-        w.bits(u64::from(*&self.name2), 8);
+        w.bits_checked(u64::from(*&self.name1), bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name1")?, "name1")?;
+        w.bits_checked(u64::from(*&self.name2), bit_width((if t.data_profile().is_extended() { 16i64 } else { 8i64 }), "name2")?, "name2")?;
         Ok(())
     }
 }

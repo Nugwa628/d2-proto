@@ -7,7 +7,7 @@
 
 use d2_tables::SaveTables;
 
-use crate::item_codec::{Item, TablesData, item_from_layout, layout_from_item};
+use crate::item_codec::{Item, Quality, TablesData, item_from_layout, layout_from_item};
 use crate::layout::d2r_item as d2r;
 use crate::layout::item as classic;
 
@@ -27,6 +27,8 @@ pub struct D2rItemData {
     pub chronicle: Option<d2r::Chronicle>,
     /// The advanced stash stack size.
     pub stash_stack: Option<u8>,
+    /// Rare/crafted affix slots beyond the classic 6 (slots 6..8 in extended saves).
+    pub extra_rare_affixes: Vec<Option<u32>>,
 }
 
 impl D2rItemData {
@@ -94,7 +96,7 @@ fn d2r_list(l: &classic::StatList) -> d2r::StatList {
     }
 }
 
-fn classic_quality(q: &d2r::CompleteRestQualityData) -> classic::CompleteRestQualityData {
+fn classic_quality(q: &d2r::CompleteRestQualityData, data: &mut D2rItemData) -> classic::CompleteRestQualityData {
     use classic::CompleteRestQualityData as C;
     use d2r::CompleteRestQualityData as D;
     match q {
@@ -106,20 +108,42 @@ fn classic_quality(q: &d2r::CompleteRestQualityData) -> classic::CompleteRestQua
         }),
         D::Magic(m) => C::Magic(classic::Magic { prefix: Some(m.prefix), suffix: Some(m.suffix) }),
         D::QualityRow(r) => C::QualityRow(classic::QualityRow { row: Some(r.row) }),
-        D::Rare(r) => C::Rare(classic::Rare {
-            name1: Some(r.name1),
-            name2: Some(r.name2),
-            affixes: r.affixes.iter().map(|a| classic::RareSlot { present: a.present, affix: a.affix }).collect(),
-        }),
-        D::Tempered(t) => C::Tempered(classic::Tempered { name1: Some(t.name1), name2: Some(t.name2) }),
+        D::Rare(r) => {
+            if r.affixes.len() > 6 {
+                data.extra_rare_affixes = r.affixes[6..].iter().map(|a| a.affix.map(u32::from)).collect();
+            }
+            C::Rare(classic::Rare {
+                name1: Some(r.name1 as u8),
+                name2: Some(r.name2 as u8),
+                affixes: r
+                    .affixes
+                    .iter()
+                    .take(6)
+                    .map(|a| classic::RareSlot { present: a.present, affix: a.affix })
+                    .collect(),
+            })
+        }
+        D::Tempered(t) => C::Tempered(classic::Tempered { name1: Some(t.name1 as u8), name2: Some(t.name2 as u8) }),
         D::NoCase => C::NoCase,
     }
 }
 
-fn d2r_quality(q: &classic::CompleteRestQualityData) -> d2r::CompleteRestQualityData {
+fn d2r_quality(
+    q: &classic::CompleteRestQualityData,
+    it: &Item,
+    data: &D2rItemData,
+    extended: bool,
+) -> Result<d2r::CompleteRestQualityData, String> {
     use classic::CompleteRestQualityData as C;
     use d2r::CompleteRestQualityData as D;
-    match q {
+    let check_name = |v: u32, what: &str| -> Result<u16, String> {
+        let max = if extended { u32::from(u16::MAX) } else { u32::from(u8::MAX) };
+        if v > max {
+            return Err(format!("{what} {v} exceeds profile limit {max}"));
+        }
+        Ok(v as u16)
+    };
+    Ok(match q {
         C::FileIndex(f) => D::FileIndex(d2r::FileIndex { index: f.index }),
         C::NormalData(n) => D::NormalData(d2r::NormalData {
             charm: n.charm.as_ref().map(|c| d2r::CharmAffix { prefix: c.prefix, affix: c.affix }),
@@ -128,14 +152,43 @@ fn d2r_quality(q: &classic::CompleteRestQualityData) -> d2r::CompleteRestQuality
         }),
         C::Magic(m) => D::Magic(d2r::Magic { prefix: m.prefix.unwrap_or(0), suffix: m.suffix.unwrap_or(0) }),
         C::QualityRow(r) => D::QualityRow(d2r::QualityRow { row: r.row.unwrap_or(0) }),
-        C::Rare(r) => D::Rare(d2r::Rare {
-            name1: r.name1.unwrap_or(0),
-            name2: r.name2.unwrap_or(0),
-            affixes: r.affixes.iter().map(|a| d2r::RareSlot { present: a.present, affix: a.affix }).collect(),
-        }),
-        C::Tempered(t) => D::Tempered(d2r::Tempered { name1: t.name1.unwrap_or(0), name2: t.name2.unwrap_or(0) }),
+        C::Rare(r) => {
+            let (raw_n1, raw_n2) = match it.ext.as_ref().map(|e| &e.quality) {
+                Some(Quality::Rare { name1, name2, .. } | Quality::Crafted { name1, name2, .. }) => (*name1, *name2),
+                _ => (u32::from(r.name1.unwrap_or(0)), u32::from(r.name2.unwrap_or(0))),
+            };
+            let mut affixes: Vec<d2r::RareSlot> =
+                r.affixes.iter().map(|a| d2r::RareSlot { present: a.present, affix: a.affix }).collect();
+            if extended {
+                if data.extra_rare_affixes.len() > 2 {
+                    return Err(format!("expected at most 2 extra rare affix slots, got {}", data.extra_rare_affixes.len()));
+                }
+                for slot in &data.extra_rare_affixes {
+                    let affix = slot
+                        .map(|v| u16::try_from(v).map_err(|_| format!("rare affix {v} does not fit 16 bits")))
+                        .transpose()?;
+                    affixes.push(d2r::RareSlot { present: affix.is_some(), affix });
+                }
+                while affixes.len() < 8 {
+                    affixes.push(d2r::RareSlot { present: false, affix: None });
+                }
+            } else if data.extra_rare_affixes.iter().any(Option::is_some) {
+                return Err("extra rare affix slots require DataProfile::D2r34Extended".into());
+            }
+            D::Rare(d2r::Rare { name1: check_name(raw_n1, "rare name1")?, name2: check_name(raw_n2, "rare name2")?, affixes })
+        }
+        C::Tempered(t) => {
+            let (raw_n1, raw_n2) = match it.ext.as_ref().map(|e| &e.quality) {
+                Some(Quality::Tempered { name1, name2 }) => (*name1, *name2),
+                _ => (u32::from(t.name1.unwrap_or(0)), u32::from(t.name2.unwrap_or(0))),
+            };
+            D::Tempered(d2r::Tempered {
+                name1: check_name(raw_n1, "tempered name1")?,
+                name2: check_name(raw_n2, "tempered name2")?,
+            })
+        }
         C::NoCase => D::NoCase,
-    }
+    })
 }
 
 fn classic_stats(s: &d2r::CompleteRestStats) -> classic::CompleteRestStats {
@@ -231,7 +284,7 @@ pub fn item_from_d2r(l: &d2r::D2rItem, t: &dyn SaveTables) -> Result<(Item, D2rI
                 gfx: r.gfx,
                 has_auto_affix: r.has_auto_affix,
                 auto_affix: r.auto_affix,
-                quality_data: classic_quality(&r.quality_data),
+                quality_data: classic_quality(&r.quality_data, &mut data),
                 runeword: r.runeword,
                 ear: r.ear.as_ref().map(classic_ear).transpose()?,
                 personal_name: r.personal_name.as_ref().map(personal_name).transpose()?,
@@ -247,7 +300,24 @@ pub fn item_from_d2r(l: &d2r::D2rItem, t: &dyn SaveTables) -> Result<(Item, D2rI
         data.chronicle = r.chronicle.clone();
         data.stash_stack = r.stack_size.or(r.stash_stack.as_ref().and_then(|s| s.size));
     }
-    let item = item_from_layout(&c, &TablesData(t))?;
+    let mut item = item_from_layout(&c, &TablesData(t))?;
+    // Restore 16-bit extended rare/tempered name ids that classic::Item's u8 fields truncated.
+    if let (Some(b), Some(ext)) = (&l.complete, item.ext.as_mut()) {
+        match (&b.rest.quality_data, &mut ext.quality) {
+            (
+                d2r::CompleteRestQualityData::Rare(r),
+                Quality::Rare { name1, name2, .. } | Quality::Crafted { name1, name2, .. },
+            ) => {
+                *name1 = u32::from(r.name1);
+                *name2 = u32::from(r.name2);
+            }
+            (d2r::CompleteRestQualityData::Tempered(tp), Quality::Tempered { name1, name2 }) => {
+                *name1 = u32::from(tp.name1);
+                *name2 = u32::from(tp.name2);
+            }
+            _ => {}
+        }
+    }
     Ok((item, data))
 }
 
@@ -360,7 +430,7 @@ pub fn d2r_from_item(
                 gfx: r.gfx,
                 has_auto_affix: r.has_auto_affix,
                 auto_affix: r.auto_affix,
-                quality_data: d2r_quality(&r.quality_data),
+                quality_data: d2r_quality(&r.quality_data, it, data, t.data_profile().is_extended())?,
                 runeword: r.runeword,
                 ear: it.ear.as_ref().map(|e| d2r_ear(e, version)).transpose()?,
                 personal_name,

@@ -6,8 +6,9 @@ meta:
   bit-endian: le
   tables: save
 doc: |
-  The "gf" section of a v96 save: stat records of a 9-bit id, a `CSvParam`-bit param and a `CSvBits`-bit
-  value, until stat id 511; the bits of the last byte pad to the byte boundary (`pad_bits`).
+  The "gf" section of a save: stat records of a profile-width id (9-bit in legacy/vanilla, 10-bit in extended), a
+  `CSvParam`-bit param and a `CSvBits`-bit value, until the profile stat-id terminator (511 or 1023); the bits of
+  the last byte pad to the byte boundary (`pad_bits`).
 doc-ref: https://github.com/dschu012/d2s
 seq:
   - id: magic
@@ -15,18 +16,20 @@ seq:
   - id: stats
     type: char_stat
     repeat: until
-    repeat-until: _.id == 511
-    doc: The last record is the 511 terminator.
+    repeat-until: _.id == _tables.stat_id_terminator
+    doc: The last record is the profile stat-id terminator (511 in 9-bit vanilla, 1023 in 10-bit extended).
 types:
   char_stat:
     seq:
       - id: id
-        type: b9
+        type: bits
+        width: _tables.stat_id_bits
+        rust-type: u16
       - id: param
         type: bits
         width: _tables.stat(id).csv_param
-        if: id != 511
+        if: id != _tables.stat_id_terminator
       - id: value
         type: bits
         width: _tables.stat(id).csv_bits
-        if: id != 511
+        if: id != _tables.stat_id_terminator

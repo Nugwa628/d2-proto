@@ -27,8 +27,13 @@ pub mod convert;
 pub mod d2r;
 pub mod item_save;
 pub mod layout;
+pub mod offline_import;
 pub mod save_header;
 pub mod save_sections;
 pub mod stash;
 
-pub use d2r::{FormatError, SaveFormat};
+pub use d2r::{
+    EXTENDED_CUSTOM_ENGINE_PAGE, EXTENDED_CUSTOM_GRID_HEIGHT, EXTENDED_CUSTOM_GRID_WIDTH,
+    EXTENDED_CUSTOM_STORED_PAGE, EXTENDED_SAVE_SUBDIR, EXTENDED_VERSION, FormatError, OFFLINE_EXTENDED_VERSION,
+    SaveFormat, save_subdir,
+};

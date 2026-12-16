@@ -124,7 +124,7 @@ seq = [
   { id = "has_gfx", type = "b1" },
   { id = "gfx", type = "b3", if = "has_gfx" },
   { id = "has_auto_affix", type = "b1" },
-  { id = "auto_affix", type = "b11", if = "has_auto_affix" },
+  { id = "auto_affix", type = "bits", width = "_tables.is_extended ? 16 : 11", rust-type = "u16", if = "has_auto_affix" },
   { id = "quality_data", type = { switch-on = "quality", cases = { 1 = "file_index", 2 = "normal_data(code)", 3 = "file_index", 4 = "magic", 5 = "quality_row", 6 = "rare", 7 = "quality_row", 8 = "rare", 9 = "tempered" } } },
   { id = "runeword", type = "b16", if = "flags & 0x4000000 != 0" },
   { id = "ear", type = "ear", if = "flags & 0x10000 != 0" },
@@ -182,35 +182,35 @@ seq = [
 [types.charm_affix]
 seq = [
   { id = "prefix", type = "b1" },
-  { id = "affix", type = "b11" },
+  { id = "affix", type = "bits", width = "_tables.is_extended ? 16 : 11", rust-type = "u16" },
 ]
 
 [types.magic]
 seq = [
-  { id = "prefix", type = "b11" },
-  { id = "suffix", type = "b11" },
+  { id = "prefix", type = "bits", width = "_tables.is_extended ? 16 : 11", rust-type = "u16" },
+  { id = "suffix", type = "bits", width = "_tables.is_extended ? 16 : 11", rust-type = "u16" },
 ]
 
 [types.quality_row]
-seq = [{ id = "row", type = "b12", doc = "uniqueitems / setitems row (4095: none)." }]
+seq = [{ id = "row", type = "bits", width = "_tables.is_extended ? 16 : 12", rust-type = "u16", doc = "uniqueitems / setitems row (4095: none in vanilla)." }]
 
 [types.rare]
 seq = [
-  { id = "name1", type = "b8" },
-  { id = "name2", type = "b8" },
-  { id = "affixes", type = "rare_slot", repeat = "expr", repeat-expr = 6, doc = "Prefix, suffix, prefix, suffix, prefix, suffix." },
+  { id = "name1", type = "bits", width = "_tables.is_extended ? 16 : 8", rust-type = "u16" },
+  { id = "name2", type = "bits", width = "_tables.is_extended ? 16 : 8", rust-type = "u16" },
+  { id = "affixes", type = "rare_slot", repeat = "expr", repeat-expr = "_tables.is_extended ? 8 : 6", doc = "Alternating prefix and suffix slots (6 in vanilla, 8 in extended)." },
 ]
 
 [types.rare_slot]
 seq = [
   { id = "present", type = "b1" },
-  { id = "affix", type = "b11", if = "present" },
+  { id = "affix", type = "bits", width = "_tables.is_extended ? 16 : 11", rust-type = "u16", if = "present" },
 ]
 
 [types.tempered]
 seq = [
-  { id = "name1", type = "b8" },
-  { id = "name2", type = "b8" },
+  { id = "name1", type = "bits", width = "_tables.is_extended ? 16 : 8", rust-type = "u16" },
+  { id = "name2", type = "bits", width = "_tables.is_extended ? 16 : 8", rust-type = "u16" },
 ]
 
 [types.durability]

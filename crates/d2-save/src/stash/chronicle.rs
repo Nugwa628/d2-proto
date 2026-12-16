@@ -46,48 +46,56 @@ pub(super) fn validate(c: &Chronicle, trailing: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn entries_from_bytes(bytes: &[u8]) -> io::Result<Vec<ChronicleEntry>> {
+    let section = D2rStash::decode(bytes).map_err(invalid)?;
+    let c = section.chronicle.ok_or_else(|| invalid("missing Chronicle"))?;
+    Ok(groups(&c).into_iter().flat_map(|(kind, rows)| {
+        rows.iter().map(move |d| ChronicleEntry { kind, id: d.id, source: d.source, minutes: d.minutes })
+    }).collect())
+}
+
+pub(super) fn record_discovery_bytes(bytes: &mut Vec<u8>, entry: ChronicleEntry) -> io::Result<bool> {
+    let mut section = D2rStash::decode(bytes).map_err(invalid)?;
+    let c = section.chronicle.as_mut().ok_or_else(|| invalid("missing Chronicle"))?;
+    let (count, rows) = match entry.kind {
+        ChronicleKind::Set => (&mut c.sets, &mut c.set_entries),
+        ChronicleKind::Unique => (&mut c.uniques, &mut c.unique_entries),
+        ChronicleKind::Runeword => (&mut c.runewords, &mut c.runeword_entries),
+    };
+    if rows.iter().any(|d| d.id == entry.id) {
+        return Ok(false);
+    }
+    let source = match (entry.kind, entry.source) {
+        (ChronicleKind::Runeword, 0) => 0,
+        (ChronicleKind::Runeword, _) => return Err(invalid("runeword discovery has a drop source")),
+        (_, 0) => 0x6a5d,
+        (_, source) => source,
+    };
+    if entry.id > u32::from(u16::MAX) {
+        return Err(invalid("Chronicle ID does not fit the discovery event"));
+    }
+    *count = count.checked_add(1).ok_or_else(|| invalid("too many Chronicle entries"))?;
+    rows.push(Discovery { id: entry.id, source, minutes: entry.minutes });
+    section.header.length = u16::try_from(section.encode().len()).map_err(invalid)?;
+    let updated = section.encode();
+    if D2rStash::decode(&updated).map_err(invalid)? != section {
+        return Err(invalid("Chronicle entry changed during encoding"));
+    }
+    *bytes = updated;
+    Ok(true)
+}
+
 impl Stash {
     /// Return the account's discoveries in section order, without reinterpreting
     /// unknown string IDs or replacing the original source or date.
     pub fn chronicle_entries(&self) -> io::Result<Vec<ChronicleEntry>> {
-        let section = D2rStash::decode(&self.chronicle).map_err(invalid)?;
-        let c = section.chronicle.ok_or_else(|| invalid("missing Chronicle"))?;
-        Ok(groups(&c).into_iter().flat_map(|(kind, rows)| {
-            rows.iter().map(move |d| ChronicleEntry { kind, id: d.id, source: d.source, minutes: d.minutes })
-        }).collect())
+        entries_from_bytes(&self.chronicle)
     }
 
     /// Append to just one group. An entry already in that group keeps its first
     /// source and minute. A rejected edit leaves the entire section untouched.
     pub fn record_discovery(&mut self, entry: ChronicleEntry) -> io::Result<bool> {
-        let mut section = D2rStash::decode(&self.chronicle).map_err(invalid)?;
-        let c = section.chronicle.as_mut().ok_or_else(|| invalid("missing Chronicle"))?;
-        let (count, rows) = match entry.kind {
-            ChronicleKind::Set => (&mut c.sets, &mut c.set_entries),
-            ChronicleKind::Unique => (&mut c.uniques, &mut c.unique_entries),
-            ChronicleKind::Runeword => (&mut c.runewords, &mut c.runeword_entries),
-        };
-        if rows.iter().any(|d| d.id == entry.id) {
-            return Ok(false);
-        }
-        let source = match (entry.kind, entry.source) {
-            (ChronicleKind::Runeword, 0) => 0,
-            (ChronicleKind::Runeword, _) => return Err(invalid("runeword discovery has a drop source")),
-            (_, 0) => 0x6a5d,
-            (_, source) => source,
-        };
-        if entry.id > u32::from(u16::MAX) {
-            return Err(invalid("Chronicle ID does not fit the discovery event"));
-        }
-        *count = count.checked_add(1).ok_or_else(|| invalid("too many Chronicle entries"))?;
-        rows.push(Discovery { id: entry.id, source, minutes: entry.minutes });
-        section.header.length = u16::try_from(section.encode().len()).map_err(invalid)?;
-        let updated = section.encode();
-        if D2rStash::decode(&updated).map_err(invalid)? != section {
-            return Err(invalid("Chronicle entry changed during encoding"));
-        }
-        self.chronicle = updated;
-        Ok(true)
+        record_discovery_bytes(&mut self.chronicle, entry)
     }
 }
 

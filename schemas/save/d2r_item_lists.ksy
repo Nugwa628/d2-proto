@@ -134,7 +134,7 @@ types:
         type: demon
         if: present != 0
   demon:
-    doc: 'A demon: the length of its stat list, a 90-byte monster record and the stat list ("gf", 9-bit ids, `CSvParam`-bit params and 32-bit values), kept as bytes.'
+    doc: 'A demon: the length of its stat list, a 90-byte monster record and the stat list ("gf", profile-width stat ids, `CSvParam`-bit params and 32-bit values), kept as bytes.'
     seq:
       - id: stats_size
         type: u2

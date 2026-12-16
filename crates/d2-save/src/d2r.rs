@@ -12,7 +12,7 @@
 use std::fmt;
 
 use d2_bits::{Error as LayoutError, ErrorKind, Reader, Writer};
-use d2_tables::{BaseColumns, SaveTables, StatColumns};
+use d2_tables::{BaseColumns, DataProfile, SaveTables, StatColumns};
 
 use crate::layout::char_stats::{self, CharStats};
 use crate::layout::d2r_head::{self, D2rHead, HeaderLadder};
@@ -26,8 +26,30 @@ pub const FIRST_VERSION: u32 = 97;
 pub const LAST_VERSION: u32 = 105;
 /// The version a new D2R save is written in.
 pub const DEFAULT_VERSION: u32 = 105;
+/// Distinct save version discriminator for [`DataProfile::D2r34Extended`] saves (`[0x69, 0x00, b'D', b'X']`).
+pub const EXTENDED_VERSION: u32 = 0x5844_0069;
+/// Raw offline extended save header version (`[0x05, 0x00, b'R', b'D']`), accepted only by the offline importer.
+pub const OFFLINE_EXTENDED_VERSION: u32 = 0x4452_0005;
+/// Recommended save subdirectory separating extended profile saves and stashes from vanilla/retail saves.
+pub const EXTENDED_SAVE_SUBDIR: &str = "extended";
+/// Custom extended 16x16 inventory engine page index (stored on disk as [`EXTENDED_CUSTOM_STORED_PAGE`]).
+pub const EXTENDED_CUSTOM_ENGINE_PAGE: u8 = 6;
+/// Stored `StoredPos::page` value (`engine_page + 1`) for the extended 16x16 custom inventory page.
+pub const EXTENDED_CUSTOM_STORED_PAGE: u8 = 7;
+/// Extended custom inventory / stash grid width.
+pub const EXTENDED_CUSTOM_GRID_WIDTH: u8 = 16;
+/// Extended custom inventory / stash grid height.
+pub const EXTENDED_CUSTOM_GRID_HEIGHT: u8 = 16;
 /// The last class id of the seven classic classes (Amazon 0 to Assassin 6).
 pub const LAST_CLASSIC_CLASS: u8 = 6;
+
+/// Returns the isolated save subdirectory for `profile`, or `None` for vanilla/legacy profiles.
+pub const fn save_subdir(profile: DataProfile) -> Option<&'static str> {
+    match profile {
+        DataProfile::D2r34Extended => Some(EXTENDED_SAVE_SUBDIR),
+        DataProfile::Legacy114d | DataProfile::D2r34Vanilla => None,
+    }
+}
 
 const NATIVE_VERSION: u32 = 105;
 const WARLOCK_CLASS: u8 = 7;
@@ -52,8 +74,15 @@ pub enum SaveFormat {
 }
 
 impl SaveFormat {
-    /// The format of `bytes`, from the magic and the version.
+    /// The format of `bytes`, from the magic and the version, using the vanilla/classic rules.
+    /// Extended saves and unimported offline `05 'RD'` saves are refused with explicit errors.
     pub fn detect(bytes: &[u8]) -> Result<Self, FormatError> {
+        Self::detect_for_profile(bytes, DataProfile::D2r34Vanilla)
+    }
+
+    /// The format of `bytes` under an explicit [`DataProfile`].
+    /// Vanilla readers refuse extended saves; extended readers refuse raw vanilla/classic and offline `05 'RD'` saves.
+    pub fn detect_for_profile(bytes: &[u8], profile: DataProfile) -> Result<Self, FormatError> {
         if bytes.len() < 8 {
             return Err(FormatError::Short(bytes.len()));
         }
@@ -61,12 +90,35 @@ impl SaveFormat {
             return Err(FormatError::Magic);
         }
         let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-        match version {
-            CLASSIC_VERSION => Ok(Self::Classic),
-            FIRST_VERSION..=LAST_VERSION => Ok(Self::D2r(version)),
-            0..=15 if is_shared_stash(bytes) => Err(FormatError::SharedStash),
-            _ => Err(FormatError::Version(version)),
+        if (0..=15).contains(&version) && is_shared_stash(bytes) {
+            return Err(FormatError::SharedStash);
         }
+        if version == OFFLINE_EXTENDED_VERSION {
+            return Err(FormatError::OfflineExtended);
+        }
+        match profile {
+            DataProfile::Legacy114d => match version {
+                CLASSIC_VERSION => Ok(Self::Classic),
+                EXTENDED_VERSION => Err(FormatError::Extended),
+                _ => Err(FormatError::Version(version)),
+            },
+            DataProfile::D2r34Vanilla => match version {
+                CLASSIC_VERSION => Ok(Self::Classic),
+                FIRST_VERSION..=LAST_VERSION => Ok(Self::D2r(version)),
+                EXTENDED_VERSION => Err(FormatError::Extended),
+                _ => Err(FormatError::Version(version)),
+            },
+            DataProfile::D2r34Extended => match version {
+                EXTENDED_VERSION => Ok(Self::D2r(EXTENDED_VERSION)),
+                CLASSIC_VERSION | FIRST_VERSION..=LAST_VERSION => Err(FormatError::RequiresImport { version }),
+                _ => Err(FormatError::Version(version)),
+            },
+        }
+    }
+
+    /// Whether this format is the distinct [`DataProfile::D2r34Extended`] save format.
+    pub const fn is_extended(self) -> bool {
+        matches!(self, Self::D2r(EXTENDED_VERSION))
     }
 
     /// The save version.
@@ -79,9 +131,13 @@ impl SaveFormat {
 }
 
 /// Whether `bytes` start like a D2R shared stash (.d2i) tab: the magic, a small stash format word, then a D2R
-/// save version.
+/// save version (retail or extended).
 fn is_shared_stash(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && (FIRST_VERSION..=0xFF).contains(&u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")))
+    if bytes.len() < 12 {
+        return false;
+    }
+    let ver = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+    ver == EXTENDED_VERSION || (FIRST_VERSION..=0xFF).contains(&ver)
 }
 
 /// Why a file is not a save this crate reads.
@@ -91,10 +147,16 @@ pub enum FormatError {
     Short(usize),
     /// Not the save magic.
     Magic,
-    /// A version that is neither 96 nor 97 to 105.
+    /// A version that is not supported for the active profile.
     Version(u32),
     /// A D2R shared stash (.d2i): it has no classic counterpart and is not a character save.
     SharedStash,
+    /// An extended save ([`EXTENDED_VERSION`]) opened with a vanilla/legacy reader.
+    Extended,
+    /// An unimported offline extended save (`05 'RD'`); convert with `d2r_extended_save_import` first.
+    OfflineExtended,
+    /// A raw retail/classic save opened with an extended reader; convert with `d2r_extended_save_import` first.
+    RequiresImport { version: u32 },
 }
 
 impl fmt::Display for FormatError {
@@ -109,6 +171,14 @@ impl fmt::Display for FormatError {
             Self::SharedStash => {
                 f.write_str("a D2R shared stash (.d2i), not a character save; it has no classic counterpart")
             }
+            Self::Extended => f.write_str("an extended D2R save; vanilla readers cannot open it"),
+            Self::OfflineExtended => f.write_str(
+                "an unimported offline extended save (05 'RD'); convert it with d2r_extended_save_import first",
+            ),
+            Self::RequiresImport { version } => write!(
+                f,
+                "save version {version} is not an extended save; import it with d2r_extended_save_import first"
+            ),
         }
     }
 }
@@ -211,6 +281,10 @@ impl SaveTables for DemonTables<'_> {
     fn stat(&self, id: u16) -> Option<StatColumns> {
         Some(StatColumns { csv_bits: 32, ..self.0.stat(id)? })
     }
+
+    fn data_profile(&self) -> DataProfile {
+        self.0.data_profile()
+    }
 }
 
 /// A whole D2R save.
@@ -237,13 +311,23 @@ impl D2rSave {
         Ok(save)
     }
 
-    /// Reads a retail version 105 save, including Warlocks and their bound demons. Game version 3 requires
+    /// Reads a retail version 105 save (under vanilla tables) or an extended save ([`EXTENDED_VERSION`], under
+    /// [`DataProfile::D2r34Extended`]), including Warlocks and their bound demons. Game version 3 requires
     /// a complete demon section even when empty. The monster record and its stat bytes stay in the item tail.
     pub fn parse_native(bytes: &[u8], tables: &dyn SaveTables) -> Result<Self, D2rError> {
         let save = Self::read_sections(bytes, tables, true)?;
         save.check_file(bytes)?;
         save.check_native_items(tables)?;
         Ok(save)
+    }
+
+    /// Reads an extended D2R save ([`EXTENDED_VERSION`]); requires [`DataProfile::D2r34Extended`] tables and
+    /// refuses raw retail/classic and unimported offline `05 'RD'` saves.
+    pub fn parse_extended(bytes: &[u8], tables: &dyn SaveTables) -> Result<Self, D2rError> {
+        if !tables.data_profile().is_extended() {
+            return Err(invalid("profile", "extended saves require DataProfile::D2r34Extended tables"));
+        }
+        Self::parse_native(bytes, tables)
     }
 
     fn check_file(&self, bytes: &[u8]) -> Result<(), D2rError> {
@@ -264,10 +348,14 @@ impl D2rSave {
     }
 
     fn read_sections(bytes: &[u8], tables: &dyn SaveTables, native: bool) -> Result<Self, D2rError> {
-        match SaveFormat::detect(bytes)? {
+        let profile = tables.data_profile();
+        match SaveFormat::detect_for_profile(bytes, profile)? {
             SaveFormat::Classic => return Err(D2rError::Classic),
-            SaveFormat::D2r(v) if native && v != NATIVE_VERSION => {
+            SaveFormat::D2r(v) if native && !profile.is_extended() && v != NATIVE_VERSION => {
                 return Err(invalid("header", "native saves require version 105"));
+            }
+            SaveFormat::D2r(v) if profile.is_extended() && v != EXTENDED_VERSION => {
+                return Err(FormatError::RequiresImport { version: v }.into());
             }
             SaveFormat::D2r(_) => {}
         }
@@ -339,6 +427,18 @@ impl D2rSave {
         Ok(bytes)
     }
 
+    /// Writes an extended D2R save ([`EXTENDED_VERSION`]) with a fresh size and checksum, and verifies it
+    /// round-trips under `tables`. Requires [`DataProfile::D2r34Extended`] tables.
+    pub fn encode_extended(&self, tables: &dyn SaveTables) -> Result<Vec<u8>, D2rError> {
+        if !tables.data_profile().is_extended() {
+            return Err(invalid("profile", "extended saves require DataProfile::D2r34Extended tables"));
+        }
+        if self.version() != EXTENDED_VERSION {
+            return Err(FormatError::Version(self.version()).into());
+        }
+        self.encode_native(tables)
+    }
+
     /// Writes a D2R save for one of the seven original classes with a fresh size and checksum.
     /// Use [`Self::encode_native`] for a Warlock.
     pub fn encode(&self, tables: &dyn SaveTables) -> Result<Vec<u8>, D2rError> {
@@ -350,7 +450,13 @@ impl D2rSave {
 
     fn write_sections(&self, tables: &dyn SaveTables) -> Result<Vec<u8>, D2rError> {
         let version = self.version();
-        if !(FIRST_VERSION..=LAST_VERSION).contains(&version) {
+        if tables.data_profile().is_extended() {
+            if version != EXTENDED_VERSION {
+                return Err(FormatError::Version(version).into());
+            }
+        } else if version == EXTENDED_VERSION {
+            return Err(FormatError::Extended.into());
+        } else if !(FIRST_VERSION..=LAST_VERSION).contains(&version) {
             return Err(FormatError::Version(version).into());
         }
         let mut w = Writer::default();

@@ -3,7 +3,7 @@ meta:
   id: d2r_stash
   endian: le
 doc: |
-  One section of a version 105 shared stash. The section length includes the
+  One section of a D2R shared stash (vanilla version 105 or extended profile format). The section length includes the
   64-byte header. Item data uses the character item codec, including socketed items.
   Chronicle entries are grouped by category. The optional writer padding follows all entries.
 seq:
@@ -21,9 +21,9 @@ types:
       - id: magic
         contents: [0x55, 0xaa, 0x55, 0xaa]
       - id: format
-        contents: [0x2, 0x0, 0x0, 0x0]
+        type: u4
       - id: version
-        contents: [0x69, 0x0, 0x0, 0x0]
+        type: u4
       - id: gold
         type: u4
         valid:
@@ -37,7 +37,7 @@ types:
       - id: kind
         type: u1
         valid:
-          max: 2
+          max: 4
       - id: reserved
         size: 3
       - id: withdraw_only

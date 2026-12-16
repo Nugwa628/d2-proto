@@ -175,6 +175,16 @@ impl<'a> Reader<'a> {
     /// A 4-character item code of the prefix codes in [`ITEM_CODE_HUFFMAN`], as a little-endian `u32` (the
     /// first character in the low byte, like a 32-bit code).
     pub fn item_code_huffman(&mut self, what: &str) -> Result<u64, Error> {
+        self.read_item_code_huffman(what, false)
+    }
+
+    /// Like [`Self::item_code_huffman`], also decoding the escape leaf [`ITEM_CODE_HUFFMAN_ESCAPE`]
+    /// followed by a secondary prefix code from [`ITEM_CODE_HUFFMAN_EXTENDED`].
+    pub fn item_code_huffman_extended(&mut self, what: &str) -> Result<u64, Error> {
+        self.read_item_code_huffman(what, true)
+    }
+
+    fn read_item_code_huffman(&mut self, what: &str, extended: bool) -> Result<u64, Error> {
         let mut code = 0u64;
         for i in 0..4 {
             let (mut bits, mut len) = (0u16, 0u8);
@@ -183,6 +193,24 @@ impl<'a> Reader<'a> {
                 len += 1;
                 if let Some(&(c, _, _)) = ITEM_CODE_HUFFMAN.iter().find(|&&(_, b, l)| l == len && b == bits) {
                     break c;
+                }
+                if extended && (bits, len) == ITEM_CODE_HUFFMAN_ESCAPE {
+                    let (mut ext_bits, mut ext_len) = (0u16, 0u8);
+                    break loop {
+                        ext_bits = ext_bits << 1 | self.bits(1)? as u16;
+                        ext_len += 1;
+                        if let Some(&(c, _, _)) =
+                            ITEM_CODE_HUFFMAN_EXTENDED.iter().find(|&&(_, b, l)| l == ext_len && b == ext_bits)
+                        {
+                            break c;
+                        }
+                        if ext_len >= ITEM_CODE_HUFFMAN_EXTENDED_MAX_LEN {
+                            return Err(Error::new(
+                                ErrorKind::Invalid,
+                                format!("{what}: no extended item code character at character {i}"),
+                            ));
+                        }
+                    };
                 }
                 if len >= ITEM_CODE_HUFFMAN_MAX_LEN {
                     return Err(Error::new(ErrorKind::Invalid, format!("{what}: no item code character at character {i}")));
@@ -299,16 +327,37 @@ impl Writer {
     /// The four characters of `v` (low byte first) as prefix codes of [`ITEM_CODE_HUFFMAN`]; an error when a
     /// character has no code.
     pub fn item_code_huffman(&mut self, v: u64, what: &str) -> Result<(), Error> {
+        self.write_item_code_huffman(v, what, false)
+    }
+
+    /// Like [`Self::item_code_huffman`], also encoding characters in [`ITEM_CODE_HUFFMAN_EXTENDED`]
+    /// behind [`ITEM_CODE_HUFFMAN_ESCAPE`].
+    pub fn item_code_huffman_extended(&mut self, v: u64, what: &str) -> Result<(), Error> {
+        self.write_item_code_huffman(v, what, true)
+    }
+
+    fn write_item_code_huffman(&mut self, v: u64, what: &str, extended: bool) -> Result<(), Error> {
         if v >> 32 != 0 {
             return Err(Error::new(ErrorKind::Invalid, format!("{what}: {v:#x} is not a 4-character code")));
         }
         for i in 0..4 {
             let ch = (v >> (8 * i)) as u8;
-            let &(_, bits, len) = ITEM_CODE_HUFFMAN.iter().find(|&&(c, _, _)| c == ch).ok_or_else(|| {
-                Error::new(ErrorKind::Invalid, format!("{what}: character {ch:#04x} has no item code"))
-            })?;
-            for k in (0..len).rev() {
-                self.bits(u64::from(bits >> k & 1), 1);
+            if let Some(&(_, bits, len)) = ITEM_CODE_HUFFMAN.iter().find(|&&(c, _, _)| c == ch) {
+                for k in (0..len).rev() {
+                    self.bits(u64::from(bits >> k & 1), 1);
+                }
+            } else if extended
+                && let Some(&(_, ext_bits, ext_len)) = ITEM_CODE_HUFFMAN_EXTENDED.iter().find(|&&(c, _, _)| c == ch)
+            {
+                let (esc_bits, esc_len) = ITEM_CODE_HUFFMAN_ESCAPE;
+                for k in (0..esc_len).rev() {
+                    self.bits(u64::from(esc_bits >> k & 1), 1);
+                }
+                for k in (0..ext_len).rev() {
+                    self.bits(u64::from(ext_bits >> k & 1), 1);
+                }
+            } else {
+                return Err(Error::new(ErrorKind::Invalid, format!("{what}: character {ch:#04x} has no item code")));
             }
         }
         Ok(())
@@ -388,6 +437,43 @@ pub const ITEM_CODE_HUFFMAN: [(u8, u16, u8); 37] = [
 
 /// The longest code of [`ITEM_CODE_HUFFMAN`].
 pub const ITEM_CODE_HUFFMAN_MAX_LEN: u8 = 9;
+
+/// The single unused 9-bit leaf of [`ITEM_CODE_HUFFMAN`] (`000101111`), used as an escape prefix for extended item codes.
+pub const ITEM_CODE_HUFFMAN_ESCAPE: (u16, u8) = (0b000101111, 9);
+
+/// Secondary prefix-free code table used after [`ITEM_CODE_HUFFMAN_ESCAPE`] for extended item codes.
+pub const ITEM_CODE_HUFFMAN_EXTENDED: [(u8, u16, u8); 27] = [
+    (b'!', 0b10101100, 8),
+    (b'$', 0b10011000, 8),
+    (b'&', 0b0000011, 7),
+    (b'+', 0b11111011, 8),
+    (b'-', 0b11110010, 8),
+    (b'@', 0b11000101, 8),
+    (b'^', 0b11110100, 8),
+    (b'A', 0b01011100, 8),
+    (b'B', 0b11001110, 8),
+    (b'C', 0b11011001, 8),
+    (b'D', 0b10011111, 8),
+    (b'E', 0b01111000, 8),
+    (b'F', 0b10011100, 8),
+    (b'G', 0b10101011, 8),
+    (b'H', 0b10111001, 8),
+    (b'I', 0b10111100, 8),
+    (b'J', 0b0000111, 7),
+    (b'K', 0b10100100, 8),
+    (b'L', 0b10010010, 8),
+    (b'M', 0b11011011, 8),
+    (b'N', 0b0000010, 7),
+    (b'O', 0b11101011, 8),
+    (b'P', 0b10100111, 8),
+    (b'Q', 0b01100100, 8),
+    (b'R', 0b11100111, 8),
+    (b'S', 0b01101010, 8),
+    (b'T', 0b10001010, 8),
+];
+
+/// The longest code of [`ITEM_CODE_HUFFMAN_EXTENDED`].
+pub const ITEM_CODE_HUFFMAN_EXTENDED_MAX_LEN: u8 = 8;
 
 /// A bit width from the tables: 0 to 64.
 pub fn bit_width(w: i64, what: &str) -> Result<u32, Error> {

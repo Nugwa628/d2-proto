@@ -182,7 +182,9 @@ types:
       - id: has_auto_affix
         type: b1
       - id: auto_affix
-        type: b11
+        type: bits
+        width: '_tables.is_extended ? 16 : 11'
+        rust-type: u16
         if: has_auto_affix
       - id: quality_data
         type:
@@ -316,42 +318,60 @@ types:
       - id: prefix
         type: b1
       - id: affix
-        type: b11
+        type: bits
+        width: '_tables.is_extended ? 16 : 11'
+        rust-type: u16
   magic:
     seq:
       - id: prefix
-        type: b11
+        type: bits
+        width: '_tables.is_extended ? 16 : 11'
+        rust-type: u16
       - id: suffix
-        type: b11
+        type: bits
+        width: '_tables.is_extended ? 16 : 11'
+        rust-type: u16
   quality_row:
     seq:
       - id: row
-        type: b12
-        doc: 'uniqueitems / setitems row (4095: none).'
+        type: bits
+        width: '_tables.is_extended ? 16 : 12'
+        rust-type: u16
+        doc: 'uniqueitems / setitems row (4095: none in vanilla).'
   rare:
     seq:
       - id: name1
-        type: b8
+        type: bits
+        width: '_tables.is_extended ? 16 : 8'
+        rust-type: u16
       - id: name2
-        type: b8
+        type: bits
+        width: '_tables.is_extended ? 16 : 8'
+        rust-type: u16
       - id: affixes
         type: rare_slot
         repeat: expr
-        repeat-expr: 6
-        doc: Prefix, suffix, prefix, suffix, prefix, suffix.
+        repeat-expr: '_tables.is_extended ? 8 : 6'
+        doc: Alternating prefix and suffix slots (6 in vanilla, 8 in extended).
   rare_slot:
     seq:
       - id: present
         type: b1
       - id: affix
-        type: b11
+        type: bits
+        width: '_tables.is_extended ? 16 : 11'
+        rust-type: u16
         if: present
   tempered:
     seq:
       - id: name1
-        type: b8
+        type: bits
+        width: '_tables.is_extended ? 16 : 8'
+        rust-type: u16
       - id: name2
-        type: b8
+        type: bits
+        width: '_tables.is_extended ? 16 : 8'
+        rust-type: u16
   durability:
     seq:
       - id: max

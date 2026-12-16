@@ -1042,6 +1042,49 @@ mod tests {
     }
 
     #[test]
+    fn extended_profile_round_trips_wide_d2r_item_codes_ilvl_and_rare_slots() {
+        use crate::d2r_item_codec::{D2rItemData, d2r_from_item, item_from_d2r};
+        use crate::layout::d2r_item::{D2rItem, Params};
+        use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla};
+
+        let ext_tables = Profiled(D2r34Extended);
+        let vanilla_tables = Profiled(D2r34Vanilla);
+        let mut rare = wide_item(vec![vec![stat(511, 0, 4), stat(538, 0, 9), stat(1022, 0, 12)]]);
+        rare.code = *b"56! ";
+        rare.x = 15;
+        rare.y = 15;
+        rare.page = 7;
+        let e = rare.ext.as_mut().unwrap();
+        e.ilvl = 127;
+        e.auto_affix = Some(4099);
+        e.quality = Quality::Rare {
+            name1: 300,
+            name2: 65535,
+            affixes: [Some(747), Some(959), Some(2048), None, Some(4095), Some(5000)],
+        };
+        let extra = D2rItemData {
+            extra_rare_affixes: vec![Some(6000), Some(65535)],
+            ..D2rItemData::default()
+        };
+
+        let d2r = d2r_from_item(&rare, &extra, 0, 0x5844_0069, &ext_tables).unwrap();
+        let mut w = crate::stream::Writer::default();
+        d2r.write(&mut w, &ext_tables).unwrap();
+        let bytes = w.finish();
+        let read = D2rItem::read(&mut Reader::new(&bytes), &Params { version: 0x5844_0069 }, &ext_tables).unwrap();
+        let (back, back_data) = item_from_d2r(&read, &ext_tables).unwrap();
+        assert_eq!(back, rare);
+        assert_eq!(back_data, extra);
+
+        // Vanilla rejects extended item codes, >8-bit rare names, and >6 rare affix slots.
+        assert!(d2r_from_item(&rare, &extra, 0, 105, &vanilla_tables).is_err());
+        let mut ext_code_only = wide_item(vec![Vec::new()]);
+        ext_code_only.code = *b"&01 ";
+        let d2r_bad_code = d2r_from_item(&ext_code_only, &D2rItemData::default(), 0, 105, &vanilla_tables).unwrap();
+        assert!(d2r_bad_code.write(&mut crate::stream::Writer::default(), &vanilla_tables).is_err());
+    }
+
+    #[test]
     fn rejects_missing_group_followers_and_checks_their_emitted_values() {
         let leader = stat(17, 0, 1);
         let encoding = (17, 5, 0, 0);

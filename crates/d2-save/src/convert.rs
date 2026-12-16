@@ -17,10 +17,11 @@ use std::fmt;
 
 use d2_items::d2r_item_codec::{D2rItemData, F_CHRONICLE, F_CHRONICLE_COMPACT};
 use d2_items::item_codec::{F_COMPACT, F_PERSONALIZED, Quality, Stat, grouped};
+use d2_tables::profile::{EXTENDED_STAT_ID_TERMINATOR, VANILLA_STAT_ID_TERMINATOR};
 use d2_tables::SaveTables;
 
 use crate::character::{CLASSIC_NAME_MAX, Character, ClassicData, D2rData, Golem, NAME_FIELD, SavedItem};
-use crate::d2r::{LAST_CLASSIC_CLASS, game_version};
+use crate::d2r::{EXTENDED_VERSION, LAST_CLASSIC_CLASS, game_version};
 use crate::layout::char_stats::CharStat;
 use crate::layout::d2r_head::HeaderLadder;
 use crate::layout::head::{SkillKey, SkillSelection};
@@ -183,12 +184,22 @@ pub fn to_classic(
     if d.demon.as_ref().is_some_and(|section| section.present != 0 || section.demon.is_some()) {
         return Err(ConvertError::Impossible("a bound demon cannot be converted to classic".into()));
     }
+    if tables.data_profile().is_extended() {
+        return Err(ConvertError::Impossible(
+            "classic conversion requires non-extended classic tables".into(),
+        ));
+    }
     let cx = Cx { tables, rows };
+    let source_terminator = if d.version == EXTENDED_VERSION {
+        EXTENDED_STAT_ID_TERMINATOR
+    } else {
+        VANILLA_STAT_ID_TERMINATOR
+    };
     header(&mut out, &d, &cx, &mut report);
     let mut name_field = out.header.name.clone();
     name_field.resize(NAME_FIELD, 0);
     out.classic = ClassicData { name_field, ..ClassicData::default() };
-    char_stats(&mut out, &cx, &mut report);
+    char_stats(&mut out, source_terminator, &cx, &mut report);
     let i = &mut out.items;
     item_list(&mut i.player, "player", &cx, &mut report);
     for (k, corpse) in i.corpses.iter_mut().enumerate() {
@@ -316,34 +327,49 @@ fn fits(stored: i64, bits: u32) -> bool {
     }
 }
 
-fn char_stats(out: &mut Character, cx: &Cx, report: &mut Report) {
-    out.stats.stats.retain(|s: &CharStat| {
-        if s.id == 511 {
+fn char_stats(out: &mut Character, source_terminator: u16, cx: &Cx, report: &mut Report) {
+    let mut saw_terminator = false;
+    let mut dropped_any = false;
+    out.stats.stats.retain_mut(|s: &mut CharStat| {
+        if s.id == source_terminator && s.value.is_none() {
+            s.id = VANILLA_STAT_ID_TERMINATOR;
+            saw_terminator = true;
             return true;
         }
-        let problem = match cx.tables.stat(s.id) {
-            None => Some("no classic stat".to_string()),
-            Some(c) if c.csv_bits == 0 => Some("not a classic character stat".to_string()),
-            Some(c) => {
-                let value = s.value.unwrap_or(0);
-                let param = s.param.unwrap_or(0);
-                if !fits(value as i64, c.csv_bits) {
-                    Some(format!("value {value} does not fit {} bits", c.csv_bits))
-                } else if param >> c.csv_param.min(63) != 0 {
-                    Some(format!("param {param} does not fit {} bits", c.csv_param))
-                } else {
-                    None
+        let problem = if s.id >= VANILLA_STAT_ID_TERMINATOR {
+            Some("no classic stat".to_string())
+        } else {
+            match cx.tables.stat(s.id) {
+                None => Some("no classic stat".to_string()),
+                Some(c) if c.csv_bits == 0 => Some("not a classic character stat".to_string()),
+                Some(c) => {
+                    let value = s.value.unwrap_or(0);
+                    let param = s.param.unwrap_or(0);
+                    if !fits(value as i64, c.csv_bits) {
+                        Some(format!("value {value} does not fit {} bits", c.csv_bits))
+                    } else if param >> c.csv_param.min(63) != 0 {
+                        Some(format!("param {param} does not fit {} bits", c.csv_param))
+                    } else {
+                        None
+                    }
                 }
             }
         };
         match problem {
             Some(p) => {
                 report.loss(LossKind::CharStat, format!("character stat {}", s.id), p);
+                dropped_any = true;
                 false
             }
             None => true,
         }
     });
+    if !saw_terminator {
+        out.stats.stats.push(CharStat { id: VANILLA_STAT_ID_TERMINATOR, param: None, value: None });
+    }
+    if source_terminator != VANILLA_STAT_ID_TERMINATOR || dropped_any {
+        out.stats.pad_bits = 0;
+    }
 }
 
 fn describe(it: &SavedItem, at: &str) -> String {
@@ -476,7 +502,7 @@ fn tree_problems(it: &SavedItem, at: &str, cx: &Cx, out: &mut Vec<String>) {
 fn fix_fields(it: &mut SavedItem, at: &str, cx: &Cx, report: &mut Report) {
     let here = describe(it, at);
     let d = std::mem::take(&mut it.d2r);
-    let D2rItemData { realm, player_gold, chronicle, stash_stack } = d;
+    let D2rItemData { realm, player_gold, chronicle, stash_stack, extra_rare_affixes } = d;
     let mut field = |what: String| report.loss(LossKind::ItemField, here.clone(), what);
     if realm.is_some() {
         field("D2R realm data".into());
@@ -490,6 +516,9 @@ fn fix_fields(it: &mut SavedItem, at: &str, cx: &Cx, report: &mut Report) {
     }
     if let Some(n) = stash_stack {
         field(format!("advanced stash stack size {n}"));
+    }
+    if extra_rare_affixes.iter().any(Option::is_some) {
+        field("extended rare affix slots beyond 6".into());
     }
     let item = &mut it.item;
     if item.ear.is_none()

@@ -370,9 +370,9 @@ fn name_field(raw: Option<&[u8]>, name: &[u8], len: usize) -> Result<Vec<u8>, Sa
 }
 
 /// Reads a save of either format: the size field must be the file length and the checksum right. `tables` are the
-/// tables of the save's format and version ([`SaveFormat::detect`] tells which).
+/// tables of the save's format and version ([`SaveFormat::detect_for_profile`] tells which).
 pub fn read(bytes: &[u8], tables: &dyn SaveTables) -> Result<Character, SaveError> {
-    match SaveFormat::detect(bytes)? {
+    match SaveFormat::detect_for_profile(bytes, tables.data_profile())? {
         SaveFormat::Classic => read_classic(bytes, tables),
         SaveFormat::D2r(_) => from_d2r(&D2rSave::parse(bytes, tables)?, tables),
     }
@@ -537,6 +537,11 @@ fn count(n: usize, what: &str) -> Result<u16, SaveError> {
 }
 
 fn write_classic(c: &Character, tables: &dyn SaveTables) -> Result<Vec<u8>, SaveError> {
+    if tables.data_profile().is_extended() {
+        return Err(SaveError::Field(
+            "classic v96 saves cannot be written with DataProfile::D2r34Extended tables".into(),
+        ));
+    }
     let h = &c.header;
     let k = &c.classic;
     if k.merc_reserved.len() != 4 || k.unk_d9.len() != 118 {
@@ -806,7 +811,13 @@ fn d2r_record(it: &SavedItem, at: &str, version: u32, tables: &dyn SaveTables) -
 fn to_d2r(c: &Character, d: &D2rData, tables: &dyn SaveTables) -> Result<D2rSave, SaveError> {
     let h = &c.header;
     let version = d.version;
-    if !(d2r::FIRST_VERSION..=d2r::LAST_VERSION).contains(&version) {
+    if tables.data_profile().is_extended() {
+        if version != d2r::EXTENDED_VERSION {
+            return Err(FormatError::Version(version).into());
+        }
+    } else if version == d2r::EXTENDED_VERSION {
+        return Err(FormatError::Extended.into());
+    } else if !(d2r::FIRST_VERSION..=d2r::LAST_VERSION).contains(&version) {
         return Err(FormatError::Version(version).into());
     }
     if h.class > d2r::LAST_CLASSIC_CLASS {
