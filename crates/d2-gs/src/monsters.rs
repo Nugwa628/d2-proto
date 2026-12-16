@@ -557,6 +557,10 @@ pub trait AssignTables {
     /// ItemStatCost.txt `(SendParamBits, SendBits)` for a stat ID. `None` when
     /// unknown.
     fn stat_send_bits(&self, stat: u16) -> Option<(u8, u8)>;
+    /// The stat-id width and terminator of the stat list; vanilla (9 bits, 0x1FF) unless overridden.
+    fn data_profile(&self) -> d2_tables::DataProfile {
+        d2_tables::DataProfile::D2r34Vanilla
+    }
 }
 
 /// Bits for one component: `floor(log2(compInfo - 1)) + 1` when compInfo >= 3, else 1.
@@ -603,7 +607,7 @@ pub enum AssignStop {
     NeedStatBits { stat: u16 },
     /// The bitstream ended inside a field.
     Truncated,
-    /// More stats than the writer's 16-entry buffer without the 511 terminator.
+    /// More stats than the writer's 16-entry buffer without the stat-list terminator, or a stat id at or past it.
     Malformed,
 }
 
@@ -770,18 +774,24 @@ pub fn encode_assign_bits(
         if bits.stats.len() > 16 {
             return Err(AssignStop::Malformed);
         }
+        let profile = tables.map_or(d2_tables::DataProfile::D2r34Vanilla, AssignTables::data_profile);
+        let stat_bits = u32::from(profile.stat_id_bits());
+        let stat_end = profile.stat_id_terminator();
         w.flag(true);
         for stat in &bits.stats {
+            if stat.stat >= stat_end {
+                return Err(AssignStop::Malformed);
+            }
             let (param_bits, value_bits) = tables
                 .and_then(|t| t.stat_send_bits(stat.stat))
                 .ok_or(AssignStop::NeedStatBits { stat: stat.stat })?;
-            w.write(u32::from(stat.stat), 9);
+            w.write(u32::from(stat.stat), stat_bits);
             if param_bits > 0 {
                 w.write(stat.param, u32::from(param_bits).min(32));
             }
             w.write(stat.value, u32::from(value_bits).min(32));
         }
-        w.write(511, 9);
+        w.write(u32::from(stat_end), stat_bits);
     }
     w.write(0, bits.padding_bits);
     Ok(w.bytes)
@@ -843,12 +853,15 @@ fn read_assign_bits(
         out.stored_owner = Some(r.read(31).ok_or(truncated)?);
     }
 
-    // Stats: a 1 bit, then (stat:9, param, value) entries closed by 511. A 0 bit means
+    // Stats: a 1 bit, then (stat id, param, value) entries closed by the profile's terminator. A 0 bit means
     // no stat was sent; the trailing zero bits that follow carry no data.
     if r.flag().ok_or(truncated)? {
+        let profile = tables.map_or(d2_tables::DataProfile::D2r34Vanilla, AssignTables::data_profile);
+        let stat_bits = u32::from(profile.stat_id_bits());
+        let stat_end = profile.stat_id_terminator();
         for _ in 0..=16 {
-            let stat = r.read(9).ok_or(truncated)? as u16;
-            if stat == 511 {
+            let stat = r.read(stat_bits).ok_or(truncated)? as u16;
+            if stat == stat_end {
                 return Ok(r.pos);
             }
             let (param_bits, value_bits) = tables
@@ -1261,5 +1274,80 @@ mod tests {
         assert_eq!(one(&plain).aim(), None);
         assert_eq!(one(&[0x69, 0x05, 0, 0, 0, 8, 0xE8, 0x03, 0xE8, 0x03, 16, 0]).aim(), None);
         assert_eq!(one(&[0x6D, 0x05, 0, 0, 0, 0xE8, 0x03, 0xE8, 0x03, 128]).aim(), None);
+    }
+
+    /// 172 is 8 bits, 511 carries a 3-bit param and 11 bits, 538 is 12 bits.
+    struct WideTables(d2_tables::DataProfile);
+
+    impl AssignTables for WideTables {
+        fn comp_info(&self, _: MonsterClassId, _: usize) -> Option<u32> {
+            Some(2)
+        }
+        fn stat_send_bits(&self, stat: u16) -> Option<(u8, u8)> {
+            match stat {
+                172 => Some((0, 8)),
+                511 => Some((3, 11)),
+                538 => Some((0, 12)),
+                _ => None,
+            }
+        }
+        fn data_profile(&self) -> d2_tables::DataProfile {
+            self.0
+        }
+    }
+
+    fn stats_only(stats: Vec<SentStat>, padding_bits: u32) -> AssignBits {
+        AssignBits { mode: mode::NEUTRAL, components: None, unique: None, stored_owner: None, stats, padding_bits, stop: AssignStop::Complete }
+    }
+
+    #[test]
+    fn extended_assign_stats_round_trip_wide_stat_ids() {
+        let tables = WideTables(d2_tables::DataProfile::D2r34Extended);
+        let stats = vec![
+            SentStat { stat: 172, param: 0, value: 7 },
+            SentStat { stat: 511, param: 5, value: 0x7FF },
+            SentStat { stat: 538, param: 0, value: 0xABC },
+        ];
+        let bits = stats_only(stats.clone(), 6);
+        let bytes = encode_assign_bits(MonsterClassId(1), &bits, Some(&tables)).unwrap();
+        let mut w = BitWriter::default();
+        w.write(1, 4).write(0, 3).write(1, 1);
+        w.write(172, 10).write(7, 8).write(511, 10).write(5, 3).write(0x7FF, 11).write(538, 10).write(0xABC, 12).write(0x3FF, 10);
+        w.write(0, 6);
+        assert_eq!(bytes, w.bytes);
+        let decoded = decode_assign_bits(MonsterClassId(1), &bytes, Some(&tables));
+        assert_eq!(decoded, bits);
+        assert_eq!(decoded.stats, stats);
+    }
+
+    #[test]
+    fn extended_assign_stats_reject_the_terminator_and_above() {
+        let tables = WideTables(d2_tables::DataProfile::D2r34Extended);
+        for stat in [0x3FF, 0x400] {
+            let bits = stats_only(vec![SentStat { stat, param: 0, value: 1 }], 0);
+            assert_eq!(encode_assign_bits(MonsterClassId(1), &bits, Some(&tables)), Err(AssignStop::Malformed));
+        }
+    }
+
+    #[test]
+    fn vanilla_assign_stats_reject_stat_ids_past_the_nine_bit_range() {
+        for stat in [0x1FF, 538] {
+            let bits = stats_only(vec![SentStat { stat, param: 0, value: 1 }], 0);
+            assert_eq!(encode_assign_bits(MonsterClassId(1), &bits, Some(&WideTables(d2_tables::DataProfile::D2r34Vanilla))), Err(AssignStop::Malformed));
+            assert_eq!(encode_assign_bits(MonsterClassId(1), &bits, Some(&Tables)), Err(AssignStop::Malformed));
+        }
+    }
+
+    #[test]
+    fn vanilla_assign_stat_bytes_are_unchanged() {
+        let bytes = [0x81, 0xAC, 0x0E, 0xFE, 0x03];
+        let bits = stats_only(vec![SentStat { stat: 172, param: 0, value: 7 }], 6);
+        assert_eq!(encode_assign_bits(MonsterClassId(1), &bits, Some(&Tables)).unwrap(), bytes);
+        assert_eq!(decode_assign_bits(MonsterClassId(1), &bytes, Some(&Tables)), bits);
+        let extended = WideTables(d2_tables::DataProfile::D2r34Extended);
+        let wide = stats_only(vec![SentStat { stat: 172, param: 0, value: 7 }], 4);
+        let wide_bytes = [0x81, 0xAC, 0x1C, 0xFC, 0x0F];
+        assert_eq!(encode_assign_bits(MonsterClassId(1), &wide, Some(&extended)).unwrap(), wide_bytes);
+        assert_eq!(decode_assign_bits(MonsterClassId(1), &wide_bytes, Some(&extended)), wide);
     }
 }

@@ -4,10 +4,14 @@
 #![allow(clippy::all, clippy::pedantic, dead_code, unused_parens, unused_assignments)]
 
 pub use d2_bits::{Error, ErrorKind, Reader, Writer};
+#[allow(unused_imports)]
+use d2_bits::bit_width;
 
 /// The parameters of the root type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Params {}
+pub struct Params {
+    pub wide_stats: bool,
+}
 
 /// The bit body of the server message 0x3E (item stat update): the `data` field of `ItemStats`, from byte 2 to the end of the frame. Bits are read least significant first; the bytes after the last field (the sender's zero filler) stay in `trailing`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -16,7 +20,7 @@ pub struct ItemStatUpdate {
     pub item: SizedValue,
     /// Set when the item is equipped on its owner.
     pub equipped: bool,
-    /// itemstatcost row id.
+    /// itemstatcost row id (9-bit in legacy/vanilla profiles, 10-bit in extended profile).
     pub stat: u16,
     /// New value of the stat.
     pub value: SizedValue,
@@ -42,7 +46,7 @@ impl ItemStatUpdate {
         }
         let mut v_stat: u16 = Default::default();
         {
-            let e = r.bits(9)? as u16;
+            let e = r.bits(bit_width((if p.wide_stats { 10i64 } else { 9i64 }), "stat")?)? as u16;
             v_stat = e;
         }
         let mut v_value: SizedValue = Default::default();
@@ -58,11 +62,16 @@ impl ItemStatUpdate {
         Ok(Self { item: v_item, equipped: v_equipped, stat: v_stat, value: v_value, layer: v_layer, trailing: Vec::new() })
     }
     #[cfg(feature = "server")]
-    #[allow(clippy::all)]
     pub fn write(&self, w: &mut Writer) {
+        self.write_with(w, &Params::default());
+    }
+    /// [`Self::write`] with the root parameters.
+    #[cfg(feature = "server")]
+    #[allow(clippy::all, unused_variables)]
+    pub fn write_with(&self, w: &mut Writer, p: &Params) {
         (&self.item).write(w);
         w.bits(u64::from(*&self.equipped), 1);
-        w.bits(u64::from(*&self.stat), 9);
+        w.bits(u64::from(*&self.stat), ((if p.wide_stats { 10i64 } else { 9i64 })) as u32);
         (&self.value).write(w);
         (&self.layer).write(w);
         w.bytes(&self.trailing);
@@ -70,19 +79,29 @@ impl ItemStatUpdate {
 }
 
 impl ItemStatUpdate {
-    /// Reads one value from the whole buffer; the bytes after it go to `trailing`.
+    /// [`Self::decode_with`] with the default `Params`.
     #[cfg(feature = "client")]
     pub fn decode(data: &[u8]) -> Result<Self, Error> {
+        Self::decode_with(data, &Params::default())
+    }
+    /// Reads one value from the whole buffer; the bytes after it go to `trailing`.
+    #[cfg(feature = "client")]
+    pub fn decode_with(data: &[u8], p: &Params) -> Result<Self, Error> {
         let r = &mut Reader::new(data);
-        let mut v = Self::read(r, &Params::default())?;
+        let mut v = Self::read(r, p)?;
         v.trailing = r.rest();
         Ok(v)
     }
     /// The exact bytes (the inverse of `decode`).
     #[cfg(feature = "server")]
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(&Params::default())
+    }
+    /// [`Self::encode`] with the root parameters.
+    #[cfg(feature = "server")]
+    pub fn encode_with(&self, p: &Params) -> Vec<u8> {
         let mut w = Writer::default();
-        self.write(&mut w);
+        self.write_with(&mut w, p);
         w.finish()
     }
 }

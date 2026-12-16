@@ -2,9 +2,10 @@
 //! with the 1.14d sizer, decode through the catalogue and re-encode to the same bytes. The 0x3E bit body is
 //! also checked through the `item_stat_update` layout.
 
-use d2_gs::d2gs_messages::{s2c, s2c_frame_len, FrameLen, ServerMessage};
-use d2_gs::item_commands::{parse_item_stat, ItemGuid, ItemStat};
-use d2_gs::layout::item_stat_update::{ItemStatUpdate, LayerValue, SizedValue, WideValue};
+use d2_gs::d2gs_messages::{s2c, s2c_frame_len, s2c_frame_len_for_profile, FrameLen, ServerMessage};
+use d2_gs::item_commands::{encode_item_stat_for_profile, parse_item_stat, parse_item_stat_for_profile, ItemGuid, ItemStat};
+use d2_gs::layout::item_stat_update::{ItemStatUpdate, LayerValue, Params, SizedValue, WideValue};
+use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla, Legacy114d};
 
 fn hex(s: &str) -> Vec<u8> {
     let s: String = s.split_whitespace().collect();
@@ -197,4 +198,50 @@ fn ally_party_info_field_order() {
     );
     let catalogue = ServerMessage::AllyPartyInfo(s2c::AllyPartyInfo { is_player: 0, life_percent: 100, unit_id: 1, area: 0 });
     assert_eq!(catalogue.encode(), hex("7f006400010000000000"));
+}
+
+const WIDE: Params = Params { wide_stats: true };
+
+#[test]
+fn wide_item_stat_bodies_agree_with_the_item_command_parser_and_encoder() {
+    for stat in [0u16, 255, 510, 511, 538, 1022] {
+        let frame = encode_item_stat_for_profile(ItemGuid(17), true, stat, 49, 0, D2r34Extended).unwrap();
+        assert_eq!(usize::from(frame[1]), frame.len());
+        let body = ItemStatUpdate::decode_with(&frame[2..], &WIDE).unwrap();
+        assert_eq!(body, ItemStatUpdate { item: narrow(17), equipped: true, stat, value: narrow(49), layer: layer(0), trailing: vec![] });
+        assert_eq!(body.encode_with(&WIDE), frame[2..]);
+        assert_eq!(parse_item_stat_for_profile(&frame, D2r34Extended), Some(ItemStat { item: ItemGuid(17), stat, value: 49, layer: 0 }));
+        let built = ItemStatUpdate { item: dword(0x1234_5678), equipped: false, stat, value: word(0x1234), layer: layer(0x1A5), trailing: vec![] };
+        let frame = encode_item_stat_for_profile(ItemGuid(0x1234_5678), false, stat, 0x1234, 0x1A5, D2r34Extended).unwrap();
+        assert_eq!(built.encode_with(&WIDE), frame[2..]);
+        assert_eq!(parse_item_stat_for_profile(&frame, D2r34Extended), Some(ItemStat { item: ItemGuid(0x1234_5678), stat, value: 0x1234, layer: 0x1A5 }));
+    }
+    assert_eq!(encode_item_stat_for_profile(ItemGuid(17), true, 1023, 49, 0, D2r34Extended), None);
+}
+
+#[test]
+fn vanilla_item_stat_bodies_stay_nine_bit_and_bit_exact() {
+    for profile in [Legacy114d, D2r34Vanilla] {
+        for stat in [0u16, 70, 204, 255, 510] {
+            let frame = encode_item_stat_for_profile(ItemGuid(17), true, stat, 49, 0, profile).unwrap();
+            assert_eq!(frame[2..], ItemStatUpdate { item: narrow(17), equipped: true, stat, value: narrow(49), layer: layer(0), trailing: vec![] }.encode());
+            assert_eq!(parse_item_stat_for_profile(&frame, profile), parse_item_stat(&frame));
+            assert_eq!(parse_item_stat(&frame), Some(ItemStat { item: ItemGuid(17), stat, value: 49, layer: 0 }));
+        }
+        assert_eq!(encode_item_stat_for_profile(ItemGuid(17), true, 511, 49, 0, profile), None);
+    }
+    assert_eq!(encode_item_stat_for_profile(ItemGuid(17), true, 70, 49, 0, D2r34Vanilla).unwrap(), hex("3e07221a110300"));
+}
+
+#[test]
+fn extended_stat_frames_are_one_byte_longer_than_vanilla() {
+    for (op, vanilla, extended) in [(0x1D, 3, 4), (0x1E, 4, 5), (0x1F, 6, 7), (0x20, 10, 11)] {
+        let frame = vec![op; 16];
+        assert_eq!(s2c_frame_len(&frame), FrameLen::Complete(vanilla), "{op:02X}");
+        for profile in [Legacy114d, D2r34Vanilla] {
+            assert_eq!(s2c_frame_len_for_profile(&frame, profile), FrameLen::Complete(vanilla), "{op:02X} {profile:?}");
+        }
+        assert_eq!(s2c_frame_len_for_profile(&frame, D2r34Extended), FrameLen::Complete(extended), "{op:02X} extended");
+    }
+    assert_eq!(s2c_frame_len_for_profile(&hex("0a0001000000"), D2r34Extended), s2c_frame_len(&hex("0a0001000000")));
 }

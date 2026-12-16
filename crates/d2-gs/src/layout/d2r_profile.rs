@@ -2,7 +2,9 @@
 //!
 //! Fixed negotiation block sent before the greeting on connections using native D2R
 //! rules. The host offers a profile (1), the client selects that profile (2) and the host
-//! accepts or rejects it (3). Fields in a successful exchange agree exactly.
+//! accepts or rejects it (3). Fields in a successful exchange agree exactly. `capabilities` includes
+//! opt-in profile bits (such as the extended wide-stat wire encoding) that must agree exactly between
+//! host and client.
 #![allow(clippy::all, clippy::pedantic, dead_code, unused_parens, unused_assignments)]
 
 pub use d2_bits::{Error, ErrorKind, Reader, Writer};
@@ -13,7 +15,9 @@ pub struct Params {}
 
 /// Fixed negotiation block sent before the greeting on connections using native D2R
 /// rules. The host offers a profile (1), the client selects that profile (2) and the host
-/// accepts or rejects it (3). Fields in a successful exchange agree exactly.
+/// accepts or rejects it (3). Fields in a successful exchange agree exactly. `capabilities` includes
+/// opt-in profile bits (such as the extended wide-stat wire encoding) that must agree exactly between
+/// host and client.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct D2rProfile {
     pub kind: u8,

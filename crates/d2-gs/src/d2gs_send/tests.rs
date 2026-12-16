@@ -382,3 +382,79 @@ fn bit_buffer_overflow_sets_end() {
     assert!(bits.end);
     assert_eq!(bits.finish(), vec![0x05]);
 }
+
+mod wide_stats {
+    use super::super::{set_attribute, set_attribute_for_profile, stat_change_player, stat_change_player_for_profile, Halt};
+    use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla, Legacy114d};
+
+    const STATS: [u16; 7] = [0, 254, 255, 510, 511, 538, 1022];
+    const VALUES: [u32; 7] = [0, 0xFE, 0xFF, 0xFFFE, 0xFFFF, 0x1_0000, u32::MAX];
+
+    #[test]
+    fn extended_set_attribute_writes_a_two_byte_stat_id() {
+        for stat in STATS {
+            let [lo, hi] = stat.to_le_bytes();
+            assert_eq!(set_attribute_for_profile(D2r34Extended, stat, 7), Ok(vec![0x1D, lo, hi, 7]));
+            assert_eq!(set_attribute_for_profile(D2r34Extended, stat, 0x1234), Ok(vec![0x1E, lo, hi, 0x34, 0x12]));
+            assert_eq!(set_attribute_for_profile(D2r34Extended, stat, 0x0102_0304), Ok(vec![0x1F, lo, hi, 4, 3, 2, 1]));
+        }
+    }
+
+    #[test]
+    fn extended_set_attribute_keeps_the_value_thresholds() {
+        let op = |value| set_attribute_for_profile(D2r34Extended, 538, value).unwrap();
+        assert_eq!((op(0xFE)[0], op(0xFE).len()), (0x1D, 4));
+        assert_eq!((op(0xFF)[0], op(0xFF).len()), (0x1E, 5));
+        assert_eq!((op(0xFFFE)[0], op(0xFFFE).len()), (0x1E, 5));
+        assert_eq!((op(0xFFFF)[0], op(0xFFFF).len()), (0x1F, 7));
+        assert_eq!(op(u32::MAX), vec![0x1F, 0x1A, 0x02, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn extended_set_attribute_halts_above_the_max_stat_id() {
+        assert_eq!(set_attribute_for_profile(D2r34Extended, 1023, 1), Err(Halt("0x1D/0x1E/0x1F stat > max_stat_id")));
+        assert_eq!(set_attribute_for_profile(D2r34Extended, u16::MAX, 1), Err(Halt("0x1D/0x1E/0x1F stat > max_stat_id")));
+    }
+
+    #[test]
+    fn vanilla_set_attribute_is_byte_exact_with_the_unprofiled_sender() {
+        for profile in [Legacy114d, D2r34Vanilla] {
+            for stat in STATS.into_iter().chain([1023, u16::MAX]) {
+                for value in VALUES {
+                    assert_eq!(set_attribute_for_profile(profile, stat, value), set_attribute(stat, value), "{profile:?} stat {stat} value {value}");
+                }
+            }
+            assert_eq!(set_attribute_for_profile(profile, 254, 7), Ok(vec![0x1D, 254, 7]));
+            assert_eq!(set_attribute_for_profile(profile, 255, 7), Err(Halt("0x1D/0x1E/0x1F stat >= 0xFF")));
+        }
+    }
+
+    #[test]
+    fn extended_stat_change_player_is_eleven_bytes() {
+        for stat in STATS {
+            let [lo, hi] = stat.to_le_bytes();
+            assert_eq!(
+                stat_change_player_for_profile(D2r34Extended, 0x20, 0x0102_0304, stat, 0xFFFF_FFFE),
+                Ok(vec![0x20, 4, 3, 2, 1, lo, hi, 0xFE, 0xFF, 0xFF, 0xFF])
+            );
+        }
+        assert_eq!(stat_change_player_for_profile(D2r34Extended, 0x20, 1, 1023, 0), Err(Halt("0x20 stat > max_stat_id")));
+    }
+
+    #[test]
+    fn vanilla_stat_change_player_is_byte_exact_with_the_unprofiled_sender() {
+        for profile in [Legacy114d, D2r34Vanilla] {
+            for stat in STATS.into_iter().chain([1023, u16::MAX]) {
+                for value in VALUES {
+                    assert_eq!(
+                        stat_change_player_for_profile(profile, 0x20, 0x0102_0304, stat, value),
+                        stat_change_player(0x20, 0x0102_0304, stat, value),
+                        "{profile:?} stat {stat} value {value}"
+                    );
+                }
+            }
+            assert_eq!(stat_change_player_for_profile(profile, 0x20, 1, 254, 5).map(|v| v.len()), Ok(10));
+            assert_eq!(stat_change_player_for_profile(profile, 0x20, 1, 255, 5), Err(Halt("0x20 stat >= 0xFF")));
+        }
+    }
+}

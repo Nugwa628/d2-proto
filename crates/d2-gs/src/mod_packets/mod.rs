@@ -64,6 +64,170 @@ pub trait ModPacketTables: Send + Sync {
     fn state_stat_width(&self, _stat: u16) -> Option<SendWidth> {
         None
     }
+
+    /// Active data profile for stat-ID wire widths (`0xA8`/`0xAA`, `0x1D`–`0x20`).
+    /// Defaults to the profile of `item_tables()` or `assign_tables()`, else `DataProfile::D2r34Vanilla`.
+    fn data_profile(&self) -> d2_tables::DataProfile {
+        self.item_tables()
+            .map(SaveTables::data_profile)
+            .or_else(|| self.assign_tables().map(AssignTables::data_profile))
+            .unwrap_or(d2_tables::DataProfile::D2r34Vanilla)
+    }
+}
+
+/// Data profile of an optional host table set (vanilla without tables).
+#[cfg(any(feature = "client", feature = "server"))]
+fn profile_of(tables: Option<&dyn ModPacketTables>) -> d2_tables::DataProfile {
+    tables.map_or(d2_tables::DataProfile::D2r34Vanilla, ModPacketTables::data_profile)
+}
+
+/// Extended-profile fixed-width stat packet (`0x1D`–`0x20`) with a 16-bit stat id.
+#[cfg(any(feature = "client", feature = "server"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WideStat {
+    opcode: u8,
+    unit_id: u32,
+    stat: u16,
+    value: i32,
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl WideStat {
+    const OPCODES: [u8; 4] = [0x1D, 0x1E, 0x1F, 0x20];
+
+    /// Whether `profile` carries `opcode` with the 16-bit stat id layout.
+    fn applies(profile: d2_tables::DataProfile, opcode: Option<u8>) -> bool {
+        profile.is_extended() && opcode.is_some_and(|op| Self::OPCODES.contains(&op))
+    }
+
+    fn variant(opcode: u8) -> &'static str {
+        match opcode {
+            0x1D => "StatByte",
+            0x1E => "StatWord",
+            0x1F => "StatDword",
+            _ => "UnitStat",
+        }
+    }
+
+    fn check_stat(&self, profile: d2_tables::DataProfile) -> Result<(), String> {
+        if self.stat > profile.max_stat_id() {
+            return Err(format!(
+                "0x{:02X} stat id {} exceeds the profile maximum {}",
+                self.opcode,
+                self.stat,
+                profile.max_stat_id()
+            ));
+        }
+        Ok(())
+    }
+
+    fn from_frame(frame: &[u8], profile: d2_tables::DataProfile) -> Result<Self, String> {
+        let opcode = *frame.first().ok_or_else(|| "empty S2C frame".to_owned())?;
+        match crate::d2gs_messages::s2c_frame_len_for_profile(frame, profile) {
+            crate::d2gs_messages::FrameLen::Complete(n) if n == frame.len() => {}
+            crate::d2gs_messages::FrameLen::Complete(n) => {
+                return Err(format!(
+                    "0x{opcode:02X} frame is {} byte(s), expected {n}",
+                    frame.len()
+                ));
+            }
+            _ => return Err(format!("0x{opcode:02X} frame cannot be sized")),
+        }
+        let le16 = |at: usize| u16::from_le_bytes([frame[at], frame[at + 1]]);
+        let le32 = |at: usize| i32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
+        let out = match opcode {
+            0x1D => Self { opcode, unit_id: 0, stat: le16(1), value: i32::from(frame[3]) },
+            0x1E => Self { opcode, unit_id: 0, stat: le16(1), value: i32::from(le16(3)) },
+            0x1F => Self { opcode, unit_id: 0, stat: le16(1), value: le32(3) },
+            _ => Self { opcode, unit_id: le32(1) as u32, stat: le16(5), value: le32(7) },
+        };
+        out.check_stat(profile)?;
+        Ok(out)
+    }
+
+    fn to_frame(&self, profile: d2_tables::DataProfile) -> Result<Vec<u8>, String> {
+        self.check_stat(profile)?;
+        let mut out = vec![self.opcode];
+        if self.opcode == 0x20 {
+            out.extend_from_slice(&self.unit_id.to_le_bytes());
+        }
+        out.extend_from_slice(&self.stat.to_le_bytes());
+        match self.opcode {
+            0x1D => out.push(u8::try_from(self.value).map_err(|_| "0x1D value out of u8 range".to_owned())?),
+            0x1E => out.extend_from_slice(
+                &u16::try_from(self.value).map_err(|_| "0x1E value out of u16 range".to_owned())?.to_le_bytes(),
+            ),
+            _ => out.extend_from_slice(&self.value.to_le_bytes()),
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "client")]
+    fn to_json(&self) -> Value {
+        let (stat, value) = (self.stat, self.value);
+        match self.opcode {
+            0x1D => serde_json::json!({ "StatByte": { "stat": stat, "value": value as u8 } }),
+            0x1E => serde_json::json!({ "StatWord": { "stat": stat, "value": value as u16 } }),
+            0x1F => serde_json::json!({ "StatDword": { "stat": stat, "value": value } }),
+            _ => serde_json::json!({ "UnitStat": { "unit_id": self.unit_id, "stat": stat, "value": value } }),
+        }
+    }
+
+    /// Parses `{"StatByte"|"StatWord"|"StatDword"|"UnitStat": {...}}`; `None` for any other JSON.
+    fn from_json(value: &Value) -> Option<Result<Self, String>> {
+        let root = value.as_object()?;
+        let opcode = Self::OPCODES.into_iter().find(|&op| root.contains_key(Self::variant(op)))?;
+        let name = Self::variant(opcode);
+        Some((|| {
+            let obj = root[name].as_object().ok_or_else(|| format!("{name} must be an object"))?;
+            let field = |key: &str| obj.get(key).ok_or_else(|| format!("{name} missing {key}"));
+            let stat = field("stat")?
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or_else(|| format!("{name} stat must be a u16"))?;
+            let raw = field("value")?;
+            let value = match opcode {
+                0x1D => raw.as_u64().and_then(|v| u8::try_from(v).ok()).map(i32::from),
+                0x1E => raw.as_u64().and_then(|v| u16::try_from(v).ok()).map(i32::from),
+                _ => raw.as_i64().and_then(|v| i32::try_from(v).ok()),
+            }
+            .ok_or_else(|| format!("{name} value out of range"))?;
+            let unit_id = if opcode == 0x20 {
+                field("unit_id")?
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| format!("{name} unit_id must be a u32"))?
+            } else {
+                0
+            };
+            Ok(Self { opcode, unit_id, stat, value })
+        })())
+    }
+
+    fn write_bin(&self, w: &mut BinWriter) {
+        if self.opcode == 0x20 {
+            w.write_u32(self.unit_id);
+        }
+        w.write_u16(self.stat);
+        match self.opcode {
+            0x1D => w.write_u8(self.value as u8),
+            0x1E => w.write_u16(self.value as u16),
+            _ => w.write_i32(self.value),
+        }
+    }
+
+    fn read_bin(opcode: u8, payload: &[u8]) -> Result<Self, String> {
+        let mut r = BinReader::new(payload);
+        let unit_id = if opcode == 0x20 { r.read_u32()? } else { 0 };
+        let stat = r.read_u16()?;
+        let value = match opcode {
+            0x1D => i32::from(r.read_u8()?),
+            0x1E => i32::from(r.read_u16()?),
+            _ => r.read_i32()?,
+        };
+        r.finish()?;
+        Ok(Self { opcode, unit_id, stat, value })
+    }
 }
 
 /// Decoded item position (`Ground` for modes 3/5, `Stored` otherwise).
@@ -319,6 +483,13 @@ pub fn encode_s2c_bytes_from_json_with_tables(
     value: &Value,
     tables: Option<&dyn ModPacketTables>,
 ) -> Result<(u8, Vec<u8>), String> {
+    let profile = profile_of(tables);
+    if profile.is_extended()
+        && let Some(wide) = WideStat::from_json(value)
+    {
+        let wide = wide?;
+        return Ok((wide.opcode, wide.to_frame(profile)?));
+    }
     let mut normalized = value.clone();
     if let Some(tables) = tables {
         reencode_s2c_bitstreams(&mut normalized, tables)?;
@@ -340,6 +511,11 @@ pub fn decode_s2c_frame_to_json_with_tables(
     frame: &[u8],
     tables: Option<&dyn ModPacketTables>,
 ) -> Result<(u8, Value), String> {
+    let profile = profile_of(tables);
+    if WideStat::applies(profile, frame.first().copied()) {
+        let wide = WideStat::from_frame(frame, profile)?;
+        return Ok((wide.opcode, wide.to_json()));
+    }
     let msg = ServerMessage::decode(frame).map_err(|e| e.to_string())?;
     let op = msg.opcode();
     let json = encode_s2c_json_with_tables(&msg, frame, tables)?;
@@ -404,7 +580,7 @@ pub fn encode_s2c_json_with_tables(
         }
         ServerMessage::SetState(_) => {
             if let Ok((StateMessage::Set { stats, .. }, _)) =
-                crate::unit_states::decode_state_message(raw_frame, |id| {
+                crate::unit_states::decode_state_message_for_profile(raw_frame, tables.data_profile(), |id| {
                     tables.state_stat_width(id)
                 })
                 && let Some(obj) = json.get_mut("SetState").and_then(Value::as_object_mut)
@@ -419,7 +595,7 @@ pub fn encode_s2c_json_with_tables(
         }
         ServerMessage::AddState(_) => {
             if let Ok((StateMessage::All { states, .. }, _)) =
-                crate::unit_states::decode_state_message(raw_frame, |id| {
+                crate::unit_states::decode_state_message_for_profile(raw_frame, tables.data_profile(), |id| {
                     tables.state_stat_width(id)
                 })
                 && let Some(obj) = json.get_mut("AddState").and_then(Value::as_object_mut)
@@ -536,7 +712,7 @@ fn reencode_s2c_bitstreams(value: &mut Value, tables: &dyn ModPacketTables) -> R
                 state,
                 stats: decoded.into_iter().map(Into::into).collect(),
             }
-            .to_server_message(|id| tables.state_stat_width(id))
+            .to_server_message_for_profile(tables.data_profile(), |id| tables.state_stat_width(id))
             .map_err(|e| format!("failed to encode 0xA8 state stats: {e}"))?;
             if let ServerMessage::SetState(set) = msg {
                 obj.insert(
@@ -576,7 +752,7 @@ fn reencode_s2c_bitstreams(value: &mut Value, tables: &dyn ModPacketTables) -> R
                 unit_id,
                 states,
             }
-            .to_server_message(|id| tables.state_stat_width(id))
+            .to_server_message_for_profile(tables.data_profile(), |id| tables.state_stat_width(id))
             .map_err(|e| format!("failed to encode 0xAA state list: {e}"))?;
             if let ServerMessage::AddState(add) = msg {
                 obj.insert(
@@ -660,7 +836,7 @@ fn unpack_stat_list(
 ) -> Result<Vec<DecodedItemStat>, String> {
     let mut out = Vec::new();
     for s in &list.stats {
-        if s.id == 511 {
+        if s.id == tables.stat_id_terminator() {
             break;
         }
         let param = s.param.unwrap_or(0) as u32;
@@ -695,11 +871,12 @@ fn pack_stat_list(
     stats: &[DecodedItemStat],
     tables: &dyn SaveTables,
 ) -> Result<item_layout::StatList, String> {
+    let stat_end = tables.stat_id_terminator();
     let mut out = Vec::with_capacity(stats.len() + 1);
     let mut idx = 0;
     while idx < stats.len() {
         let cur = stats[idx];
-        if cur.id >= 511 {
+        if cur.id >= stat_end {
             return Err(format!("invalid item stat id {}", cur.id));
         }
         let cols = tables
@@ -748,7 +925,7 @@ fn pack_stat_list(
         idx += 1;
     }
     out.push(item_layout::Stat {
-        id: 511,
+        id: stat_end,
         param: None,
         value: None,
         value2: None,
@@ -1644,5 +1821,204 @@ mod tests {
         let (_, rt_a8) =
             decode_s2c_frame_to_json_with_tables(&mutated_a8, Some(&tables)).unwrap();
         assert_eq!(rt_a8["SetState"]["decoded_stats"][0]["value"], 75);
+    }
+
+    /// Stat rows for the ids at the edges of the vanilla and extended ranges.
+    struct WideItemTables(d2_tables::DataProfile);
+
+    impl SaveTables for WideItemTables {
+        fn stat(&self, id: u16) -> Option<StatColumns> {
+            Some(match id {
+                31 | 72 | 73 => return TestTables.stat(id),
+                0 | 255 | 510 | 511 => StatColumns { save_bits: 10, save_add: 32, ..StatColumns::default() },
+                538 => StatColumns { save_bits: 12, save_param_bits: 6, ..StatColumns::default() },
+                _ => return None,
+            })
+        }
+
+        fn base(&self, code: [u8; 4]) -> Option<BaseColumns> {
+            TestTables.base(code)
+        }
+
+        fn data_profile(&self) -> d2_tables::DataProfile {
+            self.0
+        }
+    }
+
+    fn wide_item(stats: Vec<DecodedItemStat>) -> DecodedItem {
+        DecodedItem {
+            id: 4242,
+            action: 0x00,
+            code: Some("cap".into()),
+            flags: ITEM_FLAG_IDENTIFIED,
+            format: 101,
+            mode: 3,
+            position: DecodedItemPosition::Ground { x: 5100, y: 5200 },
+            n_socketed: None,
+            ilvl: Some(85),
+            quality: Some(2),
+            gfx: None,
+            auto_affix: None,
+            quality_data: None,
+            runeword: None,
+            ear: None,
+            personal_name: None,
+            defense: Some(12),
+            durability: Some(9),
+            max_durability: Some(12),
+            quantity: None,
+            gold: None,
+            quest_difficulty: None,
+            sockets: None,
+            set_mask: None,
+            stats,
+            set_stats: Vec::new(),
+            runeword_stats: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extended_item_bits_round_trip_wide_stat_ids() {
+        let tables = WideItemTables(d2_tables::DataProfile::D2r34Extended);
+        let stats: Vec<_> = [(0, 0, -20), (255, 0, 300), (510, 0, 5), (511, 0, -1), (538, 33, 4000)]
+            .into_iter()
+            .map(|(id, param, value)| DecodedItemStat { id, param, value })
+            .collect();
+        let item = wide_item(stats.clone());
+        let bits = encode_item_bits(&item, &tables).unwrap();
+        let decoded = decode_item_bits(4242, 0x00, &bits, &tables).unwrap();
+        assert_eq!(decoded.stats, stats);
+        assert_eq!(encode_item_bits(&decoded, &tables).unwrap(), bits);
+    }
+
+    /// Table set with the extended profile and wide state stat widths.
+    struct ExtendedStateTables(d2_tables::DataProfile);
+
+    impl ModPacketTables for ExtendedStateTables {
+        fn state_stat_width(&self, stat: u16) -> Option<SendWidth> {
+            match stat {
+                39 | 511 => Some(SendWidth { bits: 10, param_bits: 0, signed: true }),
+                538 => Some(SendWidth { bits: 12, param_bits: 6, signed: false }),
+                _ => None,
+            }
+        }
+
+        fn data_profile(&self) -> d2_tables::DataProfile {
+            self.0
+        }
+    }
+
+    const EXTENDED_STAT_IDS: [u16; 5] = [0, 255, 511, 538, 1022];
+
+    #[test]
+    fn extended_state_packets_round_trip_json() {
+        let tables = ExtendedStateTables(d2_tables::DataProfile::D2r34Extended);
+        let profile = tables.data_profile();
+        let stats = vec![
+            StateStat { stat: 511, param: 0, value: -7 },
+            StateStat { stat: 538, param: 33, value: 4000 },
+        ];
+        let raw_a8 = StateMessage::Set { unit_type: 0, unit_id: 9, state: 20, stats: stats.clone() }
+            .to_server_message_for_profile(profile, |id| tables.state_stat_width(id))
+            .unwrap()
+            .encode();
+        let (op, json) = decode_s2c_frame_to_json_with_tables(&raw_a8, Some(&tables)).unwrap();
+        assert_eq!(op, 0xA8);
+        assert_eq!(json["SetState"]["decoded_stats"][0]["stat"], 511);
+        assert_eq!(json["SetState"]["decoded_stats"][1]["stat"], 538);
+        assert_eq!(encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).unwrap(), (0xA8, raw_a8));
+
+        let raw_aa = StateMessage::All { unit_type: 1, unit_id: 5, states: vec![(20, Some(stats)), (21, None)] }
+            .to_server_message_for_profile(profile, |id| tables.state_stat_width(id))
+            .unwrap()
+            .encode();
+        let (op, json) = decode_s2c_frame_to_json_with_tables(&raw_aa, Some(&tables)).unwrap();
+        assert_eq!(op, 0xAA);
+        assert_eq!(json["AddState"]["decoded_states"][0]["stats"][1]["stat"], 538);
+        assert_eq!(encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).unwrap(), (0xAA, raw_aa));
+    }
+
+    fn wide_frame(opcode: u8, stat: u16) -> Vec<u8> {
+        let mut f = vec![opcode];
+        if opcode == 0x20 {
+            f.extend_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        }
+        f.extend_from_slice(&stat.to_le_bytes());
+        match opcode {
+            0x1D => f.push(0x7B),
+            0x1E => f.extend_from_slice(&0xBEEF_u16.to_le_bytes()),
+            _ => f.extend_from_slice(&(-123_456_i32).to_le_bytes()),
+        }
+        f
+    }
+
+    #[test]
+    fn extended_fixed_width_stat_packets_round_trip_json() {
+        let tables = ExtendedStateTables(d2_tables::DataProfile::D2r34Extended);
+        for opcode in [0x1D_u8, 0x1E, 0x1F, 0x20] {
+            for stat in EXTENDED_STAT_IDS {
+                let frame = wide_frame(opcode, stat);
+                let (op, json) = decode_s2c_frame_to_json_with_tables(&frame, Some(&tables)).unwrap();
+                assert_eq!(op, opcode);
+                let body = json.as_object().unwrap().values().next().unwrap();
+                assert_eq!(body["stat"], stat, "op {opcode:#x}");
+                assert_eq!(
+                    encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).unwrap(),
+                    (opcode, frame),
+                    "op {opcode:#x} stat {stat}"
+                );
+            }
+            let bad_stat = wide_frame(opcode, 1023);
+            assert!(decode_s2c_frame_to_json_with_tables(&bad_stat, Some(&tables)).is_err());
+            let ok = wide_frame(opcode, 1022);
+            let json = decode_s2c_frame_to_json_with_tables(&ok, Some(&tables)).unwrap().1;
+            let name = json.as_object().unwrap().keys().next().unwrap().clone();
+            let mut over = json.clone();
+            over[&name]["stat"] = serde_json::json!(1023);
+            assert!(encode_s2c_bytes_from_json_with_tables(&over, Some(&tables)).is_err());
+            assert!(decode_s2c_frame_to_json_with_tables(&ok[..ok.len() - 1], Some(&tables)).is_err());
+            let mut trailing = ok.clone();
+            trailing.push(0);
+            assert!(decode_s2c_frame_to_json_with_tables(&trailing, Some(&tables)).is_err());
+        }
+    }
+
+    #[test]
+    fn vanilla_state_and_stat_packets_keep_narrow_layout_json() {
+        let tables = ExtendedStateTables(d2_tables::DataProfile::D2r34Vanilla);
+        let frame = [0x1D, 39, 0x7B];
+        let (_, json) = decode_s2c_frame_to_json_with_tables(&frame, Some(&tables)).unwrap();
+        assert_eq!(json, serde_json::json!({ "StatByte": { "stat": 39, "value": 123 } }));
+        assert_eq!(encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).unwrap(), (0x1D, frame.to_vec()));
+        assert!(decode_s2c_frame_to_json_with_tables(&wide_frame(0x1D, 511), Some(&tables)).is_err());
+        let json = serde_json::json!({ "StatByte": { "stat": 511, "value": 1 } });
+        assert!(encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).is_err());
+
+        let raw = StateMessage::Set {
+            unit_type: 0,
+            unit_id: 1,
+            state: 3,
+            stats: vec![StateStat { stat: 39, param: 0, value: -25 }],
+        }
+        .to_server_message(|id| tables.state_stat_width(id))
+        .unwrap()
+        .encode();
+        let (_, json) = decode_s2c_frame_to_json_with_tables(&raw, Some(&tables)).unwrap();
+        assert_eq!(json["SetState"]["decoded_stats"][0]["value"], -25);
+        assert_eq!(encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).unwrap().1, raw);
+    }
+
+    #[test]
+    fn item_bits_reject_stat_ids_at_or_past_the_terminator() {
+        let stat = |id| vec![DecodedItemStat { id, param: 0, value: 1 }];
+        let extended = WideItemTables(d2_tables::DataProfile::D2r34Extended);
+        for id in [0x3FF, 0x400] {
+            assert!(encode_item_bits(&wide_item(stat(id)), &extended).is_err(), "extended {id}");
+        }
+        let vanilla = WideItemTables(d2_tables::DataProfile::D2r34Vanilla);
+        for id in [0x1FF, 538] {
+            assert!(encode_item_bits(&wide_item(stat(id)), &vanilla).is_err(), "vanilla {id}");
+        }
+        assert!(encode_item_bits(&wide_item(stat(510)), &vanilla).is_ok());
     }
 }

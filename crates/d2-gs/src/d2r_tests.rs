@@ -261,3 +261,146 @@ fn mod_handshake_accepts_valid_mods_and_rejects_missing_or_outdated() {
         other => panic!("expected ModNegotiationError::Rejected, got {other:?}"),
     }
 }
+
+#[test]
+fn wide_stats_capability_constants_extend_without_changing_the_native_masks() {
+    assert_eq!(CAP_WIDE_STATS, 1024);
+    assert_eq!(ALL_CAPABILITIES, 927);
+    assert_eq!(EXTENDED_CAPABILITIES, ALL_CAPABILITIES | CAP_WIDE_STATS);
+    assert_eq!(EXTENDED_STASH_CAPABILITIES, STASH_CAPABILITIES | CAP_WIDE_STATS);
+    assert_eq!(ALL_CAPABILITIES & CAP_WIDE_STATS, 0);
+    assert_eq!(STASH_CAPABILITIES & CAP_WIDE_STATS, 0);
+}
+
+#[test]
+fn data_profile_follows_the_wide_stats_capability() {
+    use d2_tables::DataProfile;
+
+    for (caps, profile, bits, terminator) in [
+        (ALL_CAPABILITIES, DataProfile::D2r34Vanilla, 9, 0x1FF),
+        (STASH_CAPABILITIES, DataProfile::D2r34Vanilla, 9, 0x1FF),
+        (EXTENDED_CAPABILITIES, DataProfile::D2r34Extended, 10, 0x3FF),
+        (EXTENDED_STASH_CAPABILITIES, DataProfile::D2r34Extended, 10, 0x3FF),
+    ] {
+        let p = Profile::new(95032, caps);
+        assert_eq!(p.data_profile(), profile);
+        assert_eq!(p.stat_id_bits(), bits);
+        assert_eq!(p.stat_id_terminator(), terminator);
+        assert_eq!(p.stat_id_bits(), profile.stat_id_bits());
+        assert_eq!(p.stat_id_terminator(), profile.stat_id_terminator());
+    }
+
+    for base in [REQUIRED_CAPABILITIES, ALL_CAPABILITIES, STASH_CAPABILITIES] {
+        for build in [93847, 95032] {
+            let extended = Profile::for_data_profile(build, base, DataProfile::D2r34Extended);
+            assert_eq!(extended, Profile::new(build, base | CAP_WIDE_STATS));
+            assert!(extended.supports(CAP_WIDE_STATS));
+            let vanilla = Profile::for_data_profile(build, base | CAP_WIDE_STATS, DataProfile::D2r34Vanilla);
+            assert_eq!(vanilla, Profile::new(build, base));
+            assert!(!vanilla.supports(CAP_WIDE_STATS));
+            let legacy = Profile::for_data_profile(build, base, DataProfile::Legacy114d);
+            assert_eq!(legacy, vanilla);
+        }
+    }
+
+    let stash = Profile::new(95032, STASH_CAPABILITIES);
+    assert_eq!(stash.with_data_profile(DataProfile::D2r34Extended), Profile::new(95032, EXTENDED_STASH_CAPABILITIES));
+    assert_eq!(stash.with_data_profile(DataProfile::D2r34Extended).with_data_profile(DataProfile::D2r34Vanilla), stash);
+    let custom = Profile { save_version: 104, layout: 1, ..PROFILE };
+    let widened = custom.with_data_profile(DataProfile::D2r34Extended);
+    assert_eq!((widened.save_version, widened.layout, widened.build), (104, 1, 95032));
+    assert_eq!(widened.capabilities, EXTENDED_CAPABILITIES);
+}
+
+#[test]
+fn extended_profiles_validate_and_keep_shared_stash_detection() {
+    assert!(Profile::new(95032, EXTENDED_CAPABILITIES).validate().is_ok());
+    assert!(Profile::new(93847, EXTENDED_CAPABILITIES).validate().is_ok());
+    assert!(Profile::new(95032, EXTENDED_STASH_CAPABILITIES).validate().is_ok());
+    assert!(Profile::new(95032, REQUIRED_CAPABILITIES | CAP_WIDE_STATS).validate().is_ok());
+    assert!(!Profile::new(95032, CAP_WIDE_STATS).validate().is_ok());
+
+    assert!(!Profile::new(95032, ALL_CAPABILITIES).shared_stash());
+    assert!(!Profile::new(95032, EXTENDED_CAPABILITIES).shared_stash());
+    assert!(Profile::new(95032, STASH_CAPABILITIES).shared_stash());
+    assert!(Profile::new(95032, EXTENDED_STASH_CAPABILITIES).shared_stash());
+    assert!(!Profile::new(93847, EXTENDED_STASH_CAPABILITIES).shared_stash());
+    assert!(!Profile { layout: 1, ..Profile::new(95032, EXTENDED_STASH_CAPABILITIES) }.shared_stash());
+    assert!(!Profile { save_version: 104, ..Profile::new(95032, EXTENDED_STASH_CAPABILITIES) }.shared_stash());
+}
+
+#[test]
+fn unknown_capability_bits_are_still_rejected_beside_wide_stats() {
+    for caps in [
+        ALL_CAPABILITIES | 0x20,
+        EXTENDED_CAPABILITIES | 0x20,
+        STASH_CAPABILITIES | 0x20,
+        EXTENDED_STASH_CAPABILITIES | 0x20,
+        EXTENDED_CAPABILITIES | (1 << 11),
+        EXTENDED_STASH_CAPABILITIES | (1 << 31),
+    ] {
+        let p = Profile::new(95032, caps);
+        assert_eq!(p.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(p.hello().is_err());
+        let mut conn = wire([]);
+        assert!(negotiate_server(&mut conn, p).is_err());
+        assert!(conn.output.is_empty());
+    }
+}
+
+#[test]
+fn extended_profiles_negotiate_end_to_end_with_the_mod_protocol() {
+    for caps in [EXTENDED_CAPABILITIES, EXTENDED_STASH_CAPABILITIES] {
+        let p = Profile::new(95032, caps);
+        assert!(p.supports(CAP_MOD_PROTOCOL));
+        assert_eq!(p.shared_stash(), caps == EXTENDED_STASH_CAPABILITIES);
+        let hello = p.hello().unwrap();
+        assert_eq!(&hello[16..20], &caps.to_le_bytes());
+        let select = p.select(&hello).unwrap();
+        let mut server_input = select.to_vec();
+        server_input.extend(ModHandshake::default().encode().unwrap());
+        let mut server = wire(server_input.clone());
+        negotiate_server(&mut server, p).unwrap();
+        let mut result = hello;
+        result[4] = 3;
+        let mut expected = [hello, result].concat();
+        expected.extend(ModManifest::default().encode().unwrap());
+        expected.extend(ModReject::accepted().encode().unwrap());
+        assert_eq!(server.output, expected);
+        let negotiated_len = server.output.len() as u64;
+        server.output.extend_from_slice(&[0xAF, 1]);
+        let mut client = wire(server.output);
+        negotiate_client(&mut client, p).unwrap();
+        assert_eq!(client.input.position(), negotiated_len);
+        assert_eq!(client.output, server_input);
+        assert!(p.accepted(&result).is_ok());
+    }
+}
+
+#[test]
+fn vanilla_and_extended_endpoints_fail_fast_with_a_capability_mismatch() {
+    for (vanilla_caps, extended_caps) in [
+        (ALL_CAPABILITIES, EXTENDED_CAPABILITIES),
+        (STASH_CAPABILITIES, EXTENDED_STASH_CAPABILITIES),
+    ] {
+        let vanilla = Profile::new(95032, vanilla_caps);
+        let extended = Profile::new(95032, extended_caps);
+        for (host, client) in [(extended, vanilla), (vanilla, extended)] {
+            assert!(client.select(&host.hello().unwrap()).is_err());
+            let selection = client.select(&client.hello().unwrap()).unwrap();
+            let (result, accepted) = host.answer(&selection).unwrap();
+            assert!(!accepted);
+            assert_eq!(result[5], 4);
+            assert_eq!(client.accepted(&result).unwrap_err().kind(), ErrorKind::ConnectionRefused);
+
+            let mut server = wire(selection);
+            assert!(negotiate_server(&mut server, host).is_err());
+            assert_eq!(server.output.len(), 48);
+            assert_eq!(server.output[29], 4);
+            let mut conn = wire(server.output);
+            // The mismatched client already rejects the host hello and writes nothing.
+            assert_eq!(negotiate_client(&mut conn, client).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert!(conn.output.is_empty());
+        }
+    }
+}

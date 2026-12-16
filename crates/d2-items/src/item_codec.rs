@@ -32,6 +32,10 @@ pub trait ItemSaveData {
     fn stat_id(&self, name: &str) -> Option<u32>;
     fn item_layout(&self, code: &str) -> Option<ItemSaveLayout>;
     fn item_is(&self, code: &str, target: &str) -> bool;
+    /// The data profile whose stat-id width these tables use.
+    fn data_profile(&self) -> d2_tables::DataProfile {
+        d2_tables::DataProfile::D2r34Vanilla
+    }
 }
 
 pub const F_IDENTIFIED: u32 = 0x10;
@@ -209,6 +213,10 @@ impl<D: ItemSaveData + ?Sized> SaveTables for Columns<'_, D> {
             ..StatColumns::default()
         })
     }
+
+    fn data_profile(&self) -> d2_tables::DataProfile {
+        self.0.data_profile()
+    }
 }
 
 /// [`ItemSaveData`] as the run-time tables of the generated item layout.
@@ -256,6 +264,10 @@ impl ItemSaveData for TablesData<'_> {
             _ => false,
         }
     }
+
+    fn data_profile(&self) -> d2_tables::DataProfile {
+        self.0.data_profile()
+    }
 }
 
 /// Stat ids of the layout fields outside the stat lists.
@@ -263,7 +275,6 @@ const STAT_ARMOR_CLASS: u32 = 31;
 const STAT_DURABILITY: u32 = 72;
 const STAT_MAX_DURABILITY: u32 = 73;
 const STAT_QUEST_DIFFICULTY: u32 = 356;
-const STAT_END: u16 = 0x1FF;
 
 fn save_add(gd: &(impl ItemSaveData + ?Sized), id: u32) -> Result<i64, String> {
     gd.stat_encoding(id).map(|e| e.save_add).ok_or_else(|| format!("no stat {id}"))
@@ -305,11 +316,12 @@ fn layout_gold(g: Option<(u32, u32)>) -> Option<layout::GoldAmount> {
     g.map(|(big, amount)| layout::GoldAmount { big: big != 0, amount: u64::from(amount) })
 }
 
-/// A stat list of the layout (with its 511 terminator) as stats: a damage lead's following values become stats of
-/// their own ids.
+/// A stat list of the layout (with its profile's terminator) as stats: a damage lead's following values become stats
+/// of their own ids.
 fn stats_of(list: &layout::StatList, gd: &(impl ItemSaveData + ?Sized)) -> Result<Vec<Stat>, String> {
+    let stat_end = gd.data_profile().stat_id_terminator();
     let mut out = Vec::new();
-    for s in list.stats.iter().filter(|s| s.id != STAT_END) {
+    for s in list.stats.iter().filter(|s| s.id != stat_end) {
         let id = u32::from(s.id);
         let lead = gd.stat_encoding(id).ok_or_else(|| format!("unknown stat id {id}"))?;
         if lead.save_bits == 0 {
@@ -325,13 +337,14 @@ fn stats_of(list: &layout::StatList, gd: &(impl ItemSaveData + ?Sized)) -> Resul
     Ok(out)
 }
 
-/// Stats as a layout stat list (with its 511 terminator); the inverse of [`stats_of`], with its checks.
+/// Stats as a layout stat list (with its profile's terminator); the inverse of [`stats_of`], with its checks.
 fn layout_stats(list: &[Stat], gd: &(impl ItemSaveData + ?Sized)) -> Result<layout::StatList, String> {
+    let stat_end = gd.data_profile().stat_id_terminator();
     let mut stats = Vec::new();
     let mut i = 0;
     while i < list.len() {
         let s = &list[i];
-        if s.id >= 0x1ff {
+        if s.id >= u32::from(stat_end) {
             return Err(format!("invalid item stat id {}", s.id));
         }
         let d = gd.stat_encoding(s.id).ok_or_else(|| format!("unknown stat id {}", s.id))?;
@@ -366,7 +379,7 @@ fn layout_stats(list: &[Stat], gd: &(impl ItemSaveData + ?Sized)) -> Result<layo
         });
         i += 1 + followers.len();
     }
-    stats.push(layout::Stat { id: STAT_END, ..layout::Stat::default() });
+    stats.push(layout::Stat { id: stat_end, ..layout::Stat::default() });
     Ok(layout::StatList { stats })
 }
 
@@ -856,6 +869,175 @@ mod tests {
                     .unwrap_err()
                     .contains(&format!("parameter {param} does not fit {width} save bits"))
             );
+        }
+    }
+
+    /// Every stat id below the profile's terminator is an 8-bit stat without a parameter.
+    struct Profiled(d2_tables::DataProfile);
+
+    impl ItemSaveData for Profiled {
+        fn stat_encoding(&self, id: u32) -> Option<ItemStatEncoding<'_>> {
+            (id < u32::from(self.0.stat_id_terminator()))
+                .then_some(ItemStatEncoding { name: "fixture", save_bits: 8, save_add: 0, save_param_bits: 0 })
+        }
+
+        fn stat_id(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn item_layout(&self, _: &str) -> Option<ItemSaveLayout> {
+            None
+        }
+
+        fn item_is(&self, _: &str, _: &str) -> bool {
+            false
+        }
+
+        fn data_profile(&self) -> d2_tables::DataProfile {
+            self.0
+        }
+    }
+
+    impl SaveTables for Profiled {
+        fn base(&self, _: [u8; 4]) -> Option<BaseColumns> {
+            Some(BaseColumns::default())
+        }
+
+        fn stat(&self, id: u16) -> Option<StatColumns> {
+            (id < self.0.stat_id_terminator()).then_some(StatColumns { save_bits: 8, ..StatColumns::default() })
+        }
+
+        fn data_profile(&self) -> d2_tables::DataProfile {
+            self.0
+        }
+    }
+
+    fn id_value_wire(id_bits: u32, ids: &[(u64, u64)], end: u64) -> Vec<u8> {
+        let mut w = crate::stream::Writer::default();
+        for &(id, value) in ids {
+            w.bits(id, id_bits);
+            w.bits(value, 8);
+        }
+        w.bits(end, id_bits);
+        w.finish()
+    }
+
+    #[test]
+    fn extended_profile_round_trips_ten_bit_stat_ids() {
+        use d2_tables::DataProfile::D2r34Extended;
+
+        let list = [stat(0, 0, 1), stat(255, 0, 2), stat(510, 0, 3), stat(511, 0, 4), stat(538, 0, 5)];
+        let wire = encode_stat_list(&list, &Profiled(D2r34Extended)).unwrap();
+        assert_eq!(wire, id_value_wire(10, &[(0, 1), (255, 2), (510, 3), (511, 4), (538, 5)], 0x3ff));
+        assert_eq!(decode_stat_list(&wire, &Profiled(D2r34Extended)).unwrap(), list);
+
+        let empty = encode_stat_list(&[], &Profiled(D2r34Extended)).unwrap();
+        assert_eq!(empty, id_value_wire(10, &[], 0x3ff));
+        assert!(decode_stat_list(&empty, &Profiled(D2r34Extended)).unwrap().is_empty());
+
+        for id in [0x3ff, 0x400] {
+            assert_eq!(
+                encode_stat_list(&[stat(id, 0, 0)], &Profiled(D2r34Extended)).unwrap_err(),
+                format!("invalid item stat id {id}")
+            );
+        }
+    }
+
+    #[test]
+    fn classic_profiles_keep_nine_bit_stat_ids() {
+        use d2_tables::DataProfile::{D2r34Vanilla, Legacy114d};
+
+        for profile in [D2r34Vanilla, Legacy114d] {
+            let list = [stat(0, 0, 1), stat(255, 0, 2), stat(510, 0, 3)];
+            let wire = encode_stat_list(&list, &Profiled(profile)).unwrap();
+            assert_eq!(wire, id_value_wire(9, &[(0, 1), (255, 2), (510, 3)], 0x1ff));
+            assert_eq!(decode_stat_list(&wire, &Profiled(profile)).unwrap(), list);
+            for id in [0x1ff, 0x200] {
+                assert_eq!(
+                    encode_stat_list(&[stat(id, 0, 0)], &Profiled(profile)).unwrap_err(),
+                    format!("invalid item stat id {id}")
+                );
+            }
+        }
+    }
+
+    fn wide_item(lists: Vec<Vec<Stat>>) -> Item {
+        Item {
+            flags: F_IDENTIFIED,
+            format: 101,
+            mode: MODE_STORED,
+            ground: None,
+            body_loc: 0,
+            x: 1,
+            y: 2,
+            page: 1,
+            ear: None,
+            code: *b"tst ",
+            gold: None,
+            quest_diff: None,
+            name: None,
+            realm: None,
+            ext: Some(Extended {
+                n_socketed: 0,
+                seed: 0x1234_5678,
+                ilvl: 10,
+                quality: Quality::Normal(NormalData::default()),
+                gfx: None,
+                auto_affix: None,
+                runeword: None,
+                defense: None,
+                max_dur: None,
+                cur_dur: None,
+                gold: None,
+                quantity: None,
+                sockets: None,
+                set_mask: None,
+                lists,
+            }),
+            socketed: Vec::new(),
+        }
+    }
+
+    fn d2r_round_trip(item: &Item, t: &Profiled) -> Result<Item, String> {
+        use crate::d2r_item_codec::{D2rItemData, d2r_from_item, item_from_d2r};
+        use crate::layout::d2r_item::{D2rItem, Params};
+
+        let version = 105;
+        let d2r = d2r_from_item(item, &D2rItemData::default(), 0, version, t)?;
+        let mut w = crate::stream::Writer::default();
+        d2r.write(&mut w, t).map_err(|e| e.msg)?;
+        let bytes = w.finish();
+        let read = D2rItem::read(&mut Reader::new(&bytes), &Params { version: i64::from(version) }, t)
+            .map_err(|e| e.msg)?;
+        Ok(item_from_d2r(&read, t)?.0)
+    }
+
+    #[test]
+    fn extended_profile_round_trips_a_d2r_item_with_wide_stat_ids() {
+        use d2_tables::DataProfile::D2r34Extended;
+
+        let t = Profiled(D2r34Extended);
+        let list = vec![stat(0, 0, 1), stat(255, 0, 2), stat(510, 0, 3), stat(511, 0, 4), stat(538, 0, 5)];
+        let item = wide_item(vec![list]);
+        assert_eq!(d2r_round_trip(&item, &t).unwrap(), item);
+
+        let empty = wide_item(vec![Vec::new()]);
+        assert_eq!(d2r_round_trip(&empty, &t).unwrap(), empty);
+
+        let bad = wide_item(vec![vec![stat(0x3ff, 0, 0)]]);
+        assert_eq!(d2r_round_trip(&bad, &t).unwrap_err(), "invalid item stat id 1023");
+    }
+
+    #[test]
+    fn classic_profile_round_trips_a_d2r_item_and_rejects_stat_511() {
+        use d2_tables::DataProfile::{D2r34Vanilla, Legacy114d};
+
+        for profile in [D2r34Vanilla, Legacy114d] {
+            let t = Profiled(profile);
+            let item = wide_item(vec![vec![stat(0, 0, 1), stat(255, 0, 2), stat(510, 0, 3)]]);
+            assert_eq!(d2r_round_trip(&item, &t).unwrap(), item);
+            let bad = wide_item(vec![vec![stat(511, 0, 0)]]);
+            assert_eq!(d2r_round_trip(&bad, &t).unwrap_err(), "invalid item stat id 511");
         }
     }
 

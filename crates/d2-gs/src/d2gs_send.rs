@@ -44,6 +44,54 @@ pub fn stat_change_player(opcode: u8, guid: u32, stat: u16, value: u32) -> Resul
     Ok(with_id(opcode, ServerMessage::UnitStat(message).encode()))
 }
 
+/// Profile-aware S2C 0x1D / 0x1E / 0x1F (set stat).
+/// Under legacy/vanilla profiles this matches [`set_attribute`] (1-byte stat id, halts at `stat >= 0xFF`).
+/// Under [`d2_tables::DataProfile::D2r34Extended`] this writes a 2-byte little-endian stat id
+/// (4/5/7-byte frames) and halts at `stat > profile.max_stat_id()`.
+pub fn set_attribute_for_profile(profile: d2_tables::DataProfile, stat: u16, value: u32) -> Result<Vec<u8>, Halt> {
+    if !profile.is_extended() {
+        return set_attribute(stat, value);
+    }
+    if stat > profile.max_stat_id() {
+        return Err(Halt("0x1D/0x1E/0x1F stat > max_stat_id"));
+    }
+    let [lo, hi] = stat.to_le_bytes();
+    Ok(if value < 0xFF {
+        vec![0x1D, lo, hi, value as u8]
+    } else if value < 0xFFFF {
+        let [a, b] = (value as u16).to_le_bytes();
+        vec![0x1E, lo, hi, a, b]
+    } else {
+        let [a, b, c, d] = (value as i32).to_le_bytes();
+        vec![0x1F, lo, hi, a, b, c, d]
+    })
+}
+
+/// Profile-aware S2C 0x20 (player stat change).
+/// Under legacy/vanilla profiles this matches [`stat_change_player`] (10 bytes, halts at `stat >= 0xFF`).
+/// Under [`d2_tables::DataProfile::D2r34Extended`] this writes a 2-byte little-endian stat id
+/// (11 bytes: `[opcode, guid:u32, stat:u16, value:i32]`) and halts at `stat > profile.max_stat_id()`.
+pub fn stat_change_player_for_profile(
+    profile: d2_tables::DataProfile,
+    opcode: u8,
+    guid: u32,
+    stat: u16,
+    value: u32,
+) -> Result<Vec<u8>, Halt> {
+    if !profile.is_extended() {
+        return stat_change_player(opcode, guid, stat, value);
+    }
+    if stat > profile.max_stat_id() {
+        return Err(Halt("0x20 stat > max_stat_id"));
+    }
+    let mut out = Vec::with_capacity(11);
+    out.push(opcode);
+    out.extend_from_slice(&guid.to_le_bytes());
+    out.extend_from_slice(&stat.to_le_bytes());
+    out.extend_from_slice(&(value as i32).to_le_bytes());
+    Ok(out)
+}
+
 /// S2C 0x19 (gold byte delta): a delta of 1..=0xFE as 0x19, else the absolute
 /// gold value as 0x1D / 0x1E / 0x1F.
 pub fn gold(new_value: u32, current_value: u32) -> Vec<u8> {

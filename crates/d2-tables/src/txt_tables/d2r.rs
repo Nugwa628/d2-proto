@@ -2,40 +2,66 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::{Table, TxtSaveTables, read_tables};
+use crate::DataProfile;
 
 impl TxtSaveTables {
     /// Reads the native D2R tables from an extraction root or its `data/global/excel` directory.
     /// The `base` subdirectory belongs to a different game mode.
     pub fn load_d2r(dir: &Path) -> Result<Self, String> {
+        Self::load_d2r_with_profile(dir, DataProfile::D2r34Vanilla)
+    }
+
+    /// Like [`Self::load_d2r`] under an explicit `profile`.
+    pub fn load_d2r_with_profile(dir: &Path, profile: DataProfile) -> Result<Self, String> {
         let excel = dir.join("data/global/excel");
         let [isc, types, weapons, armor, misc] = read_tables(if excel.is_dir() { &excel } else { dir })?;
-        Self::from_d2r(&isc, &types, [&weapons, &armor, &misc])
+        Self::from_d2r_with_profile(&isc, &types, [&weapons, &armor, &misc], profile)
     }
 
     /// Reads the Classic/Expansion (`data/global/excel/base`) native D2R tables from an
     /// extraction root or its `data/global/excel/base` directory.
     pub fn load_d2r_base(dir: &Path) -> Result<Self, String> {
+        Self::load_d2r_base_with_profile(dir, DataProfile::D2r34Vanilla)
+    }
+
+    /// Like [`Self::load_d2r_base`] under an explicit `profile`.
+    pub fn load_d2r_base_with_profile(dir: &Path, profile: DataProfile) -> Result<Self, String> {
         let base = dir.join("data/global/excel/base");
         let [isc, types, weapons, armor, misc] = read_tables(if base.is_dir() { &base } else { dir })?;
-        Self::from_d2r_base(&isc, &types, [&weapons, &armor, &misc])
+        Self::from_d2r_base_with_profile(&isc, &types, [&weapons, &armor, &misc], profile)
     }
 
     /// Builds native D2R save columns from parsed text (including bytes read directly from CASC).
     /// Supply weapons, armor and misc in that order. Unlike [`Self::from_tables`], this checks
     /// the required columns and references before interpreting blank cells as zero.
     pub fn from_d2r(isc: &Table, types: &Table, items: [&Table; 3]) -> Result<Self, String> {
-        validate_stats(isc)?;
+        Self::from_d2r_with_profile(isc, types, items, DataProfile::D2r34Vanilla)
+    }
+
+    /// Like [`Self::from_d2r`] under an explicit `profile`, which sets how many stat rows are allowed.
+    pub fn from_d2r_with_profile(isc: &Table, types: &Table, items: [&Table; 3], profile: DataProfile) -> Result<Self, String> {
+        validate_stats(isc, profile)?;
         validate_items(types, items, false)?;
-        Ok(Self::from_tables(isc, types, items))
+        Ok(Self::from_tables_with_profile(isc, types, items, profile))
     }
 
     /// Like [`Self::from_d2r`], for the `data/global/excel/base` bank used by Classic (edition 1)
     /// and Expansion (edition 2). Disabled Reign of the Warlock placeholder rows (blank `type`
     /// and `type2`) are allowed in the table and omitted from the active item base map.
     pub fn from_d2r_base(isc: &Table, types: &Table, items: [&Table; 3]) -> Result<Self, String> {
-        validate_stats(isc)?;
+        Self::from_d2r_base_with_profile(isc, types, items, DataProfile::D2r34Vanilla)
+    }
+
+    /// Like [`Self::from_d2r_base`] under an explicit `profile`.
+    pub fn from_d2r_base_with_profile(
+        isc: &Table,
+        types: &Table,
+        items: [&Table; 3],
+        profile: DataProfile,
+    ) -> Result<Self, String> {
+        validate_stats(isc, profile)?;
         let disabled = validate_items(types, items, true)?;
-        let mut tables = Self::from_tables(isc, types, items);
+        let mut tables = Self::from_tables_with_profile(isc, types, items, profile);
         if !disabled.is_empty() {
             tables.retain_bases(|code| !disabled.contains(&code));
         }
@@ -73,14 +99,14 @@ fn number(table: &Table, row: &[String], column: &str, id: usize) -> Result<i32,
     value.parse().map_err(|_| format!("{}: invalid {column} at record {id}: {value:?}", table.name))
 }
 
-fn validate_stats(isc: &Table) -> Result<(), String> {
+fn validate_stats(isc: &Table, profile: DataProfile) -> Result<(), String> {
     // Native stat ids count compiled records. *ID is a comment and can even repeat.
     if isc.col("ID").is_some() {
         return Err(format!("{}: expected implicit D2R stat ids, found an ID column", isc.name));
     }
     let rows = records(isc, &["Stat", "Save Bits", "Save Add", "Save Param Bits", "CSvBits", "CSvParam", "ValShift"])?;
-    if rows.len() > 511 {
-        return Err(format!("{}: stat id 511 is the end of a stat list", isc.name));
+    if rows.len() > profile.max_stat_count() {
+        return Err(format!("{}: stat id {} is the end of a stat list", isc.name, profile.stat_id_terminator()));
     }
     let mut names = HashSet::new();
     for (id, row) in rows.iter().enumerate() {
@@ -177,4 +203,72 @@ fn validate_items(types: &Table, items: [&Table; 3], allow_disabled_placeholders
         }
     }
     Ok(disabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use super::*;
+    use crate::SaveTables;
+
+    fn stats(count: usize) -> Table {
+        let mut text = String::from("Stat\tSave Bits\tSave Add\tSave Param Bits\tCSvBits\tCSvParam\tValShift\n");
+        for id in 0..count {
+            let fallback = format!("stat{id}");
+            let name = match id {
+                31 => "armorclass",
+                36 => "damageresist",
+                37 => "magicresist",
+                39 => "fireresist",
+                41 => "lightresist",
+                43 => "coldresist",
+                45 => "poisonresist",
+                72 => "durability",
+                73 => "maxdurability",
+                194 => "item_numsockets",
+                356 => "questitemdifficulty",
+                _ => &fallback,
+            };
+            let csv = if id < 16 { "10" } else { "" };
+            writeln!(text, "{name}\t9\t-1\t\t{csv}\t\t").unwrap();
+        }
+        Table::parse("itemstatcost.txt", text.as_bytes())
+    }
+
+    fn rest() -> [Table; 4] {
+        let header = "name\tcode\ttype\ttype2\tstackable\tquest\tquestdiffcheck";
+        [
+            Table::parse("itemtypes.txt", b"Code\tEquiv1\tEquiv2\nweap\t\t\n"),
+            Table::parse("weapons.txt", format!("{header}\nW\tabc\tweap\t\t1\t\t\n").as_bytes()),
+            Table::parse("armor.txt", format!("{header}\nA\tdef\tweap\t\t\t\t\n").as_bytes()),
+            Table::parse("misc.txt", format!("{header}\tAdvancedStashStackable\nM\tghi\tweap\t\t0\t0\t0\t0\n").as_bytes()),
+        ]
+    }
+
+    #[test]
+    fn the_profile_sets_how_many_stat_rows_are_allowed() {
+        let [types, weapons, armor, misc] = rest();
+        let items = [&weapons, &armor, &misc];
+        let vanilla_full = stats(511);
+        let t = TxtSaveTables::from_d2r(&vanilla_full, &types, items).unwrap();
+        assert_eq!((t.data_profile(), SaveTables::stat_count(&t), SaveTables::max_stat_id(&t)), (DataProfile::D2r34Vanilla, Some(511), Some(510)));
+
+        let wide = stats(1023);
+        let err = TxtSaveTables::from_d2r(&stats(512), &types, items).unwrap_err();
+        assert!(err.contains("stat id 511 is the end of a stat list"), "{err}");
+        let err = TxtSaveTables::from_d2r_with_profile(&wide, &types, items, DataProfile::D2r34Vanilla).unwrap_err();
+        assert!(err.contains("stat id 511 is the end of a stat list"), "{err}");
+
+        let t = TxtSaveTables::from_d2r_with_profile(&wide, &types, items, DataProfile::D2r34Extended).unwrap();
+        assert_eq!((t.data_profile(), t.stat_id_bits(), t.stat_id_terminator()), (DataProfile::D2r34Extended, 10, 0x3FF));
+        assert_eq!((SaveTables::stat_count(&t), SaveTables::max_stat_id(&t)), (Some(1023), Some(1022)));
+        let t = TxtSaveTables::from_d2r_base_with_profile(&stats(600), &types, items, DataProfile::D2r34Extended).unwrap();
+        assert_eq!(SaveTables::max_stat_id(&t), Some(599));
+
+        let err = TxtSaveTables::from_d2r_with_profile(&stats(1024), &types, items, DataProfile::D2r34Extended).unwrap_err();
+        assert!(err.contains("stat id 1023 is the end of a stat list"), "{err}");
+        let err = TxtSaveTables::from_d2r_base_with_profile(&stats(1024), &types, items, DataProfile::D2r34Extended).unwrap_err();
+        assert!(err.contains("stat id 1023 is the end of a stat list"), "{err}");
+    }
 }

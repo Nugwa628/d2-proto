@@ -2,6 +2,15 @@
 
 use std::{fmt, str::FromStr};
 
+/// Wire and save stat-ID bit width for legacy 1.14d and vanilla D2R 3.4 profiles.
+pub const VANILLA_STAT_ID_BITS: u8 = 9;
+/// Stat-list terminator sentinel for 9-bit stat IDs (`0x1FF` = 511).
+pub const VANILLA_STAT_ID_TERMINATOR: u16 = 0x1FF;
+/// Wire and save stat-ID bit width for the extended D2R 3.4 profile.
+pub const EXTENDED_STAT_ID_BITS: u8 = 10;
+/// Stat-list terminator sentinel for 10-bit stat IDs (`0x3FF` = 1023).
+pub const EXTENDED_STAT_ID_TERMINATOR: u16 = 0x3FF;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DataProfile {
     Legacy114d,
@@ -29,6 +38,32 @@ impl DataProfile {
 
     pub const fn is_extended(&self) -> bool {
         matches!(self, Self::D2r34Extended)
+    }
+
+    /// Bit width of a stat id on the wire and in saves.
+    pub const fn stat_id_bits(self) -> u8 {
+        match self {
+            Self::Legacy114d | Self::D2r34Vanilla => VANILLA_STAT_ID_BITS,
+            Self::D2r34Extended => EXTENDED_STAT_ID_BITS,
+        }
+    }
+
+    /// The stat id that ends a stat list.
+    pub const fn stat_id_terminator(self) -> u16 {
+        match self {
+            Self::Legacy114d | Self::D2r34Vanilla => VANILLA_STAT_ID_TERMINATOR,
+            Self::D2r34Extended => EXTENDED_STAT_ID_TERMINATOR,
+        }
+    }
+
+    /// The highest stat id a stat list can carry (one below the terminator).
+    pub const fn max_stat_id(self) -> u16 {
+        self.stat_id_terminator() - 1
+    }
+
+    /// The most stat rows the profile can address (ids `0..terminator`).
+    pub const fn max_stat_count(self) -> usize {
+        self.stat_id_terminator() as usize
     }
 }
 
@@ -72,5 +107,19 @@ mod tests {
             assert_eq!(profile.is_extended(), profile == D2r34Extended);
         }
         assert!("unknown".parse::<DataProfile>().is_err());
+    }
+
+    #[test]
+    fn stat_id_width_follows_the_profile() {
+        use DataProfile::*;
+        for (profile, bits, terminator, max_id, max_count) in
+            [(Legacy114d, 9, 0x1FF, 510, 511), (D2r34Vanilla, 9, 0x1FF, 510, 511), (D2r34Extended, 10, 0x3FF, 1022, 1023)]
+        {
+            assert_eq!(profile.stat_id_bits(), bits);
+            assert_eq!(profile.stat_id_terminator(), terminator);
+            assert_eq!(profile.max_stat_id(), max_id);
+            assert_eq!(profile.max_stat_count(), max_count);
+            assert_eq!(u32::from(profile.stat_id_terminator()), (1u32 << profile.stat_id_bits()) - 1);
+        }
     }
 }

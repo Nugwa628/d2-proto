@@ -7,7 +7,9 @@ pub use d2_bits::{Error, ErrorKind, Reader, Writer};
 
 /// The parameters of the root type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Params {}
+pub struct Params {
+    pub wide_stats: bool,
+}
 
 /// Enum `message`: the named values.
 pub mod message {
@@ -122,6 +124,7 @@ pub struct ServerWorld {
     pub vitals: Option<PlayerVitals>,
     pub skill: Option<SkillSelection>,
     pub attribute_id: Option<u8>,
+    pub attribute_id_wide: Option<u16>,
     pub attribute_byte: Option<u8>,
     pub attribute_word: Option<u16>,
     pub attribute_dword: Option<u32>,
@@ -204,9 +207,14 @@ impl ServerWorld {
             v_skill = Some(e);
         }
         let mut v_attribute_id: Option<u8> = Default::default();
-        if ((((v_opcode as i64) == 29i64) || ((v_opcode as i64) == 30i64)) || ((v_opcode as i64) == 31i64)) {
+        if (!p.wide_stats && ((((v_opcode as i64) == 29i64) || ((v_opcode as i64) == 30i64)) || ((v_opcode as i64) == 31i64))) {
             let e = r.int(1)? as u8;
             v_attribute_id = Some(e);
+        }
+        let mut v_attribute_id_wide: Option<u16> = Default::default();
+        if (p.wide_stats && ((((v_opcode as i64) == 29i64) || ((v_opcode as i64) == 30i64)) || ((v_opcode as i64) == 31i64))) {
+            let e = r.int(2)? as u16;
+            v_attribute_id_wide = Some(e);
         }
         let mut v_attribute_byte: Option<u8> = Default::default();
         if ((v_opcode as i64) == 29i64) {
@@ -228,11 +236,16 @@ impl ServerWorld {
             let e = match (v_opcode as i64) { 0 => ServerWorldOther::Opaque(Opaque::read(r, p, 0i64)?), 4 => ServerWorldOther::Opaque(Opaque::read(r, p, 0i64)?), 5 => ServerWorldOther::Opaque(Opaque::read(r, p, 0i64)?), 6 => ServerWorldOther::Opaque(Opaque::read(r, p, 0i64)?), 7 => ServerWorldOther::Opaque(Opaque::read(r, p, 5i64)?), 10 => ServerWorldOther::Opaque(Opaque::read(r, p, 5i64)?), 11 => ServerWorldOther::Opaque(Opaque::read(r, p, 5i64)?), 14 => ServerWorldOther::Opaque(Opaque::read(r, p, 11i64)?), 33 => ServerWorldOther::Opaque(Opaque::read(r, p, 11i64)?), 34 => ServerWorldOther::Opaque(Opaque::read(r, p, 11i64)?), 40 => ServerWorldOther::Opaque(Opaque::read(r, p, 102i64)?), 41 => ServerWorldOther::Opaque(Opaque::read(r, p, 96i64)?), 44 => ServerWorldOther::Opaque(Opaque::read(r, p, 7i64)?), 72 => ServerWorldOther::Opaque(Opaque::read(r, p, 10i64)?), 81 => ServerWorldOther::Opaque(Opaque::read(r, p, 13i64)?), 83 => ServerWorldOther::Opaque(Opaque::read(r, p, 9i64)?), 90 => ServerWorldOther::Opaque(Opaque::read(r, p, 39i64)?), 91 => ServerWorldOther::Length16(Length16::read(r, p)?), 94 => ServerWorldOther::Opaque(Opaque::read(r, p, 37i64)?), 95 => ServerWorldOther::Opaque(Opaque::read(r, p, 4i64)?), 101 => ServerWorldOther::Opaque(Opaque::read(r, p, 6i64)?), 103 => ServerWorldOther::Opaque(Opaque::read(r, p, 15i64)?), 109 => ServerWorldOther::Opaque(Opaque::read(r, p, 9i64)?), 118 => ServerWorldOther::Opaque(Opaque::read(r, p, 5i64)?), 126 => ServerWorldOther::Opaque(Opaque::read(r, p, 4i64)?), 138 => ServerWorldOther::Opaque(Opaque::read(r, p, 5i64)?), 141 => ServerWorldOther::Opaque(Opaque::read(r, p, 6i64)?), 143 => ServerWorldOther::Opaque(Opaque::read(r, p, 32i64)?), 148 => ServerWorldOther::SkillList(SkillList::read(r, p)?), 156 => ServerWorldOther::Length8(Length8::read(r, p, 1i64)?), 157 => ServerWorldOther::Length8(Length8::read(r, p, 1i64)?), 168 => ServerWorldOther::Length8(Length8::read(r, p, 5i64)?), 170 => ServerWorldOther::Length8(Length8::read(r, p, 5i64)?), 172 => ServerWorldOther::Length8(Length8::read(r, p, 11i64)?), 176 => ServerWorldOther::Opaque(Opaque::read(r, p, 0i64)?), _ => ServerWorldOther::NoCase };
             v_other = e;
         }
-        Ok(Self { opcode: v_opcode, assign_player: v_assign_player, load_act: v_load_act, reassign: v_reassign, movement: v_movement, walk_verify: v_walk_verify, vitals: v_vitals, skill: v_skill, attribute_id: v_attribute_id, attribute_byte: v_attribute_byte, attribute_word: v_attribute_word, attribute_dword: v_attribute_dword, other: v_other, trailing: Vec::new() })
+        Ok(Self { opcode: v_opcode, assign_player: v_assign_player, load_act: v_load_act, reassign: v_reassign, movement: v_movement, walk_verify: v_walk_verify, vitals: v_vitals, skill: v_skill, attribute_id: v_attribute_id, attribute_id_wide: v_attribute_id_wide, attribute_byte: v_attribute_byte, attribute_word: v_attribute_word, attribute_dword: v_attribute_dword, other: v_other, trailing: Vec::new() })
     }
     #[cfg(feature = "server")]
-    #[allow(clippy::all)]
     pub fn write(&self, w: &mut Writer) {
+        self.write_with(w, &Params::default());
+    }
+    /// [`Self::write`] with the root parameters.
+    #[cfg(feature = "server")]
+    #[allow(clippy::all, unused_variables)]
+    pub fn write_with(&self, w: &mut Writer, p: &Params) {
         w.int(u64::from(*&self.opcode), 1);
         if let Some(x) = &self.assign_player {
             (x).write(w);
@@ -258,6 +271,9 @@ impl ServerWorld {
         if let Some(x) = &self.attribute_id {
             w.int(u64::from(*x), 1);
         }
+        if let Some(x) = &self.attribute_id_wide {
+            w.int(u64::from(*x), 2);
+        }
         if let Some(x) = &self.attribute_byte {
             w.int(u64::from(*x), 1);
         }
@@ -273,19 +289,29 @@ impl ServerWorld {
 }
 
 impl ServerWorld {
-    /// Reads one value from the whole buffer; the bytes after it go to `trailing`.
+    /// [`Self::decode_with`] with the default `Params`.
     #[cfg(feature = "client")]
     pub fn decode(data: &[u8]) -> Result<Self, Error> {
+        Self::decode_with(data, &Params::default())
+    }
+    /// Reads one value from the whole buffer; the bytes after it go to `trailing`.
+    #[cfg(feature = "client")]
+    pub fn decode_with(data: &[u8], p: &Params) -> Result<Self, Error> {
         let r = &mut Reader::new(data);
-        let mut v = Self::read(r, &Params::default())?;
+        let mut v = Self::read(r, p)?;
         v.trailing = r.rest();
         Ok(v)
     }
     /// The exact bytes (the inverse of `decode`).
     #[cfg(feature = "server")]
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(&Params::default())
+    }
+    /// [`Self::encode`] with the root parameters.
+    #[cfg(feature = "server")]
+    pub fn encode_with(&self, p: &Params) -> Vec<u8> {
         let mut w = Writer::default();
-        self.write(&mut w);
+        self.write_with(&mut w, p);
         w.finish()
     }
 }

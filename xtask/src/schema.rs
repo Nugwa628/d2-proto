@@ -40,8 +40,9 @@ pub fn crate_of(dir: &str) -> Result<&'static str, String> {
 enum Kind {
     Int { width: usize, signed: bool, be: bool },
     Bits(u32),
-    /// `type: bits` with a `width` expression (extension): a bit field whose width the tables give.
-    BitsVar(Expr),
+    /// `type: bits` with a `width` expression (extension): a bit field whose width the tables give; `rust_ty` is the
+    /// optional `rust-type` of the field (`u8`, `u16`, `u32` or `u64`, the default).
+    BitsVar { width: Expr, rust_ty: Option<String> },
     /// `type: item_code_huffman` (extension): a 4-character item code, each character a prefix code of the fixed
     /// item code table (`Reader::item_code_huffman`); the value is the code as a little-endian `u32`, like a `b32`
     /// code.
@@ -100,6 +101,9 @@ struct Schema {
     id: String,
     /// `meta.tables = "save"` (extension): readers and writers take the run-time tables (`SaveTables`).
     tables: bool,
+    /// `meta.default-params = true` (extension, without `tables`): the root type's `decode`/`encode` use default
+    /// `Params`, and `decode_with`/`encode_with`/`write_with` take them (a writer width may use `_root.<param>`).
+    default_params: bool,
     /// `meta.partial = true` (extension): every type also gets `read_partial`, which keeps what it read up to an
     /// error and says where it stopped (`Stop`); `read` is built on it.
     partial: bool,
@@ -181,9 +185,9 @@ fn attr(v: &Value, what: &str) -> Result<Attr, String> {
     let t = table(v, what)?;
     let id = t.get("id").and_then(Value::as_str).ok_or_else(|| format!("{what}: no id"))?.to_string();
     let what = format!("{what}.{id}");
-    const KNOWN: [&str; 17] = [
+    const KNOWN: [&str; 18] = [
         "id", "type", "size", "size-eos", "terminator", "eos-error", "encoding", "contents", "repeat", "repeat-expr",
-        "repeat-until", "if", "enum", "valid", "doc", "doc-ref", "width",
+        "repeat-until", "if", "enum", "valid", "doc", "doc-ref", "width", "rust-type",
     ];
     if let Some(k) = t.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         return Err(format!("{what}: unsupported key {k}"));
@@ -218,7 +222,13 @@ fn attr(v: &Value, what: &str) -> Result<Attr, String> {
                 } else if ty == "item_code_huffman" {
                     Kind::Huffman
                 } else if ty == "bits" {
-                    Kind::BitsVar(expr_of(t.get("width").ok_or_else(|| format!("{what}: bits without a width"))?, &what)?)
+                    let width = expr_of(t.get("width").ok_or_else(|| format!("{what}: bits without a width"))?, &what)?;
+                    let rust_ty = match t.get("rust-type") {
+                        None => None,
+                        Some(Value::String(r)) if matches!(r.as_str(), "u8" | "u16" | "u32" | "u64") => Some(r.clone()),
+                        Some(_) => return Err(format!("{what}: rust-type of bits must be \"u8\", \"u16\", \"u32\" or \"u64\"")),
+                    };
+                    Kind::BitsVar { width, rust_ty }
                 } else if ty == "str" || ty == "strz" {
                     let term = t.get("terminator").and_then(Value::as_integer).unwrap_or(0) as u8;
                     let eos_error = t.get("eos-error").and_then(Value::as_bool).unwrap_or(true);
@@ -326,6 +336,11 @@ fn load_schema(path: &Path, dir: &str) -> Result<Schema, String> {
         Some("save") => true,
         Some(x) => return Err(format!("{what}: unknown tables {x}")),
     };
+    let default_params = match meta.get("default-params") {
+        None => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(_) => return Err(format!("{what}: meta.default-params: a boolean expected")),
+    };
     let partial = match meta.get("partial") {
         None => false,
         Some(Value::Boolean(b)) => *b,
@@ -378,11 +393,14 @@ fn load_schema(path: &Path, dir: &str) -> Result<Schema, String> {
         }
     }
     let uses_bits =
-        std::iter::once(&root).chain(&types).flat_map(|t| &t.seq).any(|a| matches!(a.kind, Kind::Bits(_) | Kind::BitsVar(_) | Kind::Huffman));
+        std::iter::once(&root).chain(&types).flat_map(|t| &t.seq).any(|a| matches!(a.kind, Kind::Bits(_) | Kind::BitsVar { .. } | Kind::Huffman));
     if uses_bits && !bit_le {
         return Err(format!("{what}: bit fields need bit-endian le"));
     }
-    Ok(Schema { id, tables, partial, dir: dir.to_string(), imports, direction, root, types, enums, raw })
+    if default_params && (tables || root.params.is_empty()) {
+        return Err(format!("{what}: meta.default-params needs root params and no meta.tables"));
+    }
+    Ok(Schema { id, tables, default_params, partial, dir: dir.to_string(), imports, direction, root, types, enums, raw })
 }
 
 /// A type name as `owner` sees it: one of its own types, else the root type of a spec it imports.
@@ -602,7 +620,7 @@ impl Gen<'_> {
         match &a.kind {
             Kind::Int { width, signed, .. } => Self::int_rust(*width, *signed).into(),
             Kind::Bits(n) => Self::bits_rust(*n).into(),
-            Kind::BitsVar(_) => "u64".into(),
+            Kind::BitsVar { rust_ty, .. } => rust_ty.as_deref().unwrap_or("u64").into(),
             Kind::Huffman => "u32".into(),
             Kind::Bytes | Kind::Strz { .. } => "Vec<u8>".into(),
             Kind::User { name, .. } => self.type_rust(name),
@@ -804,10 +822,20 @@ impl Gen<'_> {
         out.push("    }".into());
 
         // Writer.
+        let with_params = is_root && self.s.default_params;
+        if with_params {
+            self.direction_cfg(true, "    ", out);
+            out.push("    pub fn write(&self, w: &mut Writer) {".into());
+            out.push("        self.write_with(w, &Params::default());".into());
+            out.push("    }".into());
+            out.push("    /// [`Self::write`] with the root parameters.".into());
+        }
         self.direction_cfg(true, "    ", out);
-        out.push(if self.s.tables { "    #[allow(clippy::all, unused_variables)]" } else { "    #[allow(clippy::all)]" }.into());
+        out.push(if self.s.tables || with_params { "    #[allow(clippy::all, unused_variables)]" } else { "    #[allow(clippy::all)]" }.into());
         if self.s.tables {
             out.push("    pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {".into());
+        } else if with_params {
+            out.push("    pub fn write_with(&self, w: &mut Writer, p: &Params) {".into());
         } else {
             out.push("    pub fn write(&self, w: &mut Writer) {".into());
         }
@@ -846,7 +874,13 @@ impl Gen<'_> {
             }
             Kind::Bits(1) => format!("{rv}.bits(1)? != 0"),
             Kind::Bits(n) => format!("{rv}.bits({n})? as {}", Self::bits_rust(*n)),
-            Kind::BitsVar(wx) => format!("{rv}.bits(bit_width({}, \"{}\")?)?", expr::emit_int(wx, sc)?, a.id),
+            Kind::BitsVar { width, rust_ty } => {
+                let read = format!("{rv}.bits(bit_width({}, \"{}\")?)?", expr::emit_int(width, sc)?, a.id);
+                match rust_ty.as_deref() {
+                    Some(ty) if ty != "u64" => format!("{read} as {ty}"),
+                    _ => read,
+                }
+            }
             Kind::Huffman => format!("{rv}.item_code_huffman(\"{}\")? as u32", a.id),
             Kind::Bytes => format!("{rv}.rest()"),
             Kind::Strz { .. } => unreachable!("handled by the caller"),
@@ -1121,9 +1155,19 @@ impl Gen<'_> {
                 if *be { format!("w.int_be({val}, {width});") } else { format!("w.int({val}, {width});") }
             }
             Kind::Bits(n) => format!("w.bits(u64::from(*{v}), {n});"),
-            Kind::BitsVar(wx) => {
+            Kind::BitsVar { width, rust_ty } => {
                 let ws = WriteScope { g: self, t };
-                format!("w.bits_checked(*{v}, bit_width({}, \"{}\")?, \"{}\")?;", expr::emit_int(wx, &ws)?, a.id, a.id)
+                let width = expr::emit_int(width, &ws)?;
+                let val = if rust_ty.as_deref().is_some_and(|ty| ty != "u64") {
+                    format!("u64::from(*{v})")
+                } else {
+                    format!("*{v}")
+                };
+                if self.s.tables {
+                    format!("w.bits_checked({val}, bit_width({width}, \"{}\")?, \"{}\")?;", a.id, a.id)
+                } else {
+                    format!("w.bits({val}, ({width}) as u32);")
+                }
             }
             Kind::Huffman if self.s.tables => format!("w.item_code_huffman(u64::from(*{v}), \"{}\")?;", a.id),
             Kind::Huffman => return Err(format!("{}: {}: item_code_huffman needs a fallible writer (meta.tables)", self.s.id, a.id)),
@@ -1198,6 +1242,9 @@ impl Gen<'_> {
             out.push("use d2_bits::bit_width;".into());
             out.push("#[allow(unused_imports)]".into());
             out.push("use d2_tables::{table_base_column, table_stat_column};".into());
+        } else if std::iter::once(&s.root).chain(&s.types).flat_map(|t| &t.seq).any(|a| matches!(a.kind, Kind::BitsVar { .. })) {
+            out.push("#[allow(unused_imports)]".into());
+            out.push("use d2_bits::bit_width;".into());
         }
         out.push(String::new());
         // Params.
@@ -1259,7 +1306,20 @@ impl Gen<'_> {
             }
             return Ok(out.join("\n").trim_end().to_string() + "\n");
         }
-        if s.root.params.is_empty() {
+        if s.default_params {
+            out.push("    /// [`Self::decode_with`] with the default `Params`.".into());
+            self.direction_cfg(false, "    ", &mut out);
+            out.push("    pub fn decode(data: &[u8]) -> Result<Self, Error> {".into());
+            out.push("        Self::decode_with(data, &Params::default())".into());
+            out.push("    }".into());
+            out.push("    /// Reads one value from the whole buffer; the bytes after it go to `trailing`.".into());
+            self.direction_cfg(false, "    ", &mut out);
+            out.push("    pub fn decode_with(data: &[u8], p: &Params) -> Result<Self, Error> {".into());
+            out.push("        let r = &mut Reader::new(data);".into());
+            out.push("        let mut v = Self::read(r, p)?;".into());
+            out.push("        v.trailing = r.rest();".into());
+            out.push("        Ok(v)".into());
+        } else if s.root.params.is_empty() {
             out.push("    /// Reads one value from the whole buffer; the bytes after it go to `trailing`.".into());
             self.direction_cfg(false, "    ", &mut out);
             out.push("    pub fn decode(data: &[u8]) -> Result<Self, Error> {".into());
@@ -1280,8 +1340,18 @@ impl Gen<'_> {
         out.push("    /// The exact bytes (the inverse of `decode`).".into());
         self.direction_cfg(true, "    ", &mut out);
         out.push("    pub fn encode(&self) -> Vec<u8> {".into());
-        out.push("        let mut w = Writer::default();".into());
-        out.push("        self.write(&mut w);".into());
+        if s.default_params {
+            out.push("        self.encode_with(&Params::default())".into());
+            out.push("    }".into());
+            out.push("    /// [`Self::encode`] with the root parameters.".into());
+            self.direction_cfg(true, "    ", &mut out);
+            out.push("    pub fn encode_with(&self, p: &Params) -> Vec<u8> {".into());
+            out.push("        let mut w = Writer::default();".into());
+            out.push("        self.write_with(&mut w, p);".into());
+        } else {
+            out.push("        let mut w = Writer::default();".into());
+            out.push("        self.write(&mut w);".into());
+        }
         out.push("        w.finish()".into());
         out.push("    }".into());
         out.push("}".into());
@@ -1308,7 +1378,7 @@ impl ReadScope<'_> {
         Ok(match &a.kind {
             Kind::Int { .. } => (format!("({v} as i64)"), Ty::Int),
             Kind::Bits(1) => (v.to_string(), Ty::Bool),
-            Kind::Bits(_) | Kind::BitsVar(_) | Kind::Huffman => (format!("({v} as i64)"), Ty::Int),
+            Kind::Bits(_) | Kind::BitsVar { .. } | Kind::Huffman => (format!("({v} as i64)"), Ty::Int),
             _ => return Err(format!("{}: {} is not a number", self.g.s.id, a.id)),
         })
     }
@@ -1345,6 +1415,30 @@ fn table_lookup(g: &Gen, base: &str, method: &str, args: &[String], field: &str)
     }
 }
 
+/// `_tables.<member>`: the profile constants of the run-time tables.
+fn tables_member(g: &Gen, member: &str) -> Result<(String, Ty), String> {
+    if !g.s.tables {
+        return Err(format!("{}: _tables.{member} needs meta.tables", g.s.id));
+    }
+    match member {
+        "stat_id_bits" => Ok(("i64::from(t.stat_id_bits())".into(), Ty::Int)),
+        "stat_id_terminator" => Ok(("i64::from(t.stat_id_terminator())".into(), Ty::Int)),
+        _ => Err(format!("{}: unknown _tables.{member}", g.s.id)),
+    }
+}
+
+/// `_root.<param>` as the name of a root parameter in a value (`p.<name>`).
+fn root_param(g: &Gen, member: &str) -> Result<(String, Ty), String> {
+    let (_, ty) = g
+        .s
+        .root
+        .params
+        .iter()
+        .find(|(n, _)| n == member)
+        .ok_or_else(|| format!("{}: _root.{member} is not a root parameter", g.s.id))?;
+    Ok(if ty == "bool" { (format!("p.{}", ident(member)), Ty::Bool) } else { (format!("(p.{} as i64)", ident(member)), Ty::Int) })
+}
+
 /// Names in a writer: the scalar fields of the value being written and the tables.
 struct WriteScope<'a> {
     g: &'a Gen<'a>,
@@ -1361,13 +1455,18 @@ impl Scope for WriteScope<'_> {
         }
         let v = format!("self.{}", ident(name));
         Ok(match &a.kind {
-            Kind::Int { .. } | Kind::Bits(2..) | Kind::BitsVar(_) | Kind::Huffman => (format!("({v} as i64)"), Ty::Int),
+            Kind::Int { .. } | Kind::Bits(2..) | Kind::BitsVar { .. } | Kind::Huffman => (format!("({v} as i64)"), Ty::Int),
             Kind::Bits(_) => (v, Ty::Bool),
             _ => return Err(format!("{}: {} is not a number", self.g.s.id, a.id)),
         })
     }
     fn member(&self, base: &str, member: &str) -> Result<(String, Ty), String> {
-        Err(format!("{}: {base}.{member} in a writer width", self.g.s.id))
+        match base {
+            "_tables" => tables_member(self.g, member),
+            // Only the root's writer takes the parameters (`write_with`).
+            "_root" if self.g.s.default_params && std::ptr::eq(self.t, &self.g.s.root) => root_param(self.g, member),
+            _ => Err(format!("{}: {base}.{member} in a writer width", self.g.s.id)),
+        }
     }
     fn enum_value(&self, e: &str, v: &str) -> Result<i64, String> {
         self.g.enum_value(e, v)
@@ -1387,7 +1486,7 @@ impl Scope for ReadScope<'_> {
             let a = self.elem.ok_or_else(|| format!("{}: `_` outside repeat-until", self.g.s.id))?;
             return Ok(match &a.kind {
                 Kind::Bits(1) => ("e".into(), Ty::Bool),
-                Kind::Int { .. } | Kind::Bits(_) | Kind::BitsVar(_) | Kind::Huffman => ("(e as i64)".into(), Ty::Int),
+                Kind::Int { .. } | Kind::Bits(_) | Kind::BitsVar { .. } | Kind::Huffman => ("(e as i64)".into(), Ty::Int),
                 _ => return Err(format!("{}: `_` of {} is not a number", self.g.s.id, a.id)),
             });
         }
@@ -1447,7 +1546,7 @@ impl Scope for ReadScope<'_> {
                 (Kind::Bits(1), true) => {
                     return Ok(if optional { (format!("{chain}.map_or(false, |x| *x)"), Ty::Bool) } else { (access, Ty::Bool) });
                 }
-                (Kind::Int { .. } | Kind::Bits(_) | Kind::BitsVar(_) | Kind::Huffman, true) => {
+                (Kind::Int { .. } | Kind::Bits(_) | Kind::BitsVar { .. } | Kind::Huffman, true) => {
                     return Ok(if optional {
                         (format!("{chain}.map_or(0i64, |x| *x as i64)"), Ty::Int)
                     } else {
@@ -1471,6 +1570,7 @@ impl Scope for ReadScope<'_> {
                 })?;
                 Ok((format!("p.{}", ident(member)), if ty == "bool" { Ty::Bool } else { Ty::Int }))
             }
+            "_tables" => tables_member(self.g, member),
             "_parent" => Ok((format!("parent_{member}"), Ty::Int)),
             "_" => {
                 let a = self.elem.ok_or_else(|| format!("{}: `_` outside repeat-until", self.g.s.id))?;

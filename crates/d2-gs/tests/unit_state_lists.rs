@@ -13,8 +13,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use d2_gs::unit_states::{SendWidth, StateError, StateMessage, StateStat, decode_state_message};
+use d2_gs::unit_states::{
+    SendWidth, StateError, StateMessage, StateStat, decode_state_message, decode_state_message_for_profile,
+};
 use d2_mpq::ArchiveSet;
+use d2_tables::DataProfile;
 use d2_tables::table::Table;
 
 const SKILL_STAT: u16 = 350;
@@ -343,4 +346,76 @@ fn installed_passive_and_alignment_states_round_trip() {
         let bytes = message.to_server_message(width).unwrap_or_else(|e| panic!("{class}: {e}")).encode();
         assert_eq!(decode_state_message(&bytes, width), Ok((message, bytes.len())), "{class}");
     }
+}
+
+/// Stat ids across the vanilla and extended ranges with a plain width each.
+fn wide_widths(stat: u16) -> Option<SendWidth> {
+    match stat {
+        0 => Some(SendWidth { bits: 12, param_bits: 0, signed: true }),
+        255 => Some(SendWidth { bits: 8, param_bits: 4, signed: false }),
+        510 => Some(SendWidth { bits: 9, param_bits: 0, signed: true }),
+        511 | 0x3FF | 0x400 => Some(SendWidth { bits: 11, param_bits: 3, signed: true }),
+        538 => Some(SendWidth { bits: 16, param_bits: 5, signed: false }),
+        _ => None,
+    }
+}
+
+fn wide_stats() -> Vec<StateStat> {
+    vec![
+        StateStat { stat: 0, param: 0, value: -2000 },
+        StateStat { stat: 255, param: 9, value: 200 },
+        StateStat { stat: 510, param: 0, value: -256 },
+        StateStat { stat: 511, param: 5, value: -7 },
+        StateStat { stat: 538, param: 31, value: 65535 },
+    ]
+}
+
+#[test]
+fn extended_states_round_trip_wide_stat_ids() {
+    let set = StateMessage::Set { unit_type: 0, unit_id: 1, state: 3, stats: wide_stats() };
+    let all = StateMessage::All {
+        unit_type: 0,
+        unit_id: 1,
+        states: vec![(83, Some(wide_stats())), (9, None), (12, Some(vec![]))],
+    };
+    for message in [set, all] {
+        let bytes = message.to_server_message_for_profile(DataProfile::D2r34Extended, wide_widths).unwrap().encode();
+        assert_eq!(usize::from(bytes[6]), bytes.len());
+        assert_eq!(
+            decode_state_message_for_profile(&bytes, DataProfile::D2r34Extended, wide_widths),
+            Ok((message, bytes.len()))
+        );
+    }
+}
+
+#[test]
+fn state_profiles_reject_stat_ids_at_or_past_their_terminator() {
+    let stat = |stat| StateMessage::Set { unit_type: 0, unit_id: 1, state: 3, stats: vec![StateStat { stat, param: 0, value: 0 }] };
+    for id in [0x3FF, 0x400] {
+        assert_eq!(
+            stat(id).to_server_message_for_profile(DataProfile::D2r34Extended, wide_widths),
+            Err(StateError::InvalidStat(id))
+        );
+    }
+    for id in [0x1FF, 538] {
+        assert_eq!(stat(id).to_server_message(wide_widths), Err(StateError::InvalidStat(id)));
+        assert_eq!(
+            stat(id).to_server_message_for_profile(DataProfile::D2r34Vanilla, wide_widths),
+            Err(StateError::InvalidStat(id))
+        );
+    }
+}
+
+#[test]
+fn vanilla_state_messages_keep_their_nine_bit_bytes() {
+    let width = |stat| (stat == 39).then_some(SendWidth { bits: 9, param_bits: 0, signed: true });
+    let stat = StateStat { stat: 39, param: 0, value: 20 };
+    let set = StateMessage::Set { unit_type: 0, unit_id: 1, state: 3, stats: vec![stat] };
+    let a8 = [0xA8, 0, 1, 0, 0, 0, 12, 3, 0x27, 0x28, 0xFC, 0x07];
+    assert_eq!(set.to_server_message(width).unwrap().encode(), a8);
+    assert_eq!(decode_state_message(&a8, width), Ok((set, a8.len())));
+    let all = StateMessage::All { unit_type: 0, unit_id: 1, states: vec![(83, Some(vec![stat])), (9, None)] };
+    let aa = [0xAA, 0, 1, 0, 0, 0, 14, 0x53, 0x4F, 0x50, 0xF8, 0x9F, 0xE0, 0x1F];
+    assert_eq!(all.to_server_message(width).unwrap().encode(), aa);
+    assert_eq!(decode_state_message(&aa, width), Ok((all, aa.len())));
 }

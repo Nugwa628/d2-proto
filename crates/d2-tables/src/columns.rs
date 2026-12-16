@@ -65,6 +65,30 @@ pub trait SaveTables {
     fn stat_column(&self, id: u16, column: StatColumn) -> Option<i64> {
         self.stat(id).map(|s| s.get(column))
     }
+    /// The active data profile of these tables (defaults to [`crate::DataProfile::D2r34Vanilla`]).
+    fn data_profile(&self) -> crate::DataProfile {
+        crate::DataProfile::D2r34Vanilla
+    }
+    /// Wire and save stat-ID bit width for these tables (defaults to `self.data_profile().stat_id_bits()`).
+    fn stat_id_bits(&self) -> u8 {
+        self.data_profile().stat_id_bits()
+    }
+    /// Stat-list terminator sentinel for these tables (defaults to `self.data_profile().stat_id_terminator()`).
+    fn stat_id_terminator(&self) -> u16 {
+        self.data_profile().stat_id_terminator()
+    }
+    /// Number of loaded stat rows, when known.
+    fn stat_count(&self) -> Option<usize> {
+        None
+    }
+    /// Highest loaded stat ID, when known.
+    fn max_stat_id(&self) -> Option<u16> {
+        None
+    }
+    /// Number of loaded item base rows, when known.
+    fn base_count(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A column of [`StatColumns`].

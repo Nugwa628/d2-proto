@@ -601,7 +601,7 @@ pub const SRV_USE_DONE: u8 = 0x7C;
 
 /// 0x3E item stat update: a bit buffer after the opcode and size byte,
 /// LSB first: GUID (flag bit; set: second flag bit, set 32 bits else 16; clear: 8 bits), one bit, stat
-/// (9 bits), value (same scheme as the GUID), layer (flag bit; set 16 bits, clear 8 bits).
+/// (9 bits, 10 under the extended profile), value (same scheme as the GUID), layer (flag bit; set 16 bits, clear 8 bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemStat {
     pub item: ItemGuid,
@@ -611,9 +611,17 @@ pub struct ItemStat {
 }
 
 /// Parses a 0x3E packet from its opcode on, using only the range its size byte gives. Framing in the stream
-/// belongs to the world decoder (see the module doc on the wire length).
+/// belongs to the world decoder (see the module doc on the wire length). Vanilla 9-bit stat ids; see
+/// [`parse_item_stat_for_profile`].
 #[cfg(feature = "client")]
 pub fn parse_item_stat(data: &[u8]) -> Option<ItemStat> {
+    parse_item_stat_for_profile(data, d2_tables::DataProfile::D2r34Vanilla)
+}
+
+/// [`parse_item_stat`] with the profile's stat id width: 9 bits for legacy and vanilla, 10 bits for
+/// [`d2_tables::DataProfile::D2r34Extended`].
+#[cfg(feature = "client")]
+pub fn parse_item_stat_for_profile(data: &[u8], profile: d2_tables::DataProfile) -> Option<ItemStat> {
     if data.first() != Some(&SRV_ITEM_STAT) {
         return None;
     }
@@ -639,11 +647,50 @@ pub fn parse_item_stat(data: &[u8]) -> Option<ItemStat> {
     let mut pos = 0usize;
     let item = varint(bits, &mut pos)?;
     read(bits, &mut pos, 1)?;
-    let stat = read(bits, &mut pos, 9)? as u16;
+    let stat = read(bits, &mut pos, usize::from(profile.stat_id_bits()))? as u16;
+    if stat > profile.max_stat_id() {
+        return None;
+    }
     let value = varint(bits, &mut pos)?;
     let n = if read(bits, &mut pos, 1)? == 1 { 16 } else { 8 };
     let layer = read(bits, &mut pos, n)? as u16;
     Some(ItemStat { item: ItemGuid(item), stat, value, layer })
+}
+
+/// The complete 0x3E frame (`[0x3E, total_len, bit body]`) for an item stat update under `profile`: the stat id is
+/// 9 bits for legacy and vanilla and 10 bits for [`d2_tables::DataProfile::D2r34Extended`]. `None` when `stat`
+/// exceeds `profile.max_stat_id()` or the frame would not fit its size byte.
+#[cfg(feature = "server")]
+pub fn encode_item_stat_for_profile(
+    item: ItemGuid,
+    equipped: bool,
+    stat: u16,
+    value: u32,
+    layer: u16,
+    profile: d2_tables::DataProfile,
+) -> Option<Vec<u8>> {
+    use crate::layout::item_stat_update::{ItemStatUpdate, LayerValue, Params, SizedValue, WideValue};
+    if stat > profile.max_stat_id() {
+        return None;
+    }
+    fn sized(v: u32) -> SizedValue {
+        match v {
+            0..=0xFF => SizedValue { wide: false, narrow: Some(v as u8), wide_value: None },
+            0x100..=0xFFFF => SizedValue { wide: true, narrow: None, wide_value: Some(WideValue { long: false, word: Some(v as u16), dword: None }) },
+            _ => SizedValue { wide: true, narrow: None, wide_value: Some(WideValue { long: true, word: None, dword: Some(v) }) },
+        }
+    }
+    let layer = match u8::try_from(layer) {
+        Ok(narrow) => LayerValue { wide: false, narrow: Some(narrow), word: None },
+        Err(_) => LayerValue { wide: true, narrow: None, word: Some(layer) },
+    };
+    let body = ItemStatUpdate { item: sized(item.0), equipped, stat, value: sized(value), layer, trailing: Vec::new() }
+        .encode_with(&Params { wide_stats: profile.is_extended() });
+    let total = u8::try_from(body.len() + 2).ok()?;
+    let mut frame = Vec::with_capacity(usize::from(total));
+    frame.extend_from_slice(&[SRV_ITEM_STAT, total]);
+    frame.extend_from_slice(&body);
+    Some(frame)
 }
 
 /// The use reply opcodes 0x3E, 0x3F and 0x7C.
@@ -679,8 +726,14 @@ impl UseReply {
     /// another unit type; the frame is consumed either way.
     #[cfg(feature = "client")]
     pub fn parse(packet: &[u8]) -> Option<Self> {
+        Self::parse_for_profile(packet, d2_tables::DataProfile::D2r34Vanilla)
+    }
+
+    /// [`Self::parse`] with the profile's stat id width for the 0x3E stat.
+    #[cfg(feature = "client")]
+    pub fn parse_for_profile(packet: &[u8], profile: d2_tables::DataProfile) -> Option<Self> {
         match *packet.first()? {
-            SRV_ITEM_STAT => parse_item_stat(packet).map(Self::Stat),
+            SRV_ITEM_STAT => parse_item_stat_for_profile(packet, profile).map(Self::Stat),
             SRV_USE_CURSOR => parse_use_cursor(packet).map(|(item, cursor)| Self::Cursor { item, cursor }),
             SRV_USE_DONE => parse_use_done(packet).map(Self::Done),
             _ => None,
@@ -1973,6 +2026,45 @@ mod tests {
         assert_eq!(UseReply::parse(&[0x7C, 1, 0x99, 0, 0, 0]), None, "0x7C of a player unit");
     }
     const TOME_STAT_ITEM: ItemGuid = ItemGuid(0x0000_0123);
+
+    #[test]
+    fn item_stat_ids_follow_the_profile_width() {
+        use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla, Legacy114d};
+        for stat in [0u16, 255, 510, 511, 538, 1022] {
+            for (item, value, layer) in [(POTION, 4u32, 0u16), (SWORD, 0x1_0000, 0x0903)] {
+                let frame = encode_item_stat_for_profile(item, true, stat, value, layer, D2r34Extended).unwrap();
+                assert_eq!(usize::from(frame[1]), frame.len());
+                let expected = ItemStat { item, stat, value, layer };
+                assert_eq!(parse_item_stat_for_profile(&frame, D2r34Extended), Some(expected));
+                assert_eq!(UseReply::parse_for_profile(&frame, D2r34Extended), Some(UseReply::Stat(expected)));
+            }
+        }
+        for profile in [Legacy114d, D2r34Vanilla] {
+            assert_eq!(encode_item_stat_for_profile(POTION, true, 70, 4, 0, profile).as_deref(), Some(&TOME_STAT[..]));
+            assert_eq!(encode_item_stat_for_profile(POTION, true, 511, 4, 0, profile), None);
+            assert_eq!(parse_item_stat_for_profile(&TOME_STAT, profile), parse_item_stat(&TOME_STAT));
+        }
+        assert_eq!(encode_item_stat_for_profile(POTION, true, 1023, 4, 0, D2r34Extended), None);
+
+        // Readers reject reserved terminator stat IDs (0x1FF in vanilla, 0x3FF in extended).
+        use crate::layout::item_stat_update::{ItemStatUpdate, LayerValue, Params, SizedValue};
+        let raw_body = |stat: u16, wide_stats: bool| {
+            let body = ItemStatUpdate {
+                item: SizedValue { wide: false, narrow: Some(17), wide_value: None },
+                equipped: true,
+                stat,
+                value: SizedValue { wide: false, narrow: Some(4), wide_value: None },
+                layer: LayerValue { wide: false, narrow: Some(0), word: None },
+                trailing: vec![],
+            }
+            .encode_with(&Params { wide_stats });
+            let mut frame = vec![SRV_ITEM_STAT, (body.len() + 2) as u8];
+            frame.extend_from_slice(&body);
+            frame
+        };
+        assert_eq!(parse_item_stat_for_profile(&raw_body(0x1FF, false), D2r34Vanilla), None);
+        assert_eq!(parse_item_stat_for_profile(&raw_body(0x3FF, true), D2r34Extended), None);
+    }
 
     #[test]
     fn cube_open_completes_only_the_matching_stored_use() {

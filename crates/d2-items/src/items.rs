@@ -71,7 +71,7 @@ use std::fmt;
 
 use crate::layout::item as l;
 use d2_bits::{ErrorKind, Reader, Stop};
-use d2_tables::{BaseColumn, BaseColumns, SaveTables, StatColumn, StatColumns};
+use d2_tables::{BaseColumn, BaseColumns, DataProfile, SaveTables, StatColumn, StatColumns};
 
 /// Opcode of the item packet without an owner unit (ground, cursor, own inventory and store pages).
 pub const ITEM_WORLD: u8 = 0x9c;
@@ -813,6 +813,11 @@ impl ItemBits {
         decode_item_bits_full(&self.stream, types, Some(layout))
     }
 
+    /// [`Self::continue_tail`] for a data profile: its stat id width decides where the stat lists start and end.
+    pub fn continue_tail_for_profile(&self, types: Option<NormalTypes>, layout: TailLayout, profile: DataProfile) -> ItemBits {
+        decode_item_bits_full_for_profile(&self.stream, types, Some(layout), profile)
+    }
+
     /// The gold amount of a compact gold item, read at [`Self::tail_bit`] right after the base code.
     /// Layout: for a non-ear item of
     /// type gold, one bit "amount of 4096 or more", then the amount (stat `gold`) in 32 bits when it is set,
@@ -1007,17 +1012,28 @@ pub fn decode_item_bits_typed(bits: &[u8], types: Option<NormalTypes>) -> ItemBi
 /// the caller passed: the reader stops at the first field that needs another one, and that stop becomes
 /// [`ItemBits::stop`] and [`ItemBits::tail_bit`].
 pub fn decode_item_bits_full(bits: &[u8], types: Option<NormalTypes>, layout: Option<TailLayout>) -> ItemBits {
+    decode_item_bits_full_for_profile(bits, types, layout, DataProfile::D2r34Vanilla)
+}
+
+/// [`decode_item_bits_full`] for a data profile: the stat id width and list terminator of `profile` apply to the
+/// stat lists ([`DataProfile::D2r34Extended`]: 10 bits, 0x3FF).
+pub fn decode_item_bits_full_for_profile(
+    bits: &[u8],
+    types: Option<NormalTypes>,
+    layout: Option<TailLayout>,
+    profile: DataProfile,
+) -> ItemBits {
     let mut item = ItemBits {
         bitstream_len: bits.len(),
         stream: bits.to_vec(),
         ..ItemBits::default()
     };
-    let (v, stop, end) = read_client(bits, &Known { types, ..Known::default() });
+    let (v, stop, end) = read_client(bits, &Known { types, profile, ..Known::default() });
     let (stop, tail_bit) = fill(&mut item, &v, stop.as_ref(), end);
     item.stop = Some(stop);
     item.tail_bit = tail_bit;
     if let (Some(layout), ItemStop::Tables, Some(header), Some(flags)) = (layout, stop, item.complete, item.flags) {
-        item.tail = Some(read_tail(bits, types, layout, flags, header.quality));
+        item.tail = Some(read_tail(bits, types, layout, flags, header.quality, profile));
     }
     item
 }
@@ -1049,6 +1065,7 @@ struct Known {
     types: Option<NormalTypes>,
     layout: Option<TailLayout>,
     compact: Option<CompactFacts>,
+    profile: DataProfile,
 }
 
 impl SaveTables for Known {
@@ -1058,6 +1075,10 @@ impl SaveTables for Known {
 
     fn stat(&self, _: u16) -> Option<StatColumns> {
         None
+    }
+
+    fn data_profile(&self) -> DataProfile {
+        self.profile
     }
 
     fn base_column(&self, _: [u8; 4], column: BaseColumn) -> Option<bool> {
@@ -1360,8 +1381,15 @@ fn quality_data(quality: ItemQuality, d: &l::CompleteRestQualityData) -> Option<
 }
 
 /// The fields between the name and the stat lists (module doc), read again with the table facts of `layout`.
-fn read_tail(bits: &[u8], types: Option<NormalTypes>, lay: TailLayout, flags: ItemFlags, quality: ItemQuality) -> ItemTail {
-    let (v, stop, end) = read_client(bits, &Known { types, layout: Some(lay), compact: None });
+fn read_tail(
+    bits: &[u8],
+    types: Option<NormalTypes>,
+    lay: TailLayout,
+    flags: ItemFlags,
+    quality: ItemQuality,
+    profile: DataProfile,
+) -> ItemTail {
+    let (v, stop, end) = read_client(bits, &Known { types, layout: Some(lay), compact: None, profile });
     let rest = v.complete.and_then(|c| c.rest).unwrap_or_default();
     // Known from the layout and flags; a field the decoder does not reach stays NOT DECODED, never Absent.
     let mut tail = ItemTail {
@@ -1440,7 +1468,7 @@ fn read_tail(bits: &[u8], types: Option<NormalTypes>, lay: TailLayout, flags: It
         // Read to the end: every list was its terminator alone.
         None => {
             let lists = 1 + mask.count_ones() as usize + usize::from(flags.has(ItemFlags::RUNEWORD));
-            Some(end - 9 * lists)
+            Some(end - usize::from(profile.stat_id_bits()) * lists)
         }
     };
     tail.stat_lists = if mask != 0 || (stop.is_some() && !eof) {
@@ -2322,6 +2350,66 @@ mod tests {
             durability: SaveWidth { bits: 9, add: 0 },
             sockets: SaveWidth { bits: 4, add: 0 },
         }
+    }
+
+    #[test]
+    fn extended_profile_tail_reads_ten_bit_stat_list_terminators() {
+        use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla};
+
+        // Magic cap with defense 13, durability 9 of 12 and an empty 10-bit list.
+        let mut w = Writer::default();
+        complete(&mut w, BASE, b"cap ", 4, None);
+        w.put(0, 22).put(13 + 10, 11).put(12, 8).put(9, 9);
+        let stats_at = w.pos;
+        w.put(0x3ff, 10);
+        let t = decode_item_bits_full_for_profile(&w.bytes, None, Some(layout(true, false, false)), D2r34Extended)
+            .tail
+            .unwrap();
+        assert_eq!((t.stat_lists, t.stats_bit, t.stop), (StatLists::Empty, Some(stats_at), None));
+        let t = decode_item_bits_full(&w.bytes, None, Some(layout(true, false, false))).tail.unwrap();
+        assert_eq!(t.stats_bit, Some(stats_at), "the vanilla entry point keeps the 9-bit terminator");
+
+        // The same item with a stat 538 first: the table-dependent id is a present list at the same start.
+        let mut w = Writer::default();
+        complete(&mut w, BASE, b"cap ", 4, None);
+        w.put(0, 22).put(13 + 10, 11).put(12, 8).put(9, 9);
+        w.put(538, 10).put(0x7f, 7);
+        let t = decode_item_bits_full_for_profile(&w.bytes, None, Some(layout(true, false, false)), D2r34Extended)
+            .tail
+            .unwrap();
+        assert_eq!((t.stat_lists, t.stats_bit, t.stop), (StatLists::Present, Some(stats_at), None));
+
+        // Normal-quality runeword cap: two lists, each ending with 0x3FF; the second may start with stat 538.
+        for (second, lists) in [(None, StatLists::Empty), (Some(538), StatLists::Present)] {
+            let mut w = Writer::default();
+            complete(&mut w, BASE | ItemFlags::RUNEWORD | ItemFlags::SOCKETED, b"cap ", 2, None);
+            w.put(20507, 16).put(3 + 10, 11).put(20, 8).put(20, 9).put(3, 4);
+            let stats_at = w.pos;
+            w.put(0x3ff, 10);
+            match second {
+                None => w.put(0x3ff, 10),
+                Some(id) => w.put(id, 10).put(0x7f, 7),
+            };
+            let first = decode_item_bits_full_for_profile(&w.bytes, None, None, D2r34Extended);
+            assert_eq!(first.stop, Some(ItemStop::NeedsItemType));
+            let t = first
+                .continue_tail_for_profile(Some(NormalTypes::default()), layout(true, false, false), D2r34Extended);
+            let tail = t.tail.unwrap();
+            assert_eq!(
+                (t.runeword, tail.sockets, tail.stat_lists, tail.stats_bit),
+                (Some(20507), TailField::Value(3), lists, Some(stats_at))
+            );
+        }
+
+        // Vanilla stays 9 bits through the profile entry point.
+        let mut w = Writer::default();
+        complete(&mut w, BASE, b"cap ", 4, None);
+        w.put(0, 22).put(13 + 10, 11).put(12, 8).put(9, 9);
+        w.put(511, 9);
+        let t = decode_item_bits_full_for_profile(&w.bytes, None, Some(layout(true, false, false)), D2r34Vanilla)
+            .tail
+            .unwrap();
+        assert_eq!((t.stat_lists, t.stats_bit), (StatLists::Empty, Some(stats_at)));
     }
 
     #[test]

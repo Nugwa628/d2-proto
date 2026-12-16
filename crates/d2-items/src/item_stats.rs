@@ -45,7 +45,7 @@
 use crate::items::{ItemBits, ItemFlags};
 use crate::layout::item as l;
 use d2_bits::{ErrorKind, Reader, Stop};
-use d2_tables::{BaseColumns, SaveTables, StatColumn, StatColumns};
+use d2_tables::{BaseColumns, DataProfile, SaveTables, StatColumn, StatColumns};
 use std::collections::BTreeMap;
 
 /// Stat id that ends a stat list.
@@ -84,11 +84,35 @@ pub struct StatDef {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StatDefs {
     defs: BTreeMap<u16, StatDef>,
+    profile: DataProfile,
 }
 
 impl StatDefs {
+    /// The rows by id; the profile is extended when any id needs more than the classic 9-bit stat id.
     pub fn new(defs: impl IntoIterator<Item = (u16, StatDef)>) -> Self {
-        Self { defs: defs.into_iter().collect() }
+        let defs: BTreeMap<u16, StatDef> = defs.into_iter().collect();
+        let profile = if defs.keys().any(|&id| id >= STAT_LIST_END) { DataProfile::D2r34Extended } else { DataProfile::D2r34Vanilla };
+        Self { defs, profile }
+    }
+
+    /// The same rows under another data profile (it decides the stat id width and terminator).
+    pub fn with_profile(mut self, profile: DataProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub const fn profile(&self) -> DataProfile {
+        self.profile
+    }
+
+    /// Bit width of a stat id under [`Self::profile`].
+    pub const fn stat_id_bits(&self) -> u8 {
+        self.profile.stat_id_bits()
+    }
+
+    /// The stat id that ends a stat list under [`Self::profile`].
+    pub const fn stat_id_terminator(&self) -> u16 {
+        self.profile.stat_id_terminator()
     }
 
     pub fn get(&self, id: u16) -> Option<&StatDef> {
@@ -125,7 +149,12 @@ impl StatDefs {
             d.param_bits = s.param_bits;
             d.val_shift = s.val_shift;
         }
-        StatDefs { defs }
+        let profile = if self.profile.is_extended() || server.profile.is_extended() || defs.keys().any(|&id| id >= STAT_LIST_END) {
+            DataProfile::D2r34Extended
+        } else {
+            self.profile
+        };
+        StatDefs { defs, profile }
     }
 
     /// The `Save Bits` / `Save Add` pair of `id` as [`crate::items::TailLayout`] takes it (armor class, durability,
@@ -147,6 +176,12 @@ impl StatDefs {
 /// numbers, excluding empty lines and `Expansion` markers. The `*ID` comment can repeat or be blank.
 /// Blank numeric save cells are zero. Other non-numeric save cells are errors.
 pub fn parse_itemstatcost(text: &str) -> Result<StatDefs, String> {
+    parse_itemstatcost_for_profile(text, DataProfile::D2r34Vanilla)
+}
+
+/// [`parse_itemstatcost`] for a data profile: it limits the number of implicit-id rows to the stat ids the profile's
+/// stat list can carry.
+pub fn parse_itemstatcost_for_profile(text: &str, profile: DataProfile) -> Result<StatDefs, String> {
     let mut lines = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l));
     let header: Vec<&str> = lines.next().ok_or("itemstatcost.txt is empty")?.split('\t').collect();
     let col = |name: &str| -> Result<usize, String> {
@@ -169,8 +204,8 @@ pub fn parse_itemstatcost(text: &str) -> Result<StatDefs, String> {
             let Ok(id) = cell(id).parse::<u16>() else { continue };
             id
         } else {
-            if defs.len() >= usize::from(STAT_LIST_END) {
-                return Err("itemstatcost.txt: stat id 511 is the end of a stat list".into());
+            if defs.len() >= profile.max_stat_count() {
+                return Err(format!("itemstatcost.txt: stat id {} is the end of a stat list", profile.stat_id_terminator()));
             }
             defs.len() as u16
         };
@@ -192,7 +227,7 @@ pub fn parse_itemstatcost(text: &str) -> Result<StatDefs, String> {
         };
         defs.insert(row_id, def);
     }
-    Ok(StatDefs { defs })
+    Ok(StatDefs { defs, profile })
 }
 
 /// Which stat list of the item.
@@ -365,6 +400,10 @@ impl SaveTables for DefTables<'_> {
         None
     }
 
+    fn data_profile(&self) -> DataProfile {
+        self.0.profile()
+    }
+
     fn stat_column(&self, id: u16, column: StatColumn) -> Option<i64> {
         let d = self.0.get(id)?;
         match column {
@@ -385,7 +424,7 @@ fn read_list(read: &[l::Stat], stop: Option<&Stop>, defs: &StatDefs, stats: &mut
         if cut.is_some_and(|(field, _)| field == "id") {
             return Err(StatStop::Truncated { stat: None, field: "stat id" });
         }
-        if s.id == STAT_LIST_END {
+        if s.id == defs.stat_id_terminator() {
             return Ok(());
         }
         if s.id == 0 && last == Some(0) {
@@ -671,6 +710,87 @@ mod tests {
         assert!(parse_itemstatcost(&text).unwrap().get(510).is_some());
         text.push_str("extra\t\t8\t\t\t\n");
         assert!(parse_itemstatcost(&text).unwrap_err().contains("stat id 511"));
+    }
+
+    fn implicit_id_table(rows: usize) -> String {
+        let mut text = String::from("Stat\t*ID\tSave Bits\tSave Add\tSave Param Bits\tValShift\n");
+        for id in 0..rows {
+            text.push_str(&format!("stat{id}\t\t8\t\t\t\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn extended_profile_parses_wide_tables_and_reserves_its_terminator() {
+        let wide = parse_itemstatcost_for_profile(&implicit_id_table(539), DataProfile::D2r34Extended).unwrap();
+        assert_eq!((wide.len(), wide.profile(), wide.get(538).map(|d| d.name.as_str())), (539, DataProfile::D2r34Extended, Some("stat538")));
+        let full = parse_itemstatcost_for_profile(&implicit_id_table(1023), DataProfile::D2r34Extended).unwrap();
+        assert!(full.get(1022).is_some());
+        let err = parse_itemstatcost_for_profile(&implicit_id_table(1024), DataProfile::D2r34Extended).unwrap_err();
+        assert!(err.contains("stat id 1023"), "{err}");
+
+        let err = parse_itemstatcost_for_profile(&implicit_id_table(512), DataProfile::D2r34Vanilla).unwrap_err();
+        assert!(err.contains("stat id 511"), "{err}");
+        let err = parse_itemstatcost(&implicit_id_table(512)).unwrap_err();
+        assert!(err.contains("stat id 511"), "{err}");
+        let vanilla = parse_itemstatcost(&implicit_id_table(511)).unwrap();
+        assert_eq!((vanilla.profile(), vanilla.stat_id_bits(), vanilla.stat_id_terminator()), (DataProfile::D2r34Vanilla, 9, 511));
+    }
+
+    #[test]
+    fn stat_defs_profile_follows_their_ids_and_merges_extended() {
+        let row = || StatDef { name: "wide".into(), save_bits: 8, ..StatDef::default() };
+        let wide = StatDefs::new([(0, row()), (538, row())]);
+        assert_eq!((wide.profile(), wide.stat_id_bits(), wide.stat_id_terminator()), (DataProfile::D2r34Extended, 10, 1023));
+        assert_eq!(defs().profile(), DataProfile::D2r34Vanilla);
+        assert_eq!(defs().with_profile(DataProfile::Legacy114d).profile(), DataProfile::Legacy114d);
+
+        assert_eq!(defs().with_server_columns(&wide).profile(), DataProfile::D2r34Extended);
+        assert_eq!(wide.with_server_columns(&defs()).profile(), DataProfile::D2r34Extended);
+        assert_eq!(defs().with_server_columns(&defs()).profile(), DataProfile::D2r34Vanilla);
+        assert_eq!(defs().with_profile(DataProfile::Legacy114d).with_server_columns(&defs()).profile(), DataProfile::Legacy114d);
+    }
+
+    #[test]
+    fn extended_profile_decodes_ten_bit_stat_ids_to_the_wide_terminator() {
+        let row = |name: &str| StatDef { name: name.into(), save_bits: 8, ..StatDef::default() };
+        let d = StatDefs::new([(0, row("a")), (255, row("b")), (510, row("c")), (511, row("d")), (538, row("e"))]);
+        assert_eq!(d.profile(), DataProfile::D2r34Extended);
+        let values = [(0u16, 1u32), (255, 2), (510, 3), (511, 4), (538, 5)];
+        let mut w = Writer::default();
+        w.put(0b101, 3);
+        let start = w.pos;
+        for (id, v) in values {
+            w.put(u32::from(id), 10).put(v, 8);
+        }
+        w.put(0x3ff, 10);
+        let end = w.pos;
+        let s = decode_stat_lists(&w.bytes, start, 0, false, &d);
+        assert_eq!((s.stop, s.end_bit, s.complete()), (None, Some(end), true));
+        assert_eq!(s.list(StatListKind::Base).unwrap().stats, values.map(|(id, v)| stat(id, 0, i64::from(v), 0)));
+
+        // Stat 511 is an ordinary stat here, not the end of the list; the runeword list follows its 0x3FF.
+        let mut w = Writer::default();
+        w.put(511, 10).put(9, 8).put(0x3ff, 10).put(538, 10).put(7, 8).put(0x3ff, 10);
+        let s = decode_stat_lists(&w.bytes, 0, 0, true, &d);
+        assert!(s.complete());
+        assert_eq!(s.list(StatListKind::Base).unwrap().stats, [stat(511, 0, 9, 0)]);
+        assert_eq!(s.list(StatListKind::Runeword).unwrap().stats, [stat(538, 0, 7, 0)]);
+        assert_eq!(s.end_bit, Some(w.pos));
+    }
+
+    #[test]
+    fn classic_profile_keeps_nine_bit_stat_ids_bit_exact() {
+        let d = defs();
+        let mut w = Writer::default();
+        w.put(0b101, 3);
+        let start = w.pos;
+        w.put(0, 9).put(10 + 32, 8).put(39, 9).put(30 + 200, 9).put(0x1ff, 9);
+        let end = w.pos;
+        assert_eq!(end - start, 9 + 8 + 9 + 9 + 9);
+        let s = decode_stat_lists(&w.bytes, start, 0, false, &d);
+        assert_eq!((s.stop, s.end_bit), (None, Some(end)));
+        assert_eq!(s.list(StatListKind::Base).unwrap().stats, [stat(0, 0, 10, 0), stat(39, 0, 30, 0)]);
     }
 
     #[test]

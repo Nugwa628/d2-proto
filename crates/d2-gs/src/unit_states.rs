@@ -13,6 +13,8 @@
 //! - Stat list, least significant bit first: stat id (9 bits), the param (itemstatcost.txt `Send Param Bits`, when not 0)
 //!   and the value (`Send Bits`), until stat id 0x1FF. The writer skips stats whose `Send Bits` is 0 and clamps the
 //!   value to `Send Bits` (signed range when `Signed`), so a received value is the clamped one.
+//! - The `*_for_profile` entry points take a [`DataProfile`]: the extended profile uses 10-bit stat ids closed by
+//!   0x3FF. The plain entry points are the vanilla profile (9 bits, 0x1FF).
 //! - The world schema (`spec/d2gs/server_world.toml`) lists 0xA8 and 0xAA with the length byte after five bytes.
 //!
 //! Every stat width comes from the installed itemstatcost.txt through the caller ([`SendWidth`]). A stat id without a
@@ -34,7 +36,7 @@ use crate::d2gs_messages::{ServerMessage, s2c};
 #[cfg(any(feature = "client", feature = "server"))]
 const STATE_LIST_END: u8 = 0xFF;
 #[cfg(any(feature = "client", feature = "server"))]
-const STAT_LIST_END: u16 = 0x1FF;
+use d2_tables::DataProfile;
 
 /// itemstatcost.txt `Send Bits`, `Send Param Bits` and `Signed` of one stat.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -82,6 +84,16 @@ impl StateMessage {
         &self,
         width: impl Fn(u16) -> Option<SendWidth>,
     ) -> Result<ServerMessage, StateError> {
+        self.to_server_message_for_profile(DataProfile::D2r34Vanilla, width)
+    }
+
+    /// [`Self::to_server_message`] with the stat-id width and terminator of `profile`.
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub fn to_server_message_for_profile(
+        &self,
+        profile: DataProfile,
+        width: impl Fn(u16) -> Option<SendWidth>,
+    ) -> Result<ServerMessage, StateError> {
         let (unit_type, unit_id) = self.unit();
         Ok(match self {
             Self::On { state, .. } => ServerMessage::DelayedState(s2c::DelayedState {
@@ -96,7 +108,7 @@ impl StateMessage {
             }),
             Self::Set { state, stats, .. } => {
                 let mut out = StateWriter::new(8);
-                out.stat_list(stats, &width)?;
+                out.stat_list(stats, profile, &width)?;
                 ServerMessage::SetState(s2c::SetState {
                     unit_type,
                     unit_id,
@@ -113,7 +125,7 @@ impl StateMessage {
                     out.write(u32::from(*state), 8)?;
                     out.write(u32::from(stats.is_some()), 1)?;
                     if let Some(stats) = stats {
-                        out.stat_list(stats, &width)?;
+                        out.stat_list(stats, profile, &width)?;
                     }
                 }
                 out.write(u32::from(STATE_LIST_END), 8)?;
@@ -173,6 +185,16 @@ pub fn decode_state_message(
     data: &[u8],
     width: impl Fn(u16) -> Option<SendWidth>,
 ) -> Result<(StateMessage, usize), StateError> {
+    decode_state_message_for_profile(data, DataProfile::D2r34Vanilla, width)
+}
+
+/// [`decode_state_message`] with the stat-id width and terminator of `profile`.
+#[cfg(any(feature = "client", feature = "server"))]
+pub fn decode_state_message_for_profile(
+    data: &[u8],
+    profile: DataProfile,
+    width: impl Fn(u16) -> Option<SendWidth>,
+) -> Result<(StateMessage, usize), StateError> {
     let op = *data.first().ok_or(StateError::Short)?;
     let head = |n: usize| if data.len() < n { Err(StateError::Short) } else { Ok(()) };
     let id = |d: &[u8]| u32::from_le_bytes([d[2], d[3], d[4], d[5]]);
@@ -193,7 +215,7 @@ pub fn decode_state_message(
             let (unit_type, unit_id) = (data[1], id(data));
             let mut r = Bits { data: &data[start..usize::from(size)], pos: 0 };
             let message = if op == 0xA8 {
-                StateMessage::Set { unit_type, unit_id, state: data[7], stats: read_list(&mut r, &width)? }
+                StateMessage::Set { unit_type, unit_id, state: data[7], stats: read_list(&mut r, profile, &width)? }
             } else {
                 let mut states = Vec::new();
                 loop {
@@ -201,7 +223,7 @@ pub fn decode_state_message(
                     if state == STATE_LIST_END {
                         break;
                     }
-                    let stats = if r.read(1).ok_or(StateError::Truncated)? == 1 { Some(read_list(&mut r, &width)?) } else { None };
+                    let stats = if r.read(1).ok_or(StateError::Truncated)? == 1 { Some(read_list(&mut r, profile, &width)?) } else { None };
                     states.push((state, stats));
                 }
                 StateMessage::All { unit_type, unit_id, states }
@@ -213,14 +235,18 @@ pub fn decode_state_message(
 }
 
 #[cfg(any(feature = "client", feature = "server"))]
-fn read_list(r: &mut Bits, width: &impl Fn(u16) -> Option<SendWidth>) -> Result<Vec<StateStat>, StateError> {
+fn read_list(
+    r: &mut Bits,
+    profile: DataProfile,
+    width: &impl Fn(u16) -> Option<SendWidth>,
+) -> Result<Vec<StateStat>, StateError> {
     let mut stats = Vec::new();
     loop {
-        let stat = r.read(9).ok_or(StateError::Truncated)? as u16;
-        if stat == STAT_LIST_END {
+        let stat = r.read(profile.stat_id_bits()).ok_or(StateError::Truncated)? as u16;
+        if stat == profile.stat_id_terminator() {
             return Ok(stats);
         }
-        let w = checked_width(stat, &width)?;
+        let w = checked_width(stat, width)?;
         let param = if w.param_bits > 0 { r.read(w.param_bits).ok_or(StateError::Truncated)? } else { 0 };
         let raw = r.read(w.bits).ok_or(StateError::Truncated)?;
         let value = if w.signed && w.bits < 32 && raw >> (w.bits - 1) & 1 == 1 { (raw | !0u32 << w.bits) as i32 } else { raw as i32 };
@@ -273,10 +299,12 @@ impl StateWriter {
     fn stat_list(
         &mut self,
         stats: &[StateStat],
+        profile: DataProfile,
         width: &impl Fn(u16) -> Option<SendWidth>,
     ) -> Result<(), StateError> {
+        let stat_end = profile.stat_id_terminator();
         for &StateStat { stat, param, value } in stats {
-            if stat >= STAT_LIST_END {
+            if stat >= stat_end {
                 return Err(StateError::InvalidStat(stat));
             }
             let width = checked_width(stat, width)?;
@@ -292,11 +320,11 @@ impl StateWriter {
             if !param_fits || !value_fits {
                 return Err(StateError::StatOutOfRange(stat));
             }
-            self.write(u32::from(stat), 9)?;
+            self.write(u32::from(stat), profile.stat_id_bits())?;
             self.write(param, width.param_bits)?;
             self.write(value as u32, width.bits)?;
         }
-        self.write(u32::from(STAT_LIST_END), 9)
+        self.write(u32::from(stat_end), profile.stat_id_bits())
     }
 }
 
@@ -522,8 +550,8 @@ mod tests {
             Err(StateError::StatOutOfRange(97)),
         );
         assert_eq!(
-            encode(StateStat { stat: STAT_LIST_END, param: 0, value: 0 }),
-            Err(StateError::InvalidStat(STAT_LIST_END)),
+            encode(StateStat { stat: 0x1FF, param: 0, value: 0 }),
+            Err(StateError::InvalidStat(0x1FF)),
         );
         assert_eq!(
             encode(StateStat { stat: 41, param: 0, value: 0 }),
@@ -538,6 +566,114 @@ mod tests {
             reserved_state.to_server_message(width),
             Err(StateError::ReservedState),
         );
+    }
+
+    /// Stat ids across the vanilla and extended ranges: 0 signed 12 bits, 255 with a 4-bit param, 510 signed 9 bits,
+    /// 511 signed with a 3-bit param, 538 unsigned 16 bits with a 5-bit param.
+    fn wide_width(stat: u16) -> Option<SendWidth> {
+        match stat {
+            0 => Some(SendWidth { bits: 12, param_bits: 0, signed: true }),
+            255 => Some(SendWidth { bits: 8, param_bits: 4, signed: false }),
+            510 => Some(SendWidth { bits: 9, param_bits: 0, signed: true }),
+            511 | 0x3FF | 0x400 => Some(SendWidth { bits: 11, param_bits: 3, signed: true }),
+            538 => Some(SendWidth { bits: 16, param_bits: 5, signed: false }),
+            _ => None,
+        }
+    }
+
+    fn wide_stats() -> Vec<StateStat> {
+        vec![
+            StateStat { stat: 0, param: 0, value: -2000 },
+            StateStat { stat: 255, param: 9, value: 200 },
+            StateStat { stat: 510, param: 0, value: -256 },
+            StateStat { stat: 511, param: 5, value: -7 },
+            StateStat { stat: 538, param: 31, value: 65535 },
+        ]
+    }
+
+    const EXTENDED: DataProfile = DataProfile::D2r34Extended;
+    const VANILLA: DataProfile = DataProfile::D2r34Vanilla;
+
+    #[test]
+    fn extended_set_state_round_trips_wide_stat_ids() {
+        let message = StateMessage::Set { unit_type: 0, unit_id: 7, state: 3, stats: wide_stats() };
+        let bytes = message.to_server_message_for_profile(EXTENDED, wide_width).unwrap().encode();
+        let mut next = bytes.clone();
+        next.push(0xEE);
+        assert_eq!(
+            decode_state_message_for_profile(&next, EXTENDED, wide_width),
+            Ok((message, bytes.len()))
+        );
+    }
+
+    #[test]
+    fn extended_all_states_round_trips_wide_stat_ids() {
+        let message = StateMessage::All {
+            unit_type: 0,
+            unit_id: 7,
+            states: vec![(83, Some(wide_stats())), (9, None), (12, Some(vec![]))],
+        };
+        let bytes = message.to_server_message_for_profile(EXTENDED, wide_width).unwrap().encode();
+        assert_eq!(
+            decode_state_message_for_profile(&bytes, EXTENDED, wide_width),
+            Ok((message, bytes.len()))
+        );
+    }
+
+    #[test]
+    fn extended_stream_ends_at_the_ten_bit_terminator() {
+        let mut w = W::default();
+        w.put(511, 10).put(5, 3).put(0x7F9, 11).put(0x3FF, 10);
+        let (msg, _) = decode_state_message_for_profile(&message(0xA8, Some(3), &w.bytes), EXTENDED, wide_width).unwrap();
+        assert_eq!(
+            msg,
+            StateMessage::Set { unit_type: 0, unit_id: 7, state: 3, stats: vec![StateStat { stat: 511, param: 5, value: -7 }] }
+        );
+    }
+
+    #[test]
+    fn extended_encoding_rejects_the_terminator_and_above() {
+        for stat in [0x3FF, 0x400] {
+            let message = StateMessage::Set { unit_type: 0, unit_id: 1, state: 3, stats: vec![StateStat { stat, param: 0, value: 0 }] };
+            assert_eq!(
+                message.to_server_message_for_profile(EXTENDED, wide_width),
+                Err(StateError::InvalidStat(stat))
+            );
+            let all = StateMessage::All { unit_type: 0, unit_id: 1, states: vec![(1, Some(vec![StateStat { stat, param: 0, value: 0 }]))] };
+            assert_eq!(all.to_server_message_for_profile(EXTENDED, wide_width), Err(StateError::InvalidStat(stat)));
+        }
+    }
+
+    #[test]
+    fn vanilla_encoding_rejects_stat_ids_past_the_nine_bit_range() {
+        for stat in [0x1FF, 538] {
+            let message = StateMessage::Set { unit_type: 0, unit_id: 1, state: 3, stats: vec![StateStat { stat, param: 0, value: 0 }] };
+            assert_eq!(message.to_server_message(wide_width), Err(StateError::InvalidStat(stat)));
+            assert_eq!(
+                message.to_server_message_for_profile(VANILLA, wide_width),
+                Err(StateError::InvalidStat(stat))
+            );
+        }
+    }
+
+    #[test]
+    fn vanilla_state_bytes_are_unchanged() {
+        let stat = StateStat { stat: 39, param: 0, value: 20 };
+        let set = StateMessage::Set { unit_type: 0, unit_id: 1, state: 3, stats: vec![stat] };
+        let a8 = [0xA8, 0, 1, 0, 0, 0, 12, 3, 0x27, 0x28, 0xFC, 0x07];
+        assert_eq!(set.to_server_message(width).unwrap().encode(), a8);
+        assert_eq!(set.to_server_message_for_profile(VANILLA, width).unwrap().encode(), a8);
+        assert_eq!(decode_state_message(&a8, width), Ok((set.clone(), a8.len())));
+        let a8_extended = [0xA8, 0, 1, 0, 0, 0, 12, 3, 0x27, 0x50, 0xF8, 0x1F];
+        assert_eq!(set.to_server_message_for_profile(EXTENDED, width).unwrap().encode(), a8_extended);
+
+        let all = StateMessage::All { unit_type: 0, unit_id: 1, states: vec![(83, Some(vec![stat])), (9, None)] };
+        let aa = [0xAA, 0, 1, 0, 0, 0, 14, 0x53, 0x4F, 0x50, 0xF8, 0x9F, 0xE0, 0x1F];
+        assert_eq!(all.to_server_message(width).unwrap().encode(), aa);
+        assert_eq!(decode_state_message(&aa, width), Ok((all.clone(), aa.len())));
+        let aa_extended = [0xAA, 0, 1, 0, 0, 0, 14, 0x53, 0x4F, 0xA0, 0xF0, 0x7F, 0x82, 0x7F];
+        assert_eq!(all.to_server_message_for_profile(EXTENDED, width).unwrap().encode(), aa_extended);
+        assert_eq!(decode_state_message_for_profile(&aa_extended, EXTENDED, width), Ok((all, aa_extended.len())));
     }
 
     #[test]

@@ -330,24 +330,26 @@ types:
       - id: stats
         type: stat
         repeat: until
-        repeat-until: _.id == 511
-        doc: The last stat is the 511 terminator.
+        repeat-until: _.id == _tables.stat_id_terminator
+        doc: The last stat is the profile stat-id terminator (511 in 9-bit vanilla, 1023 in 10-bit extended).
   stat:
     doc: |
-      One item stat: the 9-bit id, its param (`Save Param Bits`), the value plus `Save Add` (`Save Bits`). The
+      One item stat: the id (9-bit in the legacy and vanilla profiles, 10-bit in the extended profile), its param (`Save Param Bits`), the value plus `Save Add` (`Save Bits`). The
       damage leads 17, 48, 50, 52, 54 and 57 carry no param and are followed by the values of the next one or
       two stat ids, without ids.
     seq:
       - id: id
-        type: b9
+        type: bits
+        width: _tables.stat_id_bits
+        rust-type: u16
       - id: param
         type: bits
         width: _tables.stat(id).save_param_bits
-        if: id != 511 and not (id == 17 or id == 48 or id == 50 or id == 52 or id == 54 or id == 57) and _tables.stat(id).save_param_bits > 0
+        if: id != _tables.stat_id_terminator and not (id == 17 or id == 48 or id == 50 or id == 52 or id == 54 or id == 57) and _tables.stat(id).save_param_bits > 0
       - id: value
         type: bits
         width: _tables.stat(id).save_bits
-        if: id != 511
+        if: id != _tables.stat_id_terminator
       - id: value2
         type: bits
         width: _tables.stat(id + 1).save_bits

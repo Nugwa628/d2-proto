@@ -4,7 +4,11 @@ meta:
   endian: le
   direction: s2c
   bit-endian: le
+  default-params: true
 doc: Uncompressed 1.14d world packets of the initial Act I entry.
+params:
+  - id: wide_stats
+    type: bool
 seq:
   - id: opcode
     type: u1
@@ -34,7 +38,10 @@ seq:
     if: opcode == message::selected_skill
   - id: attribute_id
     type: u1
-    if: opcode == message::byte_attribute or opcode == message::word_attribute or opcode == message::dword_attribute
+    if: not _root.wide_stats and (opcode == message::byte_attribute or opcode == message::word_attribute or opcode == message::dword_attribute)
+  - id: attribute_id_wide
+    type: u2
+    if: _root.wide_stats and (opcode == message::byte_attribute or opcode == message::word_attribute or opcode == message::dword_attribute)
   - id: attribute_byte
     type: u1
     if: opcode == message::byte_attribute

@@ -4,7 +4,11 @@ meta:
   endian: le
   direction: s2c
   bit-endian: le
+  default-params: true
 doc: 'The bit body of the server message 0x3E (item stat update): the `data` field of `ItemStats`, from byte 2 to the end of the frame. Bits are read least significant first; the bytes after the last field (the sender''s zero filler) stay in `trailing`.'
+params:
+  - id: wide_stats
+    type: bool
 seq:
   - id: item
     type: sized_value
@@ -13,8 +17,10 @@ seq:
     type: b1
     doc: Set when the item is equipped on its owner.
   - id: stat
-    type: b9
-    doc: itemstatcost row id.
+    type: bits
+    width: '_root.wide_stats ? 10 : 9'
+    rust-type: u16
+    doc: itemstatcost row id (9-bit in legacy/vanilla profiles, 10-bit in extended profile).
   - id: value
     type: sized_value
     doc: New value of the stat.

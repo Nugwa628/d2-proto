@@ -43,6 +43,8 @@ use super::{
     DecodedUnitState, ModPacketTables,
 };
 #[cfg(any(feature = "client", feature = "server"))]
+use super::{profile_of, WideStat};
+#[cfg(any(feature = "client", feature = "server"))]
 use super::{decode_item_bits, encode_item_bits};
 #[cfg(any(feature = "client", feature = "server"))]
 use crate::d2gs_messages::{
@@ -1531,6 +1533,16 @@ pub fn decode_s2c_frame_to_bin_with_tables(
     frame: &[u8],
     tables: Option<&dyn ModPacketTables>,
 ) -> Result<(u8, Vec<u8>), String> {
+    let profile = profile_of(tables);
+    if WideStat::applies(profile, frame.first().copied()) {
+        let wide = WideStat::from_frame(frame, profile)?;
+        let mut w = BinWriter::new();
+        w.write_u8(MOD_BIN_ABI_VERSION);
+        w.write_u8(DIR_S2C);
+        w.write_u8(wide.opcode);
+        wide.write_bin(&mut w);
+        return Ok((wide.opcode, w.into_inner()));
+    }
     let opcode = check_frame(frame, s2c_info, s2c_frame_len).map_err(|e| e.to_string())?;
     match opcode {
         0x9C => {
@@ -1596,7 +1608,9 @@ pub fn decode_s2c_frame_to_bin_with_tables(
             serialize_into(&pkt, &mut out)?;
             let mut w = BinWriter::new();
             let decoded = tables.and_then(|t| {
-                crate::unit_states::decode_state_message(frame, |id| t.state_stat_width(id))
+                crate::unit_states::decode_state_message_for_profile(frame, t.data_profile(), |id| {
+                    t.state_stat_width(id)
+                })
                     .ok()
                     .and_then(|(m, _)| match m {
                         StateMessage::Set { stats, .. } => {
@@ -1619,7 +1633,9 @@ pub fn decode_s2c_frame_to_bin_with_tables(
             serialize_into(&pkt, &mut out)?;
             let mut w = BinWriter::new();
             let decoded = tables.and_then(|t| {
-                crate::unit_states::decode_state_message(frame, |id| t.state_stat_width(id))
+                crate::unit_states::decode_state_message_for_profile(frame, t.data_profile(), |id| {
+                    t.state_stat_width(id)
+                })
                     .ok()
                     .and_then(|(m, _)| match m {
                         StateMessage::All { states, .. } => Some(
@@ -1663,6 +1679,11 @@ pub fn encode_s2c_bytes_from_bin_with_tables(
     tables: Option<&dyn ModPacketTables>,
 ) -> Result<(u8, Vec<u8>), String> {
     let (opcode, payload) = parse_header(bin, DIR_S2C)?;
+    let profile = profile_of(tables);
+    if WideStat::applies(profile, Some(opcode)) {
+        let wide = WideStat::read_bin(opcode, payload)?;
+        return Ok((opcode, wide.to_frame(profile)?));
+    }
     match opcode {
         0x9C => {
             let mut r = BinReader::new(payload);
@@ -1728,7 +1749,7 @@ pub fn encode_s2c_bytes_from_bin_with_tables(
                     state: pkt.state,
                     stats: stats.into_iter().map(Into::into).collect(),
                 }
-                .to_server_message(|id| tables.state_stat_width(id))
+                .to_server_message_for_profile(tables.data_profile(), |id| tables.state_stat_width(id))
                 .map_err(|e| format!("failed to encode 0xA8 state stats: {e}"))?;
                 if let ServerMessage::SetState(set) = msg {
                     pkt.stats = set.stats;
@@ -1759,7 +1780,7 @@ pub fn encode_s2c_bytes_from_bin_with_tables(
                     unit_id: pkt.unit_id,
                     states: converted,
                 }
-                .to_server_message(|id| tables.state_stat_width(id))
+                .to_server_message_for_profile(tables.data_profile(), |id| tables.state_stat_width(id))
                 .map_err(|e| format!("failed to encode 0xAA state list: {e}"))?;
                 if let ServerMessage::AddState(add) = msg {
                     pkt.stats = add.stats;
@@ -2139,5 +2160,125 @@ mod tests {
         let _: s2c::AddState = deserialize_from_reader(&mut r_aa_2).unwrap();
         let rt_aa = r_aa_2.read_opt(read_decoded_unit_states).unwrap().unwrap();
         assert_eq!(rt_aa[0].stats.as_ref().unwrap()[0].value, 40);
+    }
+
+    struct ExtendedStateTables(d2_tables::DataProfile);
+
+    impl ModPacketTables for ExtendedStateTables {
+        fn state_stat_width(&self, stat: u16) -> Option<SendWidth> {
+            match stat {
+                39 | 511 => Some(SendWidth { bits: 10, param_bits: 0, signed: true }),
+                538 => Some(SendWidth { bits: 12, param_bits: 6, signed: false }),
+                _ => None,
+            }
+        }
+
+        fn data_profile(&self) -> d2_tables::DataProfile {
+            self.0
+        }
+    }
+
+    const EXTENDED_STAT_IDS: [u16; 5] = [0, 255, 511, 538, 1022];
+
+    #[test]
+    fn extended_state_packets_round_trip_bin() {
+        let tables = ExtendedStateTables(d2_tables::DataProfile::D2r34Extended);
+        let profile = tables.data_profile();
+        let stats = vec![
+            StateStat { stat: 511, param: 0, value: -7 },
+            StateStat { stat: 538, param: 33, value: 4000 },
+        ];
+        let raw_a8 = StateMessage::Set { unit_type: 0, unit_id: 9, state: 20, stats: stats.clone() }
+            .to_server_message_for_profile(profile, |id| tables.state_stat_width(id))
+            .unwrap()
+            .encode();
+        let (op, bin) = decode_s2c_frame_to_bin_with_tables(&raw_a8, Some(&tables)).unwrap();
+        assert_eq!(op, 0xA8);
+        let mut r = BinReader::new(&bin[3..]);
+        let _: s2c::SetState = deserialize_from_reader(&mut r).unwrap();
+        let decoded = r.read_opt(read_decoded_state_stats).unwrap().unwrap();
+        r.finish().unwrap();
+        assert_eq!(decoded.iter().map(|s| s.stat).collect::<Vec<_>>(), vec![511, 538]);
+        assert_eq!(encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).unwrap(), (0xA8, raw_a8));
+
+        let raw_aa = StateMessage::All { unit_type: 1, unit_id: 5, states: vec![(20, Some(stats)), (21, None)] }
+            .to_server_message_for_profile(profile, |id| tables.state_stat_width(id))
+            .unwrap()
+            .encode();
+        let (op, bin) = decode_s2c_frame_to_bin_with_tables(&raw_aa, Some(&tables)).unwrap();
+        assert_eq!(op, 0xAA);
+        let mut r = BinReader::new(&bin[3..]);
+        let _: s2c::AddState = deserialize_from_reader(&mut r).unwrap();
+        let decoded = r.read_opt(read_decoded_unit_states).unwrap().unwrap();
+        r.finish().unwrap();
+        assert_eq!(decoded[0].stats.as_ref().unwrap()[1].stat, 538);
+        assert_eq!(encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).unwrap(), (0xAA, raw_aa));
+    }
+
+    fn wide_frame(opcode: u8, stat: u16) -> Vec<u8> {
+        let mut f = vec![opcode];
+        if opcode == 0x20 {
+            f.extend_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        }
+        f.extend_from_slice(&stat.to_le_bytes());
+        match opcode {
+            0x1D => f.push(0x7B),
+            0x1E => f.extend_from_slice(&0xBEEF_u16.to_le_bytes()),
+            _ => f.extend_from_slice(&(-123_456_i32).to_le_bytes()),
+        }
+        f
+    }
+
+    #[test]
+    fn extended_fixed_width_stat_packets_round_trip_bin() {
+        let tables = ExtendedStateTables(d2_tables::DataProfile::D2r34Extended);
+        for opcode in [0x1D_u8, 0x1E, 0x1F, 0x20] {
+            for stat in EXTENDED_STAT_IDS {
+                let frame = wide_frame(opcode, stat);
+                let (op, bin) = decode_s2c_frame_to_bin_with_tables(&frame, Some(&tables)).unwrap();
+                assert_eq!(op, opcode);
+                assert_eq!(&bin[..3], &[MOD_BIN_ABI_VERSION, DIR_S2C, opcode]);
+                assert_eq!(
+                    encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).unwrap(),
+                    (opcode, frame),
+                    "op {opcode:#x} stat {stat}"
+                );
+            }
+            let bad = wide_frame(opcode, 1023);
+            assert!(decode_s2c_frame_to_bin_with_tables(&bad, Some(&tables)).is_err());
+            let ok = wide_frame(opcode, 1022);
+            let (_, mut bin) = decode_s2c_frame_to_bin_with_tables(&ok, Some(&tables)).unwrap();
+            assert!(decode_s2c_frame_to_bin_with_tables(&ok[..ok.len() - 1], Some(&tables)).is_err());
+            let mut trailing = ok.clone();
+            trailing.push(0);
+            assert!(decode_s2c_frame_to_bin_with_tables(&trailing, Some(&tables)).is_err());
+            let stat_at = if opcode == 0x20 { 3 + 4 } else { 3 };
+            bin[stat_at..stat_at + 2].copy_from_slice(&1023_u16.to_le_bytes());
+            assert!(encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).is_err());
+            bin.push(0);
+            assert!(encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).is_err());
+        }
+    }
+
+    #[test]
+    fn vanilla_state_and_stat_packets_keep_narrow_layout_bin() {
+        let tables = ExtendedStateTables(d2_tables::DataProfile::D2r34Vanilla);
+        let frame = [0x1D, 39, 0x7B];
+        let (_, bin) = decode_s2c_frame_to_bin_with_tables(&frame, Some(&tables)).unwrap();
+        assert_eq!(bin, vec![MOD_BIN_ABI_VERSION, DIR_S2C, 0x1D, 39, 0x7B]);
+        assert_eq!(encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).unwrap(), (0x1D, frame.to_vec()));
+        assert!(decode_s2c_frame_to_bin_with_tables(&wide_frame(0x1D, 511), Some(&tables)).is_err());
+
+        let raw = StateMessage::Set {
+            unit_type: 0,
+            unit_id: 1,
+            state: 3,
+            stats: vec![StateStat { stat: 39, param: 0, value: -25 }],
+        }
+        .to_server_message(|id| tables.state_stat_width(id))
+        .unwrap()
+        .encode();
+        let (_, bin) = decode_s2c_frame_to_bin_with_tables(&raw, Some(&tables)).unwrap();
+        assert_eq!(encode_s2c_bytes_from_bin_with_tables(&bin, Some(&tables)).unwrap().1, raw);
     }
 }

@@ -4,6 +4,8 @@
 
 use std::io::{self, Error, ErrorKind, Read, Write};
 
+use d2_tables::DataProfile;
+
 use crate::layout::d2r_profile::D2rProfile;
 pub use crate::d2r_events::{
     DIFFICULTY_SCALING, Event, HIRELING_SPEEDS, MONSTER_STATUS, TERROR_ZONE, TerrorLevel, TerrorZone,
@@ -36,6 +38,12 @@ pub const ALL_CAPABILITIES: u32 = REQUIRED_CAPABILITIES
 /// Dedicated edition-three shared storage. Ordinary native games keep their original capabilities.
 pub const CAP_SHARED_STASH: u32 = 1 << 6;
 pub const STASH_CAPABILITIES: u32 = ALL_CAPABILITIES | CAP_SHARED_STASH;
+/// Extended data profile wire encoding (10-bit stat IDs with `0x3FF` terminator, 2-byte attribute stat IDs).
+pub const CAP_WIDE_STATS: u32 = 1 << 10;
+/// Full native capabilities with extended wide-stat wire encoding enabled.
+pub const EXTENDED_CAPABILITIES: u32 = ALL_CAPABILITIES | CAP_WIDE_STATS;
+/// Full native capabilities with shared storage and extended wide-stat wire encoding enabled.
+pub const EXTENDED_STASH_CAPABILITIES: u32 = STASH_CAPABILITIES | CAP_WIDE_STATS;
 pub const PROFILE_LEN: usize = 24;
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const SAVE_VERSION: u32 = 105;
@@ -87,9 +95,37 @@ impl Profile {
         self.capabilities & capability == capability
     }
 
+    /// Construct a local selection whose wide-stat capability follows `data_profile`.
+    pub const fn for_data_profile(build: u32, capabilities: u32, data_profile: DataProfile) -> Self {
+        let capabilities = if data_profile.is_extended() {
+            capabilities | CAP_WIDE_STATS
+        } else {
+            capabilities & !CAP_WIDE_STATS
+        };
+        Self::new(build, capabilities)
+    }
+
+    /// Same profile with the wide-stat capability set for `data_profile`.
+    pub const fn with_data_profile(self, data_profile: DataProfile) -> Self {
+        Self { capabilities: Self::for_data_profile(self.build, self.capabilities, data_profile).capabilities, ..self }
+    }
+
+    /// The data profile the negotiated capabilities select.
+    pub const fn data_profile(self) -> DataProfile {
+        if self.supports(CAP_WIDE_STATS) { DataProfile::D2r34Extended } else { DataProfile::D2r34Vanilla }
+    }
+
+    pub const fn stat_id_bits(self) -> u8 {
+        self.data_profile().stat_id_bits()
+    }
+
+    pub const fn stat_id_terminator(self) -> u16 {
+        self.data_profile().stat_id_terminator()
+    }
+
     pub const fn shared_stash(self) -> bool {
         self.build == 95032 && self.save_version == SAVE_VERSION && self.layout == LAYOUT_VERSION
-            && self.capabilities == STASH_CAPABILITIES
+            && (self.capabilities == STASH_CAPABILITIES || self.capabilities == EXTENDED_STASH_CAPABILITIES)
     }
 
     pub fn validate(self) -> io::Result<()> {
@@ -99,7 +135,7 @@ impl Profile {
             "unsupported D2R save version"
         } else if self.layout != LAYOUT_VERSION {
             "unsupported D2R wire layout"
-        } else if !self.shared_stash() && (!self.supports(REQUIRED_CAPABILITIES) || self.capabilities & !ALL_CAPABILITIES != 0) {
+        } else if !self.shared_stash() && (!self.supports(REQUIRED_CAPABILITIES) || self.capabilities & !EXTENDED_CAPABILITIES != 0) {
             "unsupported D2R capabilities"
         } else {
             return Ok(());

@@ -949,7 +949,12 @@ fn decode_for_session(data: &[u8], profile: Option<crate::d2r::Profile>) -> io::
         d2r::HIRELING_SPEEDS => CAP_HIRELING_SPEEDS,
         d2r::DIFFICULTY_SCALING => CAP_DIFFICULTY_SCALING,
         d2r::MOD_MESSAGE => CAP_MOD_PROTOCOL,
-        _ => return decode_world_typed(data),
+        _ => {
+            return decode_world_typed_for_profile(
+                data,
+                profile.map_or(d2_tables::DataProfile::D2r34Vanilla, crate::d2r::Profile::data_profile),
+            );
+        }
     };
     if !profile.is_some_and(|p| p.supports(required)) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unnegotiated D2R event"));
@@ -1117,6 +1122,12 @@ pub enum WorldEvent {
         id: u8,
         raw: u32,
     },
+    /// 0x1D / 0x1E / 0x1F under [`d2_tables::DataProfile::D2r34Extended`]: the 2-byte stat id (see
+    /// [`decode_world_for_profile`]).
+    WideAttribute {
+        id: u16,
+        raw: u32,
+    },
     /// A local player XP gain (0x1A / 0x1B), relative to the last confirmed total.
     ExperienceGain(u32),
     /// Server messages 0x4C / 0x4D / 0x99 / 0x9A casts and 0x0C / 0x0D / 0x0E / 0x10 / 0x11 hits, object states,
@@ -1146,12 +1157,21 @@ pub enum WorldEvent {
 /// ends the session, with its first bytes logged.
 #[cfg(feature = "client")]
 pub fn decode_world(data: &[u8]) -> io::Result<Option<(WorldEvent, usize)>> {
+    decode_world_for_profile(data, d2_tables::DataProfile::D2r34Vanilla)
+}
+
+/// [`decode_world`] for a data profile. Under [`d2_tables::DataProfile::D2r34Extended`] the stat messages carry a
+/// 2-byte stat id: 0x1D / 0x1E / 0x1F are 4 / 5 / 7 bytes and decode to [`WorldEvent::WideAttribute`], 0x20 is 11
+/// bytes (consumed as `Other`), and the 0x3E item stat has a 10-bit stat id. Legacy and vanilla profiles behave
+/// exactly as [`decode_world`].
+#[cfg(feature = "client")]
+pub fn decode_world_for_profile(data: &[u8], profile: d2_tables::DataProfile) -> io::Result<Option<(WorldEvent, usize)>> {
     let Some(&opcode) = data.first() else { return Ok(None) };
-    let Some(length) = d2gs_s2c_lengths::fixed_len(opcode) else {
-        return decode_world_frame(data, opcode, None).inspect_err(|e| unframed_log(opcode, data, e));
+    let Some(length) = profile_fixed_len(opcode, profile) else {
+        return decode_world_frame(data, opcode, None, profile).inspect_err(|e| unframed_log(opcode, data, e));
     };
     let Some(frame) = data.get(..length) else { return Ok(None) };
-    let event = match decode_world_frame(frame, opcode, Some(length)) {
+    let event = match decode_world_frame(frame, opcode, Some(length), profile) {
         Ok(Some((event, consumed))) if consumed == length => event,
         Ok(Some((_, consumed))) => {
             width_log(opcode, &format!("decoder consumed {consumed} bytes of a {length}-byte frame"));
@@ -1169,14 +1189,39 @@ pub fn decode_world(data: &[u8]) -> io::Result<Option<(WorldEvent, usize)>> {
     Ok(Some((event, length)))
 }
 
+/// The pinned fixed width of a world frame under `profile`: the 1.14d width, except the extended stat messages.
+#[cfg(feature = "client")]
+fn profile_fixed_len(opcode: u8, profile: d2_tables::DataProfile) -> Option<usize> {
+    if profile.is_extended() {
+        match opcode {
+            0x1D => return Some(4),
+            0x1E => return Some(5),
+            0x1F => return Some(7),
+            0x20 => return Some(11),
+            _ => {}
+        }
+    }
+    d2gs_s2c_lengths::fixed_len(opcode)
+}
+
 /// [`decode_world`], then every frame it leaves as `Other` typed by the full 1.14d catalogue
 /// (`d2gs_messages::ServerMessage`, exact round trip). A frame `decode_world` cannot size (for example 0xAF or 0x01
 /// outside the bootstrap) is sized by the full 1.14d sizer (`d2gs_messages::s2c_frame_len`). A frame the catalogue
 /// refuses stays `Other` (logged once per opcode); an id no 1.14d sizer frames keeps `decode_world`'s error.
 #[cfg(feature = "client")]
 pub fn decode_world_typed(data: &[u8]) -> io::Result<Option<(WorldEvent, usize)>> {
-    use crate::d2gs_messages::{s2c_frame_len, FrameLen, ServerMessage};
-    match decode_world(data) {
+    decode_world_typed_for_profile(data, d2_tables::DataProfile::D2r34Vanilla)
+}
+
+/// [`decode_world_typed`] for a data profile (see [`decode_world_for_profile`]). The 1.14d catalogue has no
+/// extended 0x20, so under [`d2_tables::DataProfile::D2r34Extended`] that frame stays `Other` at 11 bytes.
+#[cfg(feature = "client")]
+pub fn decode_world_typed_for_profile(data: &[u8], profile: d2_tables::DataProfile) -> io::Result<Option<(WorldEvent, usize)>> {
+    use crate::d2gs_messages::{s2c_frame_len_for_profile, FrameLen, ServerMessage};
+    match decode_world_for_profile(data, profile) {
+        Ok(Some((WorldEvent::Other(op @ 0x1D..=0x20), length))) if profile.is_extended() => {
+            Ok(Some((WorldEvent::Other(op), length)))
+        }
         Ok(Some((WorldEvent::Other(opcode), length))) => {
             let event = match ServerMessage::decode(&data[..length]) {
                 Ok(message) => WorldEvent::Message(message),
@@ -1187,7 +1232,7 @@ pub fn decode_world_typed(data: &[u8]) -> io::Result<Option<(WorldEvent, usize)>
             };
             Ok(Some((event, length)))
         }
-        Err(error) => match s2c_frame_len(data) {
+        Err(error) => match s2c_frame_len_for_profile(data, profile) {
             FrameLen::Complete(length) if data.len() < length => Ok(None),
             FrameLen::Complete(length) => match ServerMessage::decode(&data[..length]) {
                 Ok(message) => Ok(Some((WorldEvent::Message(message), length))),
@@ -1251,6 +1296,7 @@ fn decode_world_frame(
     data: &[u8],
     opcode: u8,
     fixed_length: Option<usize>,
+    profile: d2_tables::DataProfile,
 ) -> io::Result<Option<(WorldEvent, usize)>> {
     // The server sends byte and word XP gains, or a dword absolute total.
     // Without this branch 0x1A..0x1C reach the HUD as `Other`.
@@ -1293,7 +1339,7 @@ fn decode_world_frame(
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("D2GS 0x{opcode:02x} with size byte {length}")));
         }
         let Some(packet) = data.get(..length) else { return Ok(None) };
-        let event = crate::item_commands::UseReply::parse(packet).map_or(WorldEvent::Other(opcode), WorldEvent::ItemUse);
+        let event = crate::item_commands::UseReply::parse_for_profile(packet, profile).map_or(WorldEvent::Other(opcode), WorldEvent::ItemUse);
         return Ok(Some((event, length)));
     }
     // 0x28 quest info: a fixed 103 bytes in the 1.14d size table and in the world layout.
@@ -1428,18 +1474,18 @@ fn decode_world_frame(
     if crate::skill_casts::is_cast_opcode(opcode) {
         return Ok(crate::skill_casts::parse_cast(data).map(|(packet, length)| (WorldEvent::Cast(packet), length)));
     }
-    world_tail(data, opcode, fixed_length)
+    world_tail(data, opcode, fixed_length, profile)
 }
 
 /// The layout reader (`spec/d2gs/server_world.toml`) for the opcodes no decoder above takes.
 #[cfg(feature = "client")]
-fn world_tail(data: &[u8], opcode: u8, fixed_length: Option<usize>) -> io::Result<Option<(WorldEvent, usize)>> {
+fn world_tail(data: &[u8], opcode: u8, fixed_length: Option<usize>, profile: d2_tables::DataProfile) -> io::Result<Option<(WorldEvent, usize)>> {
     use crate::layout::server_world::{message as op, ErrorKind, Params, Reader, ServerWorld};
     fn some<T>(field: &Option<T>) -> io::Result<&T> {
         field.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "D2GS world layout: missing field"))
     }
     let reader = &mut Reader::new(data);
-    let packet = match ServerWorld::read(reader, &Params::default()) {
+    let packet = match ServerWorld::read(reader, &Params { wide_stats: profile.is_extended() }) {
         Ok(packet) => packet,
         Err(error) if error.kind == ErrorKind::Eof => return Ok(None),
         // An opcode the layout does not list (its `in-enum` check) is framed by width.
@@ -1509,7 +1555,18 @@ fn world_tail(data: &[u8], opcode: u8, fixed_length: Option<usize>) -> io::Resul
                 (_, _, Some(v)) => v,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "D2GS world layout: missing attribute")),
             };
-            WorldEvent::Attribute { id: *some(&packet.attribute_id)?, raw }
+            if profile.is_extended() {
+                let id = *some(&packet.attribute_id_wide)?;
+                if id > profile.max_stat_id() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("D2GS world layout: wide attribute id {id} exceeds profile maximum {}", profile.max_stat_id()),
+                    ));
+                }
+                WorldEvent::WideAttribute { id, raw }
+            } else {
+                WorldEvent::Attribute { id: *some(&packet.attribute_id)?, raw }
+            }
         }
         op::LOAD_COMPLETE => WorldEvent::LoadComplete,
         op::UNLOAD_COMPLETE => WorldEvent::UnloadComplete,
@@ -2865,4 +2922,94 @@ fn connect_realm_d2r_with_mods_exposes_manifest_and_preserves_rejection() {
     .expect("matching mod must succeed");
     assert_eq!(session.mod_manifest(), Some(&server_manifest));
     server.join().unwrap();
+}
+
+/// Wide stat ids under the extended profile.
+#[cfg(all(test, feature = "client", feature = "server"))]
+mod wide_stat_tests {
+    use super::*;
+    use crate::item_commands::{encode_item_stat_for_profile, ItemGuid, ItemStat, UseReply};
+    use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla, Legacy114d};
+
+    const STATS: [u16; 5] = [0, 255, 510, 511, 538];
+
+    #[test]
+    fn extended_set_stat_frames_decode_to_wide_attributes() {
+        for stat in STATS {
+            let [lo, hi] = stat.to_le_bytes();
+            let cases = [
+                (vec![0x1D, lo, hi, 0x34], 0x34u32),
+                (vec![0x1E, lo, hi, 0x34, 0x12], 0x1234),
+                (vec![0x1F, lo, hi, 0x78, 0x56, 0x34, 0x12], 0x1234_5678),
+            ];
+            for (frame, raw) in cases {
+                let event = WorldEvent::WideAttribute { id: stat, raw };
+                let stream = [frame.as_slice(), &[0x04]].concat();
+                assert_eq!(decode_world_for_profile(&stream, D2r34Extended).unwrap(), Some((event.clone(), frame.len())));
+                assert_eq!(decode_world_typed_for_profile(&stream, D2r34Extended).unwrap(), Some((event, frame.len())));
+                assert_eq!(decode_world_for_profile(&stream[frame.len()..], D2r34Extended).unwrap(), Some((WorldEvent::LoadComplete, 1)));
+                for cut in 0..frame.len() {
+                    assert_eq!(decode_world_for_profile(&frame[..cut], D2r34Extended).unwrap(), None, "stat {stat} cut {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_unit_stat_is_eleven_bytes() {
+        for stat in STATS {
+            let [lo, hi] = stat.to_le_bytes();
+            let frame = [0x20, 1, 2, 3, 4, lo, hi, 0x10, 0, 0, 0];
+            let stream = [frame.as_slice(), &[0x04]].concat();
+            let expected = Some((WorldEvent::Other(0x20), 11));
+            assert_eq!(decode_world_for_profile(&stream, D2r34Extended).unwrap(), expected);
+            assert_eq!(decode_world_typed_for_profile(&stream, D2r34Extended).unwrap(), expected);
+            assert_eq!(decode_world_typed_for_profile(&frame[..10], D2r34Extended).unwrap(), None);
+            assert_eq!(decode_world_for_profile(&stream[11..], D2r34Extended).unwrap(), Some((WorldEvent::LoadComplete, 1)));
+        }
+    }
+
+    #[test]
+    fn extended_item_stat_replies_carry_ten_bit_stat_ids() {
+        let item = ItemGuid(0x99);
+        for stat in [0u16, 255, 511, 538, 1022] {
+            let frame = encode_item_stat_for_profile(item, true, stat, 4, 0, D2r34Extended).unwrap();
+            let stream = [frame.as_slice(), &[0x04]].concat();
+            let event = WorldEvent::ItemUse(UseReply::Stat(ItemStat { item, stat, value: 4, layer: 0 }));
+            assert_eq!(decode_world_for_profile(&stream, D2r34Extended).unwrap(), Some((event.clone(), frame.len())));
+            assert_eq!(decode_world_typed_for_profile(&stream, D2r34Extended).unwrap(), Some((event, frame.len())));
+        }
+    }
+
+    #[test]
+    fn vanilla_profiles_keep_the_one_byte_stat_id() {
+        let attribute = [0x1D, 7, 0x34];
+        let unit_stat = [0x20, 1, 0, 0, 0, 0x0C, 0x12, 0, 0, 0];
+        let item_stat = encode_item_stat_for_profile(ItemGuid(0x99), true, 70, 4, 0, D2r34Vanilla).unwrap();
+        for profile in [Legacy114d, D2r34Vanilla] {
+            assert_eq!(decode_world_for_profile(&attribute, profile).unwrap(), Some((WorldEvent::Attribute { id: 7, raw: 0x34 }, 3)));
+            assert_eq!(decode_world_for_profile(&attribute, profile).unwrap(), decode_world(&attribute).unwrap());
+            assert_eq!(decode_world_typed_for_profile(&unit_stat, profile).unwrap(), decode_world_typed(&unit_stat).unwrap());
+            assert!(matches!(decode_world_typed_for_profile(&unit_stat, profile).unwrap(), Some((WorldEvent::Message(_), 10))));
+            assert_eq!(decode_world_for_profile(&item_stat, profile).unwrap(), decode_world(&item_stat).unwrap());
+        }
+        let event = WorldEvent::ItemUse(UseReply::Stat(ItemStat { item: ItemGuid(0x99), stat: 70, value: 4, layer: 0 }));
+        assert_eq!(decode_world(&item_stat).unwrap(), Some((event, item_stat.len())));
+    }
+
+    #[test]
+    fn extended_attributes_reject_stat_ids_above_profile_maximum() {
+        for bad_id in [1023u16, 0xFFFF] {
+            let [lo, hi] = bad_id.to_le_bytes();
+            for frame in [
+                vec![0x1D, lo, hi, 1],
+                vec![0x1E, lo, hi, 1, 2],
+                vec![0x1F, lo, hi, 1, 2, 3, 4],
+            ] {
+                let expected = Some((WorldEvent::Other(frame[0]), frame.len()));
+                assert_eq!(decode_world_for_profile(&frame, D2r34Extended).unwrap(), expected);
+                assert_eq!(decode_world_typed_for_profile(&frame, D2r34Extended).unwrap(), expected);
+            }
+        }
+    }
 }

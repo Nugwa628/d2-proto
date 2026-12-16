@@ -2425,7 +2425,7 @@ impl SetStatLists {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatList {
-    /// The last stat is the 511 terminator.
+    /// The last stat is the profile stat-id terminator (511 in 9-bit vanilla, 1023 in 10-bit extended).
     pub stats: Vec<Stat>,
 }
 
@@ -2448,7 +2448,7 @@ impl StatList {
                     let items = &mut v_stats;
                     loop {
                         let (e, s) = Stat::read_partial(r, p, t);
-                        let stop = ((e.id as i64) == 511i64);
+                        let stop = ((e.id as i64) == i64::from(t.stat_id_terminator()));
                         items.push(e);
                         if let Some(s) = s { return Err(s); }
                         if stop { break; }
@@ -2472,7 +2472,7 @@ impl StatList {
     }
 }
 
-/// One item stat: the 9-bit id, its param (`Save Param Bits`), the value plus `Save Add` (`Save Bits`). The
+/// One item stat: the id (9-bit in the legacy and vanilla profiles, 10-bit in the extended profile), its param (`Save Param Bits`), the value plus `Save Add` (`Save Bits`). The
 /// damage leads 17, 48, 50, 52, 54 and 57 carry no param and are followed by the values of the next one or
 /// two stat ids, without ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2504,7 +2504,7 @@ impl Stat {
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
                 {
-                    let e = r.bits(9)? as u16;
+                    let e = r.bits(bit_width(i64::from(t.stat_id_bits()), "id")?)? as u16;
                     v_id = e;
                 }
                 Ok(())
@@ -2514,7 +2514,7 @@ impl Stat {
             }
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
-                if ((((v_id as i64) != 511i64) && !(((((((v_id as i64) == 17i64) || ((v_id as i64) == 48i64)) || ((v_id as i64) == 50i64)) || ((v_id as i64) == 52i64)) || ((v_id as i64) == 54i64)) || ((v_id as i64) == 57i64))) && (table_stat_column(t, (v_id as i64), StatColumn::SaveParamBits)? > 0i64)) {
+                if ((((v_id as i64) != i64::from(t.stat_id_terminator())) && !(((((((v_id as i64) == 17i64) || ((v_id as i64) == 48i64)) || ((v_id as i64) == 50i64)) || ((v_id as i64) == 52i64)) || ((v_id as i64) == 54i64)) || ((v_id as i64) == 57i64))) && (table_stat_column(t, (v_id as i64), StatColumn::SaveParamBits)? > 0i64)) {
                     let e = r.bits(bit_width(table_stat_column(t, (v_id as i64), StatColumn::SaveParamBits)?, "param")?)?;
                     v_param = Some(e);
                 }
@@ -2525,7 +2525,7 @@ impl Stat {
             }
             let at = r.bit_pos();
             let res = (|| -> Result<(), Stop> {
-                if ((v_id as i64) != 511i64) {
+                if ((v_id as i64) != i64::from(t.stat_id_terminator())) {
                     let e = r.bits(bit_width(table_stat_column(t, (v_id as i64), StatColumn::SaveBits)?, "value")?)?;
                     v_value = Some(e);
                 }
@@ -2562,7 +2562,7 @@ impl Stat {
     }
     #[allow(clippy::all, unused_variables)]
     pub fn write(&self, w: &mut Writer, t: &dyn SaveTables) -> Result<(), Error> {
-        w.bits(u64::from(*&self.id), 9);
+        w.bits_checked(u64::from(*&self.id), bit_width(i64::from(t.stat_id_bits()), "id")?, "id")?;
         if let Some(x) = &self.param {
             w.bits_checked(*x, bit_width(table_stat_column(t, (self.id as i64), StatColumn::SaveParamBits)?, "param")?, "param")?;
         }

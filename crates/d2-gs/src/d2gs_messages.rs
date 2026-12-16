@@ -179,6 +179,24 @@ pub fn s2c_frame_len(d: &[u8]) -> FrameLen {
     }
 }
 
+/// Profile-aware server frame sizer: identical to [`s2c_frame_len`] for legacy and vanilla profiles,
+/// and accounts for the 2-byte stat ID on 0x1D (4 bytes), 0x1E (5 bytes), 0x1F (7 bytes), and 0x20 (11 bytes)
+/// under [`d2_tables::DataProfile::D2r34Extended`].
+pub fn s2c_frame_len_for_profile(d: &[u8], profile: d2_tables::DataProfile) -> FrameLen {
+    if profile.is_extended() {
+        if let Some(&op) = d.first() {
+            return match op {
+                0x1D => FrameLen::Complete(4),
+                0x1E => FrameLen::Complete(5),
+                0x1F => FrameLen::Complete(7),
+                0x20 => FrameLen::Complete(11),
+                _ => s2c_frame_len(d),
+            };
+        }
+    }
+    s2c_frame_len(d)
+}
+
 /// The 1.14d sizer: the length of the client frame at the front of `d`.
 pub fn c2s_frame_len(d: &[u8]) -> FrameLen {
     use FrameLen::*;
