@@ -286,7 +286,11 @@ fn take_bytes<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
 fn skill_spends_start(trailing: &[u8]) -> Result<Option<usize>, D2rError> {
     let bad = |reason| invalid("skill spends", reason);
     if !trailing.ends_with(&EXTENDED_SKILL_SPENDS_FOOTER) {
-        return if trailing.starts_with(&EXTENDED_SKILL_SPENDS_MAGIC) { Err(bad("block lacks its footer")) } else { Ok(None) };
+        return if trailing.windows(EXTENDED_SKILL_SPENDS_MAGIC.len()).any(|w| w == EXTENDED_SKILL_SPENDS_MAGIC) {
+            Err(bad("block lacks its footer"))
+        } else {
+            Ok(None)
+        };
     }
     let end = trailing.len() - 4;
     let total = end

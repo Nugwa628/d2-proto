@@ -1398,6 +1398,12 @@ fn extended_skill_spends_malformed_blocks_are_refused() {
     let mut negative = good.clone();
     negative[good.len() - 9] = 0x80;
     cases.push(negative);
+    // Unrelated trailing prefix followed by a truncated expenditure block (missing footer bytes).
+    for trim in [1usize, 6, good.len() - 4] {
+        let mut prefixed = vec![0xAB, 0xCD, 0xEF];
+        prefixed.extend_from_slice(&good[..good.len() - trim]);
+        cases.push(prefixed);
+    }
     for (i, trailing) in cases.into_iter().enumerate() {
         let bytes = seal_with(trailing);
         assert!(D2rSave::parse_extended(&bytes, &t).is_err(), "case {i}");
