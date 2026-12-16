@@ -11,6 +11,7 @@ default = ["wasm"]
 wasm = ["dep:wasmi"]
 
 [dependencies]
+d2-tables = { path = "../d2-tables" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 thiserror = "2.0.21"

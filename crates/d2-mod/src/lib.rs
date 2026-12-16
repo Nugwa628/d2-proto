@@ -23,6 +23,8 @@ pub mod wasm_host;
 use std::sync::{Arc, OnceLock};
 
 pub use data_patch::{
+    AssetOverlayRoot, ResolvedAssetOverlay, normalize_virtual_asset_path, resolve_asset_overlays,
+    validate_relative_mod_dir,
     DataPatchPlugin, JsonPatch, JsonPatchOp, LocalizationOverride, ModHooksConfig, ModManifest,
     ModSide, PatchConflict, PatchConflictKind, PatchLog, RawAssetOverride, ShaderOverride,
     TablePatch, TablePatchOp,

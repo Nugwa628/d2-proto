@@ -79,6 +79,7 @@ dependencies = [
 name = "d2-mod"
 version = "0.1.0"
 dependencies = [
+ "d2-tables",
  "serde",
  "serde_json",
  "thiserror",

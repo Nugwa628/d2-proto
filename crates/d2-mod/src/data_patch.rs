@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use d2_tables::DataProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -90,6 +91,17 @@ pub struct ModManifest {
     pub dependencies: Vec<String>,
     #[serde(default)]
     pub conflicts: Vec<String>,
+    #[serde(
+        default,
+        with = "optional_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub data_profile: Option<DataProfile>,
+    /// Rules identifier interpreted by the game host.
+    #[serde(default)]
+    pub game_rules: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_overlays: Vec<AssetOverlayRoot>,
     /// Optional relative path to a compiled Core WebAssembly module (`*.wasm`).
     #[serde(default)]
     pub wasm_module: Option<String>,
@@ -114,7 +126,7 @@ pub struct ModManifest {
 }
 
 impl ModManifest {
-    /// Parses a `mod.toml` string and validates its plugin ID.
+    /// Parses a `mod.toml` string and validates identifiers and overlay paths.
     pub fn parse_toml(input: &str) -> ModResult<Self> {
         let manifest: Self =
             toml::from_str(input).map_err(|e| ModError::Manifest(e.to_string()))?;
@@ -124,6 +136,14 @@ impl ModManifest {
         }
         for conflict in &manifest.conflicts {
             PluginId::new(conflict)?;
+        }
+        if let Some(rules) = &manifest.game_rules {
+            PluginId::new(rules).map_err(|_| {
+                ModError::Manifest(format!("invalid game_rules identifier {rules:?}"))
+            })?;
+        }
+        for overlay in &manifest.asset_overlays {
+            overlay.validated_paths()?;
         }
         Ok(manifest)
     }
@@ -138,6 +158,7 @@ impl ModManifest {
         !self.data_patches.tables.is_empty()
             || !self.data_patches.json.is_empty()
             || !self.raw_overrides.is_empty()
+            || !self.asset_overlays.is_empty()
             || !self.shader_overrides.is_empty()
             || !self.localization_overrides.is_empty()
     }
@@ -160,6 +181,9 @@ impl ModManifest {
             return false;
         }
         if self.side == ModSide::Server
+            || self.data_profile.is_some()
+            || self.game_rules.is_some()
+            || !self.asset_overlays.is_empty()
             || !self.data_patches.tables.is_empty()
             || !self.hooks.c2s_opcodes.is_empty()
             || !self.hooks.s2c_opcodes.is_empty()
@@ -297,6 +321,111 @@ pub struct JsonPatch {
     pub phase: Option<Phase>,
     #[serde(default)]
     pub priority: Option<i32>,
+}
+
+mod optional_profile {
+    use super::DataProfile;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        profile: &Option<DataProfile>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        profile.as_ref().map(DataProfile::as_str).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DataProfile>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Loose files under `dir` map to the same relative paths under `virtual_prefix`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetOverlayRoot {
+    pub dir: String,
+    #[serde(default)]
+    pub virtual_prefix: String,
+    #[serde(default)]
+    pub priority: i32,
+}
+
+impl AssetOverlayRoot {
+    fn validated_paths(&self) -> ModResult<(PathBuf, String)> {
+        let dir = validate_relative_mod_dir(&self.dir)?;
+        let prefix = if self.virtual_prefix.is_empty() {
+            String::new()
+        } else {
+            normalize_virtual_asset_path(&self.virtual_prefix)?
+        };
+        Ok((dir, prefix))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAssetOverlay {
+    pub dir: PathBuf,
+    pub virtual_prefix: String,
+    pub priority: i32,
+    pub mod_order: usize,
+    pub declaration_order: usize,
+}
+
+/// Supply active mods in load order. Apply the result in order, with later writes winning.
+pub fn resolve_asset_overlays<'a>(
+    mods: impl IntoIterator<Item = (&'a Path, &'a ModManifest)>,
+) -> ModResult<Vec<ResolvedAssetOverlay>> {
+    let mut roots = Vec::new();
+    for (mod_order, (base, manifest)) in mods.into_iter().enumerate() {
+        for (declaration_order, root) in manifest.asset_overlays.iter().enumerate() {
+            let (dir, virtual_prefix) = root.validated_paths()?;
+            roots.push(ResolvedAssetOverlay {
+                dir: base.join(dir),
+                virtual_prefix,
+                priority: root.priority,
+                mod_order,
+                declaration_order,
+            });
+        }
+    }
+    roots.sort_by_key(|r| (r.priority, r.mod_order, r.declaration_order));
+    Ok(roots)
+}
+
+fn checked_asset_path(raw: &str) -> ModResult<String> {
+    let mut path = String::new();
+    for part in raw.split(['/', '\\']).filter(|part| !part.is_empty()) {
+        if matches!(part, "." | "..") || part.contains(':') || part.contains(char::is_control) {
+            return Err(ModError::Manifest(format!("invalid asset path {raw:?}")));
+        }
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(part);
+    }
+    if path.is_empty() {
+        return Err(ModError::Manifest("empty asset path".into()));
+    }
+    Ok(path)
+}
+
+/// Canonical VFS key. Leading separators denote the virtual root.
+pub fn normalize_virtual_asset_path(raw: &str) -> ModResult<String> {
+    let mut path = checked_asset_path(raw)?;
+    path.make_ascii_lowercase();
+    Ok(path)
+}
+
+/// Lexical validation only. Filesystem walkers must also guard against symlink escapes.
+pub fn validate_relative_mod_dir(raw: &str) -> ModResult<PathBuf> {
+    if raw.starts_with(['/', '\\']) {
+        return Err(ModError::Manifest(format!(
+            "absolute mod directory {raw:?}"
+        )));
+    }
+    checked_asset_path(raw).map(PathBuf::from)
 }
 
 /// Raw byte override for an asset virtual path.
@@ -988,4 +1117,100 @@ fn log_conflict(logger: &dyn crate::plugin::ModLogger, conflict: &PatchConflict)
             conflict.target, conflict.previous_mod, conflict.previous_value, conflict.new_value
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &str) -> ModResult<ModManifest> {
+        ModManifest::parse_toml(&format!("id = 'example'\nname = 'Example'\n{extra}"))
+    }
+
+    #[test]
+    fn legacy_manifest_needs_no_overlay_metadata() {
+        let m = parse("").unwrap();
+        assert_eq!(m.data_profile, None);
+        assert_eq!(m.game_rules, None);
+        assert!(m.asset_overlays.is_empty());
+        assert!(!m.has_data_layer());
+        assert!(!m.has_server_content());
+    }
+
+    #[test]
+    fn profile_and_rules_are_validated_and_round_trip() {
+        let m = parse("data_profile = 'd2r34-extended'\ngame_rules = 'classic-113c'").unwrap();
+        assert_eq!(m.data_profile, Some(DataProfile::D2r34Extended));
+        assert_eq!(m.game_rules.as_deref(), Some("classic-113c"));
+        assert!(m.has_server_content());
+        let encoded = toml::to_string(&m).unwrap();
+        assert!(encoded.contains("d2r34-extended"));
+        assert_eq!(ModManifest::parse_toml(&encoded).unwrap(), m);
+        for invalid in [
+            "data_profile = 'unknown'",
+            "game_rules = ''",
+            "game_rules = 'a/b'",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse("game_rules = 'custom-1.0'").is_ok());
+    }
+
+    #[test]
+    fn overlay_order_breaks_ties_by_mod_then_declaration() {
+        let a = parse(
+            r#"
+            [[asset_overlays]]
+            dir = 'Files\First'
+            virtual_prefix = '/DATA//Global/'
+            [[asset_overlays]]
+            dir = 'Second'
+        "#,
+        )
+        .unwrap();
+        let b = parse(
+            r#"
+            [[asset_overlays]]
+            dir = 'Third'
+            [[asset_overlays]]
+            dir = 'Base'
+            priority = -1
+        "#,
+        )
+        .unwrap();
+        assert!(a.has_data_layer() && a.has_server_content());
+        let roots = resolve_asset_overlays([(Path::new("a"), &a), (Path::new("b"), &b)]).unwrap();
+        assert_eq!(
+            roots.iter().map(|r| r.dir.as_path()).collect::<Vec<_>>(),
+            ["b/Base", "a/Files/First", "a/Second", "b/Third"].map(Path::new)
+        );
+        assert_eq!(roots[0].virtual_prefix, "");
+        assert_eq!(roots[1].virtual_prefix, "data/global");
+        assert_eq!(roots[1].priority, 0);
+        assert!(
+            !parse("client_only = true\n[[asset_overlays]]\ndir = 'ui'")
+                .unwrap()
+                .has_server_content()
+        );
+    }
+
+    #[test]
+    fn asset_paths_distinguish_virtual_and_disk_roots() {
+        assert_eq!(
+            normalize_virtual_asset_path(r"/DATA\MiXeD///Ä.TXT/").unwrap(),
+            "data/mixed/Ä.txt"
+        );
+        for absolute in ["/data", r"\data", r"\\host\share"] {
+            assert!(validate_relative_mod_dir(absolute).is_err());
+        }
+        for bad in [
+            "", "///", ".", "..", "../file", r"a\..\b", "x/./y", "C:foo", r"C:\data", "/c:/file",
+            "a\0b", "a\nb",
+        ] {
+            assert!(normalize_virtual_asset_path(bad).is_err(), "{bad:?}");
+            assert!(validate_relative_mod_dir(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse("[[asset_overlays]]\ndir = '../escape'").is_err());
+        assert!(parse("[[asset_overlays]]\ndir = 'data'\nvirtual_prefix = '../escape'").is_err());
+    }
 }

@@ -8,8 +8,10 @@
 
 pub mod classic114;
 mod columns;
+pub mod profile;
 pub mod table;
 pub mod txt_tables;
 
 pub use columns::*;
+pub use profile::DataProfile;
 pub use txt_tables::TxtSaveTables;
