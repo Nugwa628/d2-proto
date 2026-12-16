@@ -327,7 +327,151 @@ pub struct WorldUnitSnapshot {
     pub rarity: u8,
 }
 
+/// Who authorises a game session: decides whether a mod may unlock cheat-like or local-only tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionPolicy {
+    /// Offline single-player on the owner's machine.
+    SinglePlayer,
+    /// A LAN game hosted by one of its players.
+    LanHost,
+    /// A realm or dedicated server where the operator, not the player, owns the rules.
+    #[default]
+    ServerManaged,
+}
+
+impl SessionPolicy {
+    /// `true` when the local player owns the game and may use local-only mod tools.
+    pub const fn is_player_owned(self) -> bool {
+        matches!(self, Self::SinglePlayer | Self::LanHost)
+    }
+}
+
+/// Failure of a typed [`ModWorldBridge`] economy, storage or telemetry call.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BridgeError {
+    /// The host does not implement this call (the default for every new bridge method).
+    #[error("operation is not supported by this host")]
+    Unsupported,
+    /// The player, NPC or item unit does not exist in the active world.
+    #[error("unknown unit {0}")]
+    UnknownUnit(u32),
+    /// The request is malformed or names a place the item cannot go.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// The host refused the request (policy, distance, ownership or occupied target).
+    #[error("denied: {0}")]
+    Denied(String),
+}
+
+/// Where an item sits relative to its owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ItemLocation {
+    /// Backpack grid (`x`, `y` are cells).
+    Inventory,
+    /// Worn in body slot `slot`.
+    Equipped { slot: u8 },
+    /// Belt cell `slot`.
+    Belt { slot: u8 },
+    /// Horadric Cube grid.
+    Cube,
+    /// Personal stash grid.
+    Stash,
+    /// Shared stash tab `page` (zero-based).
+    SharedStash { page: u8 },
+    /// Held on the cursor.
+    Cursor,
+}
+
+/// One item carried by a player, as exposed to mods.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeItem {
+    pub unit_id: u32,
+    /// Four-character base item code without padding (for example `"hp1"`).
+    pub code: String,
+    pub location: ItemLocation,
+    pub x: u8,
+    pub y: u8,
+    pub width: u8,
+    pub height: u8,
+    pub quality: u8,
+    pub item_level: u8,
+    /// Stack or charge count when the item has one (potions, arrows, keys), else `1`.
+    pub quantity: u32,
+}
+
+/// Request to move one carried item to another location of the same player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveItemRequest {
+    pub player_unit_id: u32,
+    pub item_unit_id: u32,
+    pub to: ItemLocation,
+    /// Destination cell, ignored for `Equipped`, `Belt` and `Cursor`.
+    pub x: u8,
+    pub y: u8,
+}
+
+/// Result of an accepted [`ModWorldBridge::move_item`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoveItemOutcome {
+    Moved { from: ItemLocation, to: ItemLocation },
+    /// The destination held `displaced_unit_id`, which the host moved to the cursor.
+    Swapped { from: ItemLocation, to: ItemLocation, displaced_unit_id: u32 },
+}
+
+/// Shape of a player's shared stash pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StashPageInfo {
+    /// Number of shared-stash tabs the host currently offers.
+    pub page_count: u8,
+    pub page_width: u8,
+    pub page_height: u8,
+    /// Item count per tab (`page_count` entries), or empty when the host cannot count them.
+    pub items_per_page: Vec<u16>,
+}
+
+/// Result of a vendor stock reroll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorRerollOutcome {
+    /// Items now offered by the vendor.
+    pub item_count: u16,
+    /// Reroll generation, increasing with every successful reroll of this vendor.
+    pub generation: u32,
+}
+
+/// One belt cell of a player.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeltSlotInfo {
+    pub slot: u8,
+    /// Item in the cell, `None` when empty.
+    pub item_unit_id: Option<u32>,
+    pub code: Option<String>,
+    pub quantity: u32,
+}
+
+/// One resistance with its cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResistValue {
+    pub current: i32,
+    pub max: i32,
+}
+
+/// The six damage resistances of a unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitResists {
+    pub physical: ResistValue,
+    pub magic: ResistValue,
+    pub fire: ResistValue,
+    pub cold: ResistValue,
+    pub lightning: ResistValue,
+    pub poison: ResistValue,
+}
+
 /// Authoritative server world query and corpse transport bridge exposed to mods on-demand.
+///
+/// Every method after the corpse trio has a default that reports [`BridgeError::Unsupported`] (or
+/// [`SessionPolicy::ServerManaged`]), so hosts adopt the economy, storage and telemetry calls one
+/// at a time. All methods take `&self` because the bridge is shared as `Arc<dyn ModWorldBridge>`;
+/// hosts mutate through interior mutability.
 pub trait ModWorldBridge: Send + Sync {
     /// Return a snapshot of all live monsters and corpses in the current game world.
     fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String>;
@@ -344,6 +488,57 @@ pub trait ModWorldBridge: Send + Sync {
         target_x: i32,
         target_y: i32,
     ) -> Result<Option<(i32, i32)>, String>;
+
+    /// Items carried by `player_unit_id` across all of its containers.
+    fn player_items(&self, player_unit_id: u32) -> Result<Vec<BridgeItem>, BridgeError> {
+        let _ = player_unit_id;
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Move one carried item inside its owner's containers.
+    fn move_item(&self, req: MoveItemRequest) -> Result<MoveItemOutcome, BridgeError> {
+        let _ = req;
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Shared-stash tab layout and contents summary for `player_unit_id`.
+    fn stash_page_info(&self, player_unit_id: u32) -> Result<StashPageInfo, BridgeError> {
+        let _ = player_unit_id;
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Reroll the stock of vendor `npc_unit_id` for `player_unit_id`.
+    fn vendor_reroll(
+        &self,
+        player_unit_id: u32,
+        npc_unit_id: u32,
+    ) -> Result<VendorRerollOutcome, BridgeError> {
+        let _ = (player_unit_id, npc_unit_id);
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Belt cells of `player_unit_id`, one entry per cell of the equipped belt.
+    fn belt_slots(&self, player_unit_id: u32) -> Result<Vec<BeltSlotInfo>, BridgeError> {
+        let _ = player_unit_id;
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Active state ids (`states.txt` rows) of a unit (`unit_kind`: `0` player, `1` monster).
+    fn unit_states(&self, unit_kind: u8, unit_id: u32) -> Result<Vec<u16>, BridgeError> {
+        let _ = (unit_kind, unit_id);
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Current resistances and caps of a unit (`unit_kind`: `0` player, `1` monster).
+    fn unit_resists(&self, unit_kind: u8, unit_id: u32) -> Result<UnitResists, BridgeError> {
+        let _ = (unit_kind, unit_id);
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Who authorises this session; defaults to [`SessionPolicy::ServerManaged`] (fail closed).
+    fn session_policy(&self) -> SessionPolicy {
+        SessionPolicy::ServerManaged
+    }
 }
 
 #[cfg(test)]
@@ -385,5 +580,54 @@ mod tests {
         assert!(exact.insert_exact(7, "mod-y").is_err());
         assert!(exact.insert_exact(8, "mod-x").is_err());
         assert_eq!(exact.mod_for_channel(7), Some("mod-x"));
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+
+    struct CorpseOnly;
+
+    impl ModWorldBridge for CorpseOnly {
+        fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String> {
+            Ok(Vec::new())
+        }
+
+        fn set_corpse_airborne(&self, _: u32, _: bool) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn land_corpse(&self, _: u32, _: i32, _: i32) -> Result<Option<(i32, i32)>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn session_policy_fails_closed() {
+        assert_eq!(SessionPolicy::default(), SessionPolicy::ServerManaged);
+        assert!(!SessionPolicy::ServerManaged.is_player_owned());
+        assert!(SessionPolicy::SinglePlayer.is_player_owned());
+        assert!(SessionPolicy::LanHost.is_player_owned());
+    }
+
+    #[test]
+    fn new_bridge_methods_default_to_unsupported() {
+        let b = CorpseOnly;
+        let req = MoveItemRequest {
+            player_unit_id: 1,
+            item_unit_id: 2,
+            to: ItemLocation::Stash,
+            x: 0,
+            y: 0,
+        };
+        assert_eq!(b.player_items(1), Err(BridgeError::Unsupported));
+        assert_eq!(b.move_item(req), Err(BridgeError::Unsupported));
+        assert_eq!(b.stash_page_info(1), Err(BridgeError::Unsupported));
+        assert_eq!(b.vendor_reroll(1, 2), Err(BridgeError::Unsupported));
+        assert_eq!(b.belt_slots(1), Err(BridgeError::Unsupported));
+        assert_eq!(b.unit_states(0, 1), Err(BridgeError::Unsupported));
+        assert_eq!(b.unit_resists(0, 1), Err(BridgeError::Unsupported));
+        assert_eq!(b.session_policy(), SessionPolicy::ServerManaged);
     }
 }

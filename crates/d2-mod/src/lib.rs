@@ -25,7 +25,8 @@ use std::sync::{Arc, OnceLock};
 pub use data_patch::{
     AssetOverlayRoot, ResolvedAssetOverlay, normalize_virtual_asset_path, resolve_asset_overlays,
     validate_relative_mod_dir,
-    DataPatchPlugin, JsonPatch, JsonPatchOp, LocalizationOverride, ModHooksConfig, ModManifest,
+    DataPatchPlugin, JsonPatch, JsonPatchOp, LocalizationOverride, ModConfig, ModHooksConfig,
+    ModManifest,
     ModSide, PatchConflict, PatchConflictKind, PatchLog, RawAssetOverride, ShaderOverride,
     TablePatch, TablePatchOp,
 };
@@ -45,9 +46,11 @@ pub use binary::{
     WORLD_UNIT_FLAG_CORPSE, WORLD_UNIT_RECORD_LEN,
 };
 pub use net::{
-    AtomicOpcodeMask, ModChannelMap, ModNetSender, ModNetTarget, ModWorldBridge, OpcodeMask,
-    OutboundModMessage, OutboundPacketInjection, PacketDirection, PacketVerdict,
-    WorldUnitSnapshot, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_PACKET_BIN,
+    AtomicOpcodeMask, BeltSlotInfo, BridgeError, BridgeItem, ItemLocation, ModChannelMap,
+    ModNetSender, ModNetTarget, ModWorldBridge, MoveItemOutcome, MoveItemRequest, OpcodeMask,
+    OutboundModMessage, OutboundPacketInjection, PacketDirection, PacketVerdict, ResistValue,
+    SessionPolicy, StashPageInfo, UnitResists, VendorRerollOutcome, WorldUnitSnapshot,
+    MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_PACKET_BIN,
 };
 pub use plugin::{
     AssetReader, BuiltinPluginRegistry, LogLevel, ModContext, ModLogger, ModPlugin, PluginMetadata,

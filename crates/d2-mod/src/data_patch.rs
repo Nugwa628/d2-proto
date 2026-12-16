@@ -62,6 +62,41 @@ pub struct ModHooksConfig {
     pub s2c_opcodes: Vec<u8>,
 }
 
+/// Free-form mod settings from the `[config]` table of `mod.toml`, read by the mod's own code.
+///
+/// Sections nest (`[config.stash]`), and values use the TOML types. An absent table is empty.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModConfig(BTreeMap<String, toml::Value>);
+
+impl ModConfig {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Looks up a value by dotted path (`"stash.pages"`).
+    pub fn get(&self, path: &str) -> Option<&toml::Value> {
+        let mut parts = path.split('.');
+        let mut value = self.0.get(parts.next()?)?;
+        for part in parts {
+            value = value.as_table()?.get(part)?;
+        }
+        Some(value)
+    }
+
+    pub fn get_bool(&self, path: &str) -> Option<bool> {
+        self.get(path)?.as_bool()
+    }
+
+    pub fn get_i64(&self, path: &str) -> Option<i64> {
+        self.get(path)?.as_integer()
+    }
+
+    pub fn get_str(&self, path: &str) -> Option<&str> {
+        self.get(path)?.as_str()
+    }
+}
+
 /// Declarative mod manifest loaded from `mods/<mod-id>/mod.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModManifest {
@@ -123,6 +158,9 @@ pub struct ModManifest {
     /// Optional declarative on-demand D2GS packet opcode subscriptions (`[hooks]`).
     #[serde(default)]
     pub hooks: ModHooksConfig,
+    /// Free-form mod settings (`[config]`), interpreted by the mod's plugin or the host.
+    #[serde(default, skip_serializing_if = "ModConfig::is_empty")]
+    pub config: ModConfig,
 }
 
 impl ModManifest {
@@ -1212,5 +1250,23 @@ mod tests {
         }
         assert!(parse("[[asset_overlays]]\ndir = '../escape'").is_err());
         assert!(parse("[[asset_overlays]]\ndir = 'data'\nvirtual_prefix = '../escape'").is_err());
+    }
+
+    #[test]
+    fn config_section_is_optional_and_nests() {
+        let m = parse("").unwrap();
+        assert!(m.config.is_empty());
+        assert_eq!(m.config.get("stash.pages"), None);
+
+        let m = parse("[config]\nname = 'x'\n[config.stash]\npages = 7\nshared = true").unwrap();
+        assert_eq!(m.config.get_str("name"), Some("x"));
+        assert_eq!(m.config.get_i64("stash.pages"), Some(7));
+        assert_eq!(m.config.get_bool("stash.shared"), Some(true));
+        assert_eq!(m.config.get_bool("stash.missing"), None);
+        assert_eq!(m.config.get_i64("name.pages"), None);
+
+        let text = toml::to_string(&m).unwrap();
+        assert_eq!(ModManifest::parse_toml(&text).unwrap().config, m.config);
+        assert!(!toml::to_string(&parse("").unwrap()).unwrap().contains("config"));
     }
 }
