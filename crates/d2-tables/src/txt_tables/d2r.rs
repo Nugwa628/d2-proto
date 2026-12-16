@@ -41,7 +41,7 @@ impl TxtSaveTables {
     /// Like [`Self::from_d2r`] under an explicit `profile`, which sets how many stat rows are allowed.
     pub fn from_d2r_with_profile(isc: &Table, types: &Table, items: [&Table; 3], profile: DataProfile) -> Result<Self, String> {
         validate_stats(isc, profile)?;
-        validate_items(types, items, false)?;
+        validate_items(types, items, false, profile)?;
         Ok(Self::from_tables_with_profile(isc, types, items, profile))
     }
 
@@ -60,7 +60,7 @@ impl TxtSaveTables {
         profile: DataProfile,
     ) -> Result<Self, String> {
         validate_stats(isc, profile)?;
-        let disabled = validate_items(types, items, true)?;
+        let disabled = validate_items(types, items, true, profile)?;
         let mut tables = Self::from_tables_with_profile(isc, types, items, profile);
         if !disabled.is_empty() {
             tables.retain_bases(|code| !disabled.contains(&code));
@@ -151,7 +151,12 @@ fn validate_stats(isc: &Table, profile: DataProfile) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_items(types: &Table, items: [&Table; 3], allow_disabled_placeholders: bool) -> Result<HashSet<[u8; 4]>, String> {
+fn validate_items(
+    types: &Table,
+    items: [&Table; 3],
+    allow_disabled_placeholders: bool,
+    profile: DataProfile,
+) -> Result<HashSet<[u8; 4]>, String> {
     let rows = records(types, &["Code", "Equiv1", "Equiv2"])?;
     let mut codes = HashSet::new();
     for &row in &rows {
@@ -180,7 +185,11 @@ fn validate_items(types: &Table, items: [&Table; 3], allow_disabled_placeholders
         }
         for (id, row) in rows.into_iter().enumerate() {
             let code = table.get(row, "code").trim();
-            let encodable = code.bytes().all(|b| d2_bits::ITEM_CODE_HUFFMAN.iter().any(|entry| entry.0 == b));
+            let encodable = code.bytes().all(|b| {
+                d2_bits::ITEM_CODE_HUFFMAN.iter().any(|entry| entry.0 == b)
+                    || (profile.is_extended()
+                        && d2_bits::ITEM_CODE_HUFFMAN_EXTENDED.iter().any(|entry| entry.0 == b))
+            });
             if code.is_empty() || code.len() > 4 || !encodable || !bases.insert(code) {
                 return Err(format!("{}: invalid or duplicate code {code:?} at record {id}", table.name));
             }
@@ -270,5 +279,23 @@ mod tests {
         assert!(err.contains("stat id 1023 is the end of a stat list"), "{err}");
         let err = TxtSaveTables::from_d2r_base_with_profile(&stats(1024), &types, items, DataProfile::D2r34Extended).unwrap_err();
         assert!(err.contains("stat id 1023 is the end of a stat list"), "{err}");
+    }
+
+    #[test]
+    fn extended_profile_accepts_extended_huffman_item_codes() {
+        let [types, _weapons, armor, misc] = rest();
+        let header = "name\tcode\ttype\ttype2\tstackable\tquest\tquestdiffcheck";
+        let ext_weapons = Table::parse(
+            "weapons.txt",
+            format!("{header}\nW1\t4@A\tweap\t\t1\t\t\nW2\t&01\tweap\t\t0\t\t\n").as_bytes(),
+        );
+        let items = [&ext_weapons, &armor, &misc];
+        let isc = stats(511);
+
+        let err = TxtSaveTables::from_d2r_with_profile(&isc, &types, items, DataProfile::D2r34Vanilla).unwrap_err();
+        assert!(err.contains("invalid or duplicate code"), "{err}");
+
+        let ok = TxtSaveTables::from_d2r_with_profile(&isc, &types, items, DataProfile::D2r34Extended).unwrap();
+        assert_eq!(ok.data_profile(), DataProfile::D2r34Extended);
     }
 }
