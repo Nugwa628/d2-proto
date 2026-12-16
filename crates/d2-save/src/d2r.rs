@@ -9,7 +9,7 @@
 //! clear error for a save that holds such content. The default reader refuses a Warlock or a bound demon
 //! ([`Unsupported`]). Use [`D2rSave::parse_native`] and [`D2rSave::encode_native`] for retail version 105.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use d2_bits::{Error as LayoutError, ErrorKind, Reader, Writer};
 use d2_tables::{BaseColumns, DataProfile, SaveTables, StatColumns};
@@ -42,6 +42,12 @@ pub const EXTENDED_CUSTOM_GRID_WIDTH: u8 = 16;
 pub const EXTENDED_CUSTOM_GRID_HEIGHT: u8 = 16;
 /// The last class id of the seven classic classes (Amazon 0 to Assassin 6).
 pub const LAST_CLASSIC_CLASS: u8 = 6;
+/// Magic that opens the skill-spend block of an extended save ([`D2rSave::skill_spends`]).
+pub const EXTENDED_SKILL_SPENDS_MAGIC: [u8; 4] = *b"XSK1";
+/// Footer magic that closes the skill-spend block, after its total length.
+const EXTENDED_SKILL_SPENDS_FOOTER: [u8; 4] = *b"XSKE";
+/// Bytes of the block around its payload: magic, payload length, total length and footer magic.
+const SKILL_SPENDS_FRAME: usize = 16;
 
 /// Returns the isolated save subdirectory for `profile`, or `None` for vanilla/legacy profiles.
 pub const fn save_subdir(profile: DataProfile) -> Option<&'static str> {
@@ -269,6 +275,33 @@ fn invalid(section: &'static str, reason: &'static str) -> D2rError {
     D2rError::Layout { section, error: LayoutError::new(ErrorKind::Invalid, reason) }
 }
 
+fn take_bytes<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = input.split_first_chunk::<N>()?;
+    *input = rest;
+    Some(*head)
+}
+
+/// Where the skill-spend block starts in `trailing`, if its footer or an opening magic is there. A block that
+/// does not frame exactly is an error rather than unrelated trailing bytes.
+fn skill_spends_start(trailing: &[u8]) -> Result<Option<usize>, D2rError> {
+    let bad = |reason| invalid("skill spends", reason);
+    if !trailing.ends_with(&EXTENDED_SKILL_SPENDS_FOOTER) {
+        return if trailing.starts_with(&EXTENDED_SKILL_SPENDS_MAGIC) { Err(bad("block lacks its footer")) } else { Ok(None) };
+    }
+    let end = trailing.len() - 4;
+    let total = end
+        .checked_sub(4)
+        .map(|at| u32::from_le_bytes(trailing[at..end].try_into().expect("four bytes")) as usize)
+        .filter(|&total| (SKILL_SPENDS_FRAME..=trailing.len()).contains(&total))
+        .ok_or_else(|| bad("invalid block length"))?;
+    let start = trailing.len() - total;
+    let payload = u32::from_le_bytes(trailing[start + 4..start + 8].try_into().expect("four bytes")) as usize;
+    if trailing[start..start + 4] != EXTENDED_SKILL_SPENDS_MAGIC || payload != total - SKILL_SPENDS_FRAME {
+        return Err(bad("block framing mismatch"));
+    }
+    Ok(Some(start))
+}
+
 /// Demon stats use the character stat layout with full 32-bit values. Keep the original bytes, including
 /// the final padding bits, and use the generated reader to check the list against the installed tables.
 struct DemonTables<'a>(&'a dyn SaveTables);
@@ -384,6 +417,7 @@ impl D2rSave {
         if (!self.expansion() && trailing.starts_with(b"jf")) || trailing.starts_with(b"\x01\0lf") {
             return Err(invalid("items", "unexpected expansion or demon section"));
         }
+        self.skill_spends()?;
         let Some(tail) = &self.items.tail else { return Ok(()) };
         if tail.golem.present > 1 {
             return Err(invalid("golem", "invalid presence flag"));
@@ -481,6 +515,81 @@ impl D2rSave {
         if demon.is_some_and(|d| d.present != 0 || d.demon.is_some()) {
             return Err(Unsupported::Demon);
         }
+        Ok(())
+    }
+
+    /// The exact points spent on each rank of each skill, in purchase order, from the skill-spend block that
+    /// closes the trailing bytes of an extended save. `None` when the save carries no block (a vanilla save
+    /// or an extended save written before the block existed); an error when the block is malformed.
+    ///
+    /// Block layout: `XSK1`, payload length (`u32`), payload (`entries: u16`, then per skill ascending
+    /// `skill: u16, ranks: u16, cost: i32 * ranks`), total block length (`u32`), `XSKE`.
+    pub fn skill_spends(&self) -> Result<Option<BTreeMap<u16, Vec<i32>>>, D2rError> {
+        if self.version() != EXTENDED_VERSION {
+            return Ok(None);
+        }
+        let trailing = self.items.trailing.as_slice();
+        let Some(start) = skill_spends_start(trailing)? else { return Ok(None) };
+        let bad = |reason| invalid("skill spends", reason);
+        let mut payload = &trailing[start + 8..trailing.len() - 8];
+        let word = |p: &mut &[u8], what| take_bytes::<2>(p).map(u16::from_le_bytes).ok_or_else(|| bad(what));
+        let entries = word(&mut payload, "truncated entry count")?;
+        let mut spends = BTreeMap::new();
+        for _ in 0..entries {
+            let skill = word(&mut payload, "truncated skill id")?;
+            let ranks = word(&mut payload, "truncated rank count")?;
+            let mut costs = Vec::with_capacity(usize::from(ranks));
+            for _ in 0..ranks {
+                let raw = take_bytes::<4>(&mut payload).ok_or_else(|| bad("truncated rank cost"))?;
+                costs.push(i32::from_le_bytes(raw));
+            }
+            if ranks == 0 || costs.iter().any(|&cost| cost < 0) {
+                return Err(bad("empty skill or negative rank cost"));
+            }
+            if spends.last_key_value().is_some_and(|(&last, _)| last >= skill) {
+                return Err(bad("skills not in ascending order"));
+            }
+            spends.insert(skill, costs);
+        }
+        if !payload.is_empty() {
+            return Err(bad("bytes after the last skill"));
+        }
+        Ok(Some(spends))
+    }
+
+    /// Replaces the skill-spend block ([`Self::skill_spends`]) with one for `spends`, or removes it when no
+    /// skill has a recorded rank. Other trailing bytes stay. Only extended saves take a block.
+    pub fn set_skill_spends(&mut self, spends: &BTreeMap<u16, Vec<i32>>) -> Result<(), D2rError> {
+        let spends: BTreeMap<u16, &[i32]> =
+            spends.iter().filter(|(_, ranks)| !ranks.is_empty()).map(|(&skill, ranks)| (skill, ranks.as_slice())).collect();
+        if self.version() != EXTENDED_VERSION {
+            return if spends.is_empty() { Ok(()) } else { Err(FormatError::Version(self.version()).into()) };
+        }
+        let bad = |reason| invalid("skill spends", reason);
+        if spends.values().any(|ranks| ranks.iter().any(|&cost| cost < 0)) {
+            return Err(bad("negative rank cost"));
+        }
+        if let Some(start) = skill_spends_start(&self.items.trailing)? {
+            self.items.trailing.truncate(start);
+        }
+        if spends.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&u16::try_from(spends.len()).map_err(|_| bad("too many skills"))?.to_le_bytes());
+        for (skill, ranks) in spends {
+            payload.extend_from_slice(&skill.to_le_bytes());
+            payload.extend_from_slice(&u16::try_from(ranks.len()).map_err(|_| bad("too many ranks"))?.to_le_bytes());
+            payload.extend(ranks.iter().flat_map(|cost| cost.to_le_bytes()));
+        }
+        let payload_len = u32::try_from(payload.len()).map_err(|_| bad("block too large"))?;
+        let total = payload_len.checked_add(SKILL_SPENDS_FRAME as u32).ok_or_else(|| bad("block too large"))?;
+        let trailing = &mut self.items.trailing;
+        trailing.extend_from_slice(&EXTENDED_SKILL_SPENDS_MAGIC);
+        trailing.extend_from_slice(&payload_len.to_le_bytes());
+        trailing.extend_from_slice(&payload);
+        trailing.extend_from_slice(&total.to_le_bytes());
+        trailing.extend_from_slice(&EXTENDED_SKILL_SPENDS_FOOTER);
         Ok(())
     }
 

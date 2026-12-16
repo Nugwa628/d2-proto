@@ -18,7 +18,7 @@ use d2_items::layout::d2r_item::{
 use d2_save::character as model;
 use d2_save::convert::{ClassicRows, Policy, Row, to_classic};
 use d2_save::d2r::{
-    D2rError, D2rSave, EXTENDED_CUSTOM_ENGINE_PAGE, EXTENDED_CUSTOM_GRID_HEIGHT, EXTENDED_CUSTOM_GRID_WIDTH,
+    D2rError, D2rSave, EXTENDED_CUSTOM_ENGINE_PAGE, EXTENDED_SKILL_SPENDS_MAGIC, EXTENDED_CUSTOM_GRID_HEIGHT, EXTENDED_CUSTOM_GRID_WIDTH,
     EXTENDED_CUSTOM_STORED_PAGE, EXTENDED_SAVE_SUBDIR, EXTENDED_VERSION, FormatError, OFFLINE_EXTENDED_VERSION,
     SaveFormat, game_version, save_subdir,
 };
@@ -1322,4 +1322,101 @@ fn cli_protects_sidecar_enforces_no_clobber_and_requires_explicit_vanilla_args()
     assert_eq!(ExtendedStash::parse(&out_bytes, &t).unwrap().regular_tabs().count(), 5);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extended_skill_spends_round_trip_replace_and_strip() {
+    use std::collections::BTreeMap;
+    let t = extended_tables();
+    let legacy = build_extended_save(&t);
+    let mut save = D2rSave::parse_extended(&legacy, &t).unwrap();
+    assert_eq!(save.skill_spends().unwrap(), None);
+    save.set_skill_spends(&BTreeMap::new()).unwrap();
+    assert_eq!(save.encode_extended(&t).unwrap(), legacy);
+
+    let mut spends = BTreeMap::from([(36u16, vec![4, 2]), (40, vec![0, 0]), (41, vec![1])]);
+    save.set_skill_spends(&spends).unwrap();
+    let bytes = save.encode_extended(&t).unwrap();
+    assert!(save.items.trailing.starts_with(&EXTENDED_SKILL_SPENDS_MAGIC));
+    let reloaded = D2rSave::parse_extended(&bytes, &t).unwrap();
+    assert_eq!(reloaded.skill_spends().unwrap(), Some(spends.clone()));
+    assert_eq!(reloaded.encode_extended(&t).unwrap(), bytes);
+
+    spends.insert(36, vec![4, 2, 9]);
+    spends.remove(&41);
+    save.set_skill_spends(&spends).unwrap();
+    let replaced = D2rSave::parse_extended(&save.encode_extended(&t).unwrap(), &t).unwrap();
+    assert_eq!(replaced.skill_spends().unwrap(), Some(spends));
+    assert_eq!(replaced.items.trailing.windows(4).filter(|w| *w == EXTENDED_SKILL_SPENDS_MAGIC).count(), 1);
+
+    save.set_skill_spends(&BTreeMap::from([(7u16, Vec::new())])).unwrap();
+    assert_eq!(save.skill_spends().unwrap(), None);
+    assert_eq!(save.encode_extended(&t).unwrap(), legacy);
+}
+
+#[test]
+fn extended_skill_spends_keep_other_trailing_bytes() {
+    use std::collections::BTreeMap;
+    let t = extended_tables();
+    let mut save = D2rSave::parse_extended(&build_extended_save(&t), &t).unwrap();
+    save.items.trailing = vec![0xAB, 0xCD, 0xEF];
+    save.set_skill_spends(&BTreeMap::from([(5u16, vec![3])])).unwrap();
+    let reloaded = D2rSave::parse_extended(&save.encode_extended(&t).unwrap(), &t).unwrap();
+    assert_eq!(reloaded.items.trailing[..3], [0xAB, 0xCD, 0xEF]);
+    assert_eq!(reloaded.skill_spends().unwrap(), Some(BTreeMap::from([(5u16, vec![3])])));
+    save.set_skill_spends(&BTreeMap::new()).unwrap();
+    assert_eq!(save.items.trailing, [0xAB, 0xCD, 0xEF]);
+}
+
+#[test]
+fn extended_skill_spends_malformed_blocks_are_refused() {
+    use std::collections::BTreeMap;
+    let t = extended_tables();
+    let mut save = D2rSave::parse_extended(&build_extended_save(&t), &t).unwrap();
+    save.set_skill_spends(&BTreeMap::from([(1u16, vec![2, 3]), (9, vec![1])])).unwrap();
+    let good = save.items.trailing.clone();
+    let encoded = save.encode_extended(&t).unwrap();
+    let body = encoded.len() - good.len();
+    let seal_with = |trailing: Vec<u8>| {
+        let mut bytes = encoded[..body].to_vec();
+        bytes.extend(trailing);
+        seal(&mut bytes);
+        bytes
+    };
+    let mut cases = Vec::new();
+    cases.push(good[..good.len() - 1].to_vec());
+    cases.push(good[..good.len() - 6].to_vec());
+    let mut flipped_len = good.clone();
+    flipped_len[good.len() - 8] ^= 1;
+    cases.push(flipped_len);
+    let mut flipped_payload_len = good.clone();
+    flipped_payload_len[4] ^= 1;
+    cases.push(flipped_payload_len);
+    let mut descending = good.clone();
+    descending[10] = 20;
+    cases.push(descending);
+    let mut negative = good.clone();
+    negative[good.len() - 9] = 0x80;
+    cases.push(negative);
+    for (i, trailing) in cases.into_iter().enumerate() {
+        let bytes = seal_with(trailing);
+        assert!(D2rSave::parse_extended(&bytes, &t).is_err(), "case {i}");
+    }
+    assert!(save.set_skill_spends(&BTreeMap::from([(1u16, vec![-1])])).is_err());
+}
+
+#[test]
+fn vanilla_save_refuses_skill_spends_and_is_untouched() {
+    use std::collections::BTreeMap;
+    let van_t = common::tables();
+    let bytes = common::save(
+        &Character { version: 105, class: 1, game_version: 2, status: 0x20, merc_seed: 0, name: "Van" },
+        &[common::potion(105)],
+        &[],
+    );
+    let mut save = D2rSave::parse_native(&bytes, &van_t).unwrap();
+    assert_eq!(save.skill_spends().unwrap(), None);
+    assert!(save.set_skill_spends(&BTreeMap::from([(1u16, vec![1])])).is_err());
+    save.set_skill_spends(&BTreeMap::new()).unwrap();
+    assert_eq!(save.encode_native(&van_t).unwrap(), bytes);
 }
