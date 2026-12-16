@@ -380,6 +380,8 @@ pub enum ItemLocation {
     SharedStash { page: u8 },
     /// Held on the cursor.
     Cursor,
+    /// Extra personal inventory page `page` (the saved page id, `5` or `6`).
+    ExtraPage { page: u8 },
 }
 
 /// One item carried by a player, as exposed to mods.
@@ -609,6 +611,15 @@ mod bridge_tests {
         assert!(!SessionPolicy::ServerManaged.is_player_owned());
         assert!(SessionPolicy::SinglePlayer.is_player_owned());
         assert!(SessionPolicy::LanHost.is_player_owned());
+    }
+
+    #[test]
+    fn extra_page_is_a_distinct_serializable_location() {
+        let page = ItemLocation::ExtraPage { page: 6 };
+        assert_ne!(page, ItemLocation::ExtraPage { page: 5 });
+        assert_ne!(page, ItemLocation::Inventory);
+        let json = serde_json::to_string(&page).unwrap();
+        assert_eq!(serde_json::from_str::<ItemLocation>(&json).unwrap(), page);
     }
 
     #[test]
