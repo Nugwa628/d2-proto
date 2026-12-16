@@ -1,2 +1,5 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[build]
+target-dir = "../target/d2-proto"
