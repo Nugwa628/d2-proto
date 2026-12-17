@@ -160,10 +160,10 @@ pub struct WasmLimits {
 impl Default for WasmLimits {
     fn default() -> Self {
         Self {
-            init_fuel: 10_000_000,
-            fuel_per_call: 5_000_000,
+            init_fuel: 100_000_000,
+            fuel_per_call: 100_000_000,
             cleanup_fuel: 250_000,
-            max_memory_bytes: 16 * 1024 * 1024,
+            max_memory_bytes: 64 * 1024 * 1024,
             max_table_elements: 10_000,
         }
     }
