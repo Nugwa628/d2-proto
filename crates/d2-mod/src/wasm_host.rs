@@ -17,6 +17,25 @@
 //! - `read_asset(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32`
 //!   If `out_cap == 0`, returns the asset byte length without copying. Otherwise copies up to
 //!   `out_cap` bytes into `out_ptr` and returns bytes written (or negative error code).
+//!   Negative codes: `-1` asset not found/unreadable, `-2` output buffer too small (or asset length
+//!   exceeds `i32::MAX`), `-3` invalid memory/UTF-8.
+//! - `host_info(out_ptr: i32, out_cap: i32) -> i32`
+//!   Writes the fixed 14-byte host descriptor `[abi=1: u8][side: u8 (0 client, 1 server)]
+//!   [caps: u32 LE (the mod's `CAP_*` bitmask)][frame: u64 LE]` and returns `14`. If `out_cap == 0`,
+//!   returns `14` without copying. Negative codes: `-2` `out_ptr < 0` or `out_cap` in `1..14`,
+//!   `-3` memory write failed. `side` and `frame` are refreshed from the host context on every
+//!   inbound call (`d2r_mod_init`, `d2r_mod_on_net_message`, `d2r_mod_on_packet`); hook callbacks see
+//!   the value from the most recent refresh.
+//! - `read_mod_file(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32`
+//!   Reads a file relative to this mod's directory using the `read_asset` length protocol: if
+//!   `out_cap == 0`, returns the file byte length without copying; otherwise copies the whole file
+//!   into `out_ptr` and returns the byte count. The path is UTF-8 (at most 1024 bytes), `/`
+//!   separated, and must consist only of plain components: absolute paths, `.`/`..`, backslashes,
+//!   `:`, NUL, and empty paths are rejected, as is any path whose symlink-resolved target leaves
+//!   the mod directory. Files larger than `16 MiB` are rejected. Negative codes: `-1` no mod
+//!   directory, file missing, not a regular file, or unreadable; `-2` output buffer too small;
+//!   `-3` invalid memory/UTF-8; `-4` rejected path (absolute, traversal, bad character, or escapes
+//!   the mod directory); `-5` file exceeds the `16 MiB` cap.
 //! - `dispatch_hook(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -> i32`
 //!   Emits a custom inter-mod hook (`"mod:<namespace>.<event>"`) with a UTF-8 JSON payload.
 //!   If `out_cap == 0`, returns the mutated payload length without copying. Otherwise writes the
@@ -69,7 +88,8 @@
 //!   returns `0` Allow, `1` Block, `2` Modify)
 
 use std::cell::Cell;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use wasmi::{
@@ -89,6 +109,12 @@ use crate::plugin::{AssetReader, LogLevel, ModContext, ModLogger, ModPlugin, Plu
 use crate::{ModError, ModResult};
 
 const MAX_CUSTOM_DISPATCH_DEPTH: u32 = 8;
+
+/// Hard cap on a single `read_mod_file` result.
+const MAX_MOD_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MOD_PATH_BYTES: usize = 1024;
+const HOST_INFO_ABI: u8 = 1;
+const HOST_INFO_LEN: usize = 14;
 
 thread_local! {
     static CUSTOM_DISPATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -175,6 +201,10 @@ struct WasmHostState {
     s2c_mask: OpcodeMask,
     packet_output: Option<Vec<u8>>,
     logger: Arc<dyn ModLogger>,
+    mod_dir: Option<PathBuf>,
+    side: u8,
+    frame: u64,
+    capabilities: u32,
     limits: StoreLimits,
     runtime_weak: Weak<Mutex<WasmRuntime>>,
 }
@@ -193,6 +223,18 @@ struct WasmRuntime {
 }
 
 impl WasmRuntime {
+    fn sync_context(&mut self, ctx: &ModContext) {
+        let data = self.store.data_mut();
+        if let Some(sender) = ctx.net_sender() {
+            data.net_sender = Some(Arc::clone(sender));
+        }
+        if let Some(bridge) = ctx.world_bridge() {
+            data.world_bridge = Some(Arc::clone(bridge));
+        }
+        data.side = ctx.side();
+        data.frame = ctx.frame();
+    }
+
     fn invoke_callback(
         &mut self,
         callback_id: u32,
@@ -485,6 +527,54 @@ fn read_guest_bytes(
     Some(buf)
 }
 
+/// Shared `read_asset`-style output protocol: `out_cap == 0` probes the length, otherwise the
+/// whole buffer is copied (`-2` if it does not fit, `-3` if the guest write fails).
+fn write_out(caller: &mut Caller<'_, WasmHostState>, out_ptr: i32, out_cap: i32, bytes: &[u8]) -> i32 {
+    let Ok(len_i32) = i32::try_from(bytes.len()) else {
+        return -2;
+    };
+    if out_cap == 0 {
+        return len_i32;
+    }
+    if out_ptr < 0 || out_cap < len_i32 {
+        return -2;
+    }
+    let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+        return -3;
+    };
+    if memory.write(&mut *caller, out_ptr as usize, bytes).is_err() {
+        return -3;
+    }
+    len_i32
+}
+
+/// Validates `rel` as a plain forward-slash relative path and opens it under `mod_dir`,
+/// returning the file and its length.
+fn open_mod_file(mod_dir: Option<&Path>, rel: &str) -> Result<(std::fs::File, u64), i32> {
+    let plain = !rel.is_empty()
+        && !rel.contains(['\\', '\0', ':'])
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+    if !plain {
+        return Err(-4);
+    }
+    let root = mod_dir.ok_or(-1)?.canonicalize().map_err(|_| -1)?;
+    let target = root.join(rel).canonicalize().map_err(|_| -1)?;
+    if !target.starts_with(&root) {
+        return Err(-4);
+    }
+    let file = std::fs::File::open(&target).map_err(|_| -1)?;
+    let meta = file.metadata().map_err(|_| -1)?;
+    if !meta.is_file() {
+        return Err(-1);
+    }
+    if meta.len() > MAX_MOD_FILE_BYTES {
+        return Err(-5);
+    }
+    Ok((file, meta.len()))
+}
+
 fn build_engine() -> Engine {
     let mut cfg = Config::default();
     cfg.consume_fuel(true);
@@ -554,6 +644,10 @@ impl ModPlugin for WasmPlugin {
             s2c_mask: self.metadata.s2c_opcodes,
             packet_output: None,
             logger: Arc::clone(ctx.logger()),
+            mod_dir: ctx.mod_dir().map(Path::to_path_buf),
+            side: ctx.side(),
+            frame: ctx.frame(),
+            capabilities: self.metadata.capabilities,
             limits: store_limits,
             runtime_weak: Weak::new(),
         };
@@ -683,29 +777,72 @@ impl ModPlugin for WasmPlugin {
                     let Ok(asset_bytes) = reader.read_asset(&virtual_path) else {
                         return -1;
                     };
-                    let Ok(len_i32) = i32::try_from(asset_bytes.len()) else {
-                        return -2;
-                    };
-                    if out_cap == 0 {
-                        return len_i32;
-                    }
-                    if out_ptr < 0 || out_cap < len_i32 {
-                        return -2;
-                    }
-                    let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory)
-                    else {
-                        return -3;
-                    };
-                    if memory
-                        .write(&mut caller, out_ptr as usize, &asset_bytes)
-                        .is_err()
-                    {
-                        return -3;
-                    }
-                    len_i32
+                    write_out(&mut caller, out_ptr, out_cap, &asset_bytes)
                 },
             )
             .map_err(|e| ModError::Wasm(format!("linker error (read_asset): {e}")))?;
+
+        // Hostcall: host_info(out_ptr, out_cap) -> i32
+        linker
+            .func_wrap(
+                "d2r_host",
+                "host_info",
+                |mut caller: Caller<'_, WasmHostState>, out_ptr: i32, out_cap: i32| -> i32 {
+                    let data = caller.data();
+                    let mut info = [0u8; HOST_INFO_LEN];
+                    info[0] = HOST_INFO_ABI;
+                    info[1] = data.side;
+                    info[2..6].copy_from_slice(&data.capabilities.to_le_bytes());
+                    info[6..14].copy_from_slice(&data.frame.to_le_bytes());
+                    write_out(&mut caller, out_ptr, out_cap, &info)
+                },
+            )
+            .map_err(|e| ModError::Wasm(format!("linker error (host_info): {e}")))?;
+
+        // Hostcall: read_mod_file(path_ptr, path_len, out_ptr, out_cap) -> i32
+        linker
+            .func_wrap(
+                "d2r_host",
+                "read_mod_file",
+                |mut caller: Caller<'_, WasmHostState>,
+                 path_ptr: i32,
+                 path_len: i32,
+                 out_ptr: i32,
+                 out_cap: i32|
+                 -> i32 {
+                    let Some(path_bytes) =
+                        read_guest_bytes(&caller, path_ptr, path_len, MAX_MOD_PATH_BYTES)
+                    else {
+                        return -3;
+                    };
+                    let Ok(rel) = String::from_utf8(path_bytes) else {
+                        return -3;
+                    };
+                    let (file, len) = match open_mod_file(caller.data().mod_dir.as_deref(), &rel) {
+                        Ok(opened) => opened,
+                        Err(code) => return code,
+                    };
+                    if out_cap == 0 {
+                        return len as i32;
+                    }
+                    if out_ptr < 0 || i64::from(out_cap) < len as i64 {
+                        return -2;
+                    }
+                    let mut bytes = Vec::with_capacity(len as usize);
+                    if file
+                        .take(MAX_MOD_FILE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    if bytes.len() as u64 > MAX_MOD_FILE_BYTES {
+                        return -5;
+                    }
+                    write_out(&mut caller, out_ptr, out_cap, &bytes)
+                },
+            )
+            .map_err(|e| ModError::Wasm(format!("linker error (read_mod_file): {e}")))?;
 
         // Hostcall: dispatch_hook(name_ptr, name_len, payload_ptr, payload_len, out_ptr, out_cap) -> i32
         let max_payload_bytes = self.limits.max_memory_bytes;
@@ -1078,12 +1215,7 @@ impl ModPlugin for WasmPlugin {
             return Ok(());
         };
         let mut rt = rt_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sender) = ctx.net_sender() {
-            rt.store.data_mut().net_sender = Some(Arc::clone(sender));
-        }
-        if let Some(bridge) = ctx.world_bridge() {
-            rt.store.data_mut().world_bridge = Some(Arc::clone(bridge));
-        }
+        rt.sync_context(ctx);
         rt.invoke_net_message(sender_id, channel_id, payload)
     }
 
@@ -1117,12 +1249,341 @@ impl ModPlugin for WasmPlugin {
             return Ok(PacketVerdict::Allow);
         };
         let mut rt = rt_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sender) = ctx.net_sender() {
-            rt.store.data_mut().net_sender = Some(Arc::clone(sender));
-        }
-        if let Some(bridge) = ctx.world_bridge() {
-            rt.store.data_mut().world_bridge = Some(Arc::clone(bridge));
-        }
+        rt.sync_context(ctx);
         rt.invoke_on_packet(dir, peer_id, opcode, packet_bin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::{StderrLogger, CAP_HUD, CAP_TELEMETRY, SIDE_CLIENT, SIDE_SERVER};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const RESULT_ADDR: i32 = 0;
+    const OUT_ADDR: i32 = 1024;
+    const PATH_ADDR: i32 = 4096;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "d2-mod-wasm-host-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn uleb(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn sleb(out: &mut Vec<u8>, mut v: i32) {
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            let done = (v == 0 && byte & 0x40 == 0) || (v == -1 && byte & 0x40 != 0);
+            if done {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn name(out: &mut Vec<u8>, s: &str) {
+        uleb(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+        out.push(id);
+        uleb(out, body.len() as u32);
+        out.extend_from_slice(body);
+    }
+
+    /// Body that calls hostcall `func` with `args` and stores its i32 result at `RESULT_ADDR`.
+    fn call_and_store(func: u32, args: &[i32]) -> Vec<u8> {
+        let mut code = vec![0x41];
+        sleb(&mut code, RESULT_ADDR);
+        for arg in args {
+            code.push(0x41);
+            sleb(&mut code, *arg);
+        }
+        code.push(0x10);
+        uleb(&mut code, func);
+        code.extend_from_slice(&[0x36, 0x02, 0x00]);
+        code
+    }
+
+    fn func_body(instrs: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x00];
+        body.extend_from_slice(instrs);
+        body.push(0x0B);
+        let mut out = Vec::new();
+        uleb(&mut out, body.len() as u32);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Builds a guest whose `d2r_mod_init` calls hostcall `func` (0 = `host_info`,
+    /// 1 = `read_mod_file`) with `args`; when `net_host_info` is set, `d2r_mod_on_net_message`
+    /// calls `host_info` into `OUT_ADDR` and stores the result at `RESULT_ADDR`.
+    fn build_guest(data: &[u8], func: u32, args: &[i32], net_host_info: bool) -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+
+        // Types: 0 = (i32,i32)->i32, 1 = (i32 x4)->i32, 2 = (i32)->i32, 3 = ()->().
+        section(
+            &mut wasm,
+            1,
+            &[
+                4, 0x60, 2, 0x7F, 0x7F, 1, 0x7F, 0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F, 0x60,
+                1, 0x7F, 1, 0x7F, 0x60, 0, 0,
+            ],
+        );
+
+        let mut imports = vec![2];
+        name(&mut imports, "d2r_host");
+        name(&mut imports, "host_info");
+        imports.extend_from_slice(&[0x00, 0]);
+        name(&mut imports, "d2r_host");
+        name(&mut imports, "read_mod_file");
+        imports.extend_from_slice(&[0x00, 1]);
+        section(&mut wasm, 2, &imports);
+
+        // Funcs: 2 = alloc, 3 = init, 4 = on_net_message.
+        section(&mut wasm, 3, &[3, 2, 3, 1]);
+        section(&mut wasm, 5, &[1, 0x00, 2]);
+
+        let mut exports = vec![4];
+        name(&mut exports, "memory");
+        exports.extend_from_slice(&[0x02, 0]);
+        name(&mut exports, "d2r_mod_alloc");
+        exports.extend_from_slice(&[0x00, 2]);
+        name(&mut exports, "d2r_mod_init");
+        exports.extend_from_slice(&[0x00, 3]);
+        name(&mut exports, "d2r_mod_on_net_message");
+        exports.extend_from_slice(&[0x00, 4]);
+        section(&mut wasm, 7, &exports);
+
+        let mut alloc = vec![0x41];
+        sleb(&mut alloc, 8192);
+        let net = if net_host_info {
+            let mut code = call_and_store(0, &[OUT_ADDR, HOST_INFO_LEN as i32]);
+            code.push(0x41);
+            sleb(&mut code, 0);
+            code
+        } else {
+            vec![0x41, 0x00]
+        };
+        let mut code = vec![3];
+        code.extend(func_body(&alloc));
+        code.extend(func_body(&call_and_store(func, args)));
+        code.extend(func_body(&net));
+        section(&mut wasm, 10, &code);
+
+        let mut seg = vec![1, 0x00, 0x41];
+        sleb(&mut seg, PATH_ADDR);
+        seg.push(0x0B);
+        uleb(&mut seg, data.len() as u32);
+        seg.extend_from_slice(data);
+        section(&mut wasm, 11, &seg);
+        wasm
+    }
+
+    fn context(mod_dir: Option<&Path>) -> ModContext {
+        ModContext::new(
+            PluginId::from("probe"),
+            Arc::new(HookRegistry::new()),
+            None,
+            Arc::new(StderrLogger),
+            mod_dir.map(Path::to_path_buf),
+        )
+    }
+
+    fn enable(wasm: Vec<u8>, caps: u32, ctx: &mut ModContext) -> WasmPlugin {
+        let mut metadata = PluginMetadata::new("probe", "Probe", "1.0.0");
+        metadata.capabilities = caps;
+        let mut plugin = WasmPlugin::from_bytes(metadata, wasm, WasmLimits::default());
+        plugin.on_enable(ctx).expect("guest enables");
+        plugin
+    }
+
+    fn memory(plugin: &WasmPlugin, addr: i32, len: usize) -> Vec<u8> {
+        let rt = plugin.runtime.as_ref().unwrap().lock().unwrap();
+        let mut buf = vec![0u8; len];
+        rt.memory.read(&rt.store, addr as usize, &mut buf).unwrap();
+        buf
+    }
+
+    fn result(plugin: &WasmPlugin) -> i32 {
+        i32::from_le_bytes(memory(plugin, RESULT_ADDR, 4).try_into().unwrap())
+    }
+
+    fn host_info(out_ptr: i32, out_cap: i32, ctx: &mut ModContext, caps: u32) -> (i32, Vec<u8>) {
+        let plugin = enable(build_guest(&[], 0, &[out_ptr, out_cap], false), caps, ctx);
+        let out = memory(&plugin, OUT_ADDR, 16);
+        (result(&plugin), out)
+    }
+
+    fn read_mod_file(mod_dir: Option<&Path>, path: &[u8], out_ptr: i32, out_cap: i32) -> (i32, Vec<u8>) {
+        let args = [PATH_ADDR, path.len() as i32, out_ptr, out_cap];
+        let mut ctx = context(mod_dir);
+        let plugin = enable(build_guest(path, 1, &args, false), 0, &mut ctx);
+        let out = memory(&plugin, OUT_ADDR, 64);
+        (result(&plugin), out)
+    }
+
+    fn mod_tree() -> TempDir {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+        std::fs::write(dir.0.join("sub/data.bin"), b"hello mod file").unwrap();
+        dir
+    }
+
+    #[test]
+    fn host_info_writes_exact_client_descriptor() {
+        let mut ctx = context(None).with_side(SIDE_CLIENT).with_frame(0x0102_0304_0506_0708);
+        let (ret, out) = host_info(OUT_ADDR, 14, &mut ctx, CAP_HUD | CAP_TELEMETRY);
+        assert_eq!(ret, 14);
+        let mut expected = vec![1, SIDE_CLIENT];
+        expected.extend_from_slice(&(CAP_HUD | CAP_TELEMETRY).to_le_bytes());
+        expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&out[..14], expected.as_slice());
+        assert_eq!(&out[14..], &[0, 0], "no bytes written past 14");
+    }
+
+    #[test]
+    fn host_info_reports_server_side() {
+        let mut ctx = context(None).with_side(SIDE_SERVER).with_frame(77);
+        let (ret, out) = host_info(OUT_ADDR, 32, &mut ctx, 0);
+        assert_eq!(ret, 14);
+        assert_eq!(&out[..2], &[1, SIDE_SERVER]);
+        assert_eq!(&out[2..6], &0u32.to_le_bytes());
+        assert_eq!(&out[6..14], &77u64.to_le_bytes());
+    }
+
+    #[test]
+    fn host_info_probe_and_error_codes() {
+        let mut ctx = context(None).with_frame(5);
+        let (ret, out) = host_info(OUT_ADDR, 0, &mut ctx, CAP_HUD);
+        assert_eq!((ret, out.iter().all(|b| *b == 0)), (14, true), "probe copies nothing");
+        assert_eq!(host_info(OUT_ADDR, 13, &mut ctx, 0).0, -2, "buffer too small");
+        assert_eq!(host_info(-1, 14, &mut ctx, 0).0, -2, "negative pointer");
+        assert_eq!(host_info(0x7FFF_0000, 14, &mut ctx, 0).0, -3, "out of bounds write");
+    }
+
+    #[test]
+    fn host_info_refreshes_side_and_frame_on_inbound_calls() {
+        let mut ctx = context(None).with_frame(1);
+        let mut plugin = enable(build_guest(&[], 0, &[OUT_ADDR, 14], true), CAP_HUD, &mut ctx);
+        ctx.set_side(SIDE_SERVER);
+        ctx.set_frame(99);
+        plugin.on_net_message(&mut ctx, 1, 1, b"x").unwrap();
+        assert_eq!(result(&plugin), 14);
+        let out = memory(&plugin, OUT_ADDR, 14);
+        assert_eq!(&out[..2], &[1, SIDE_SERVER]);
+        assert_eq!(&out[2..6], &CAP_HUD.to_le_bytes());
+        assert_eq!(&out[6..14], &99u64.to_le_bytes());
+    }
+
+    #[test]
+    fn read_mod_file_probes_and_reads_relative_file() {
+        let dir = mod_tree();
+        let (probe, out) = read_mod_file(Some(&dir.0), b"sub/data.bin", OUT_ADDR, 0);
+        assert_eq!(probe, 14);
+        assert!(out.iter().all(|b| *b == 0), "probe copies nothing");
+
+        let (read, out) = read_mod_file(Some(&dir.0), b"sub/data.bin", OUT_ADDR, 64);
+        assert_eq!(read, 14);
+        assert_eq!(&out[..14], b"hello mod file");
+
+        assert_eq!(read_mod_file(Some(&dir.0), b"sub/data.bin", OUT_ADDR, 13).0, -2);
+        assert_eq!(read_mod_file(Some(&dir.0), b"sub/data.bin", -1, 64).0, -2);
+        assert_eq!(read_mod_file(Some(&dir.0), b"sub/data.bin", 0x7FFF_0000, 64).0, -3);
+    }
+
+    #[test]
+    fn read_mod_file_rejects_unsafe_paths() {
+        let dir = mod_tree();
+        let outside = TempDir::new();
+        std::fs::write(outside.0.join("secret.txt"), b"secret").unwrap();
+        let absolute = outside.0.join("secret.txt").to_string_lossy().into_owned();
+        let sibling = format!("../{}/secret.txt", outside.0.file_name().unwrap().to_string_lossy());
+
+        let rejected: [&[u8]; 9] = [
+            absolute.as_bytes(),
+            sibling.as_bytes(),
+            b"../sub/data.bin",
+            b"sub/../sub/data.bin",
+            b"sub\\data.bin",
+            b"./sub/data.bin",
+            b"C:data.bin",
+            b"sub/data.bin\0",
+            b"",
+        ];
+        for path in rejected {
+            assert_eq!(
+                read_mod_file(Some(&dir.0), path, OUT_ADDR, 64).0,
+                -4,
+                "{:?}",
+                String::from_utf8_lossy(path)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_mod_file_rejects_symlink_escape() {
+        let dir = mod_tree();
+        let outside = TempDir::new();
+        std::fs::write(outside.0.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.0.join("secret.txt"), dir.0.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("linkdir")).unwrap();
+        assert_eq!(read_mod_file(Some(&dir.0), b"link.txt", OUT_ADDR, 64).0, -4);
+        assert_eq!(read_mod_file(Some(&dir.0), b"linkdir/secret.txt", OUT_ADDR, 64).0, -4);
+    }
+
+    #[test]
+    fn read_mod_file_reports_missing_and_unusable_inputs() {
+        let dir = mod_tree();
+        assert_eq!(read_mod_file(Some(&dir.0), b"sub/missing.bin", OUT_ADDR, 64).0, -1);
+        assert_eq!(read_mod_file(Some(&dir.0), b"sub", OUT_ADDR, 64).0, -1, "directory");
+        assert_eq!(read_mod_file(None, b"sub/data.bin", OUT_ADDR, 64).0, -1, "no mod dir");
+        assert_eq!(read_mod_file(Some(&dir.0), &[0xFF, 0xFE], OUT_ADDR, 64).0, -3, "bad UTF-8");
+        let long = vec![b'a'; MAX_MOD_PATH_BYTES + 1];
+        assert_eq!(read_mod_file(Some(&dir.0), &long, OUT_ADDR, 64).0, -3, "path too long");
+    }
+
+    #[test]
+    fn read_mod_file_enforces_16_mib_cap() {
+        let dir = TempDir::new();
+        let at_cap = std::fs::File::create(dir.0.join("at_cap.bin")).unwrap();
+        at_cap.set_len(MAX_MOD_FILE_BYTES).unwrap();
+        let over = std::fs::File::create(dir.0.join("over.bin")).unwrap();
+        over.set_len(MAX_MOD_FILE_BYTES + 1).unwrap();
+
+        assert_eq!(read_mod_file(Some(&dir.0), b"at_cap.bin", OUT_ADDR, 0).0, 16 * 1024 * 1024);
+        assert_eq!(read_mod_file(Some(&dir.0), b"over.bin", OUT_ADDR, 0).0, -5);
+        assert_eq!(read_mod_file(Some(&dir.0), b"over.bin", OUT_ADDR, 64).0, -5);
     }
 }
