@@ -11,6 +11,7 @@
 //!    [`ModPlugin`] with zero-serialization direct hook dispatch and full engine access.
 
 pub mod binary;
+pub mod confined_fs;
 pub mod data_patch;
 pub mod hooks;
 pub mod manager;

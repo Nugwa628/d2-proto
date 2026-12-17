@@ -67,6 +67,7 @@ pub struct ModManager {
     wasm_limits: WasmLimits,
     mods: BTreeMap<PluginId, ManagedMod>,
     active_order: Vec<PluginId>,
+    disabled_transitions: Vec<PluginId>,
 }
 
 impl ModManager {
@@ -89,6 +90,7 @@ impl ModManager {
             wasm_limits: WasmLimits::default(),
             mods: BTreeMap::new(),
             active_order: Vec::new(),
+            disabled_transitions: Vec::new(),
         }
     }
 
@@ -434,6 +436,7 @@ impl ModManager {
         }
         entry.active = false;
         self.active_order.retain(|x| x != &key);
+        self.disabled_transitions.push(key);
         let _ = self.hooks.deregister_plugin(id);
         self.recompute_packet_masks();
         let after = self.hooks.plugin_hook_count(id);
@@ -455,6 +458,12 @@ impl ModManager {
     /// Currently active mods in resolved load order.
     pub fn enabled_mods(&self) -> &[PluginId] {
         &self.active_order
+    }
+
+    /// Drains plugin IDs that transitioned from enabled to disabled since the last call
+    /// (including plugins disabled and re-enabled within a single mutable borrow).
+    pub fn take_disabled_transitions(&mut self) -> Vec<PluginId> {
+        std::mem::take(&mut self.disabled_transitions)
     }
 
     /// Returns metadata for a registered mod by ID.

@@ -551,6 +551,7 @@ fn write_out(caller: &mut Caller<'_, WasmHostState>, out_ptr: i32, out_cap: i32,
 /// Validates `rel` as a plain forward-slash relative path and opens it under `mod_dir` without
 /// following any symlink, returning the file and its length.
 fn open_mod_file(mod_dir: Option<&Path>, rel: &str) -> Result<(std::fs::File, u64), i32> {
+    use crate::confined_fs::{ConfinedOpenError, open_confined_file};
     let plain = !rel.is_empty()
         && !rel.contains(['\\', '\0', ':'])
         && Path::new(rel)
@@ -560,7 +561,12 @@ fn open_mod_file(mod_dir: Option<&Path>, rel: &str) -> Result<(std::fs::File, u6
         return Err(-4);
     }
     let root = mod_dir.ok_or(-1)?;
-    let file = open_confined(root, rel)?;
+    let file = open_confined_file(root, rel, false).map_err(|err| match err {
+        ConfinedOpenError::InvalidPath | ConfinedOpenError::SymlinkOrEscape => -4,
+        ConfinedOpenError::NotFound
+        | ConfinedOpenError::NotRegularFile
+        | ConfinedOpenError::Io => -1,
+    })?;
     let meta = file.metadata().map_err(|_| -1)?;
     if !meta.is_file() {
         return Err(-1);
@@ -569,156 +575,6 @@ fn open_mod_file(mod_dir: Option<&Path>, rel: &str) -> Result<(std::fs::File, u6
         return Err(-5);
     }
     Ok((file, meta.len()))
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
-))]
-compile_error!("wasm_host confined file opening needs per-OS open(2) flag values for this target");
-
-#[cfg(unix)]
-mod confined {
-    use std::ffi::{CString, c_char, c_int};
-    use std::fs::File;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::{Component, Path};
-
-    unsafe extern "C" {
-        fn openat(dirfd: RawFd, path: *const c_char, flags: c_int, ...) -> c_int;
-    }
-
-    const O_RDONLY: c_int = 0;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NONBLOCK: c_int = 0o4000;
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: c_int = 0x4;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
-    const O_DIRECTORY: c_int = 0o40000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    const O_DIRECTORY: c_int = 0o200000;
-    #[cfg(target_os = "macos")]
-    const O_DIRECTORY: c_int = 0x10_0000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
-    const O_NOFOLLOW: c_int = 0o100000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    const O_NOFOLLOW: c_int = 0o400000;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: c_int = 0x100;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_CLOEXEC: c_int = 0o2000000;
-    #[cfg(target_os = "macos")]
-    const O_CLOEXEC: c_int = 0x100_0000;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const ELOOP: i32 = 40;
-    #[cfg(target_os = "macos")]
-    const ELOOP: i32 = 62;
-    const ENOTDIR: i32 = 20;
-
-    fn openat_nofollow(dir: &OwnedFd, name: &[u8], flags: c_int) -> std::io::Result<OwnedFd> {
-        let name = CString::new(name)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        // SAFETY: `dir` is a live descriptor and `name` is a NUL-terminated string that outlives the call.
-        let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a new descriptor that nothing else owns.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
-
-    /// Opens `rel` (validated plain components) under `root` one `openat` step at a time, never
-    /// following a symlink; the leaf is opened nonblocking so special files cannot hang the host.
-    pub(super) fn open_confined(root: &Path, rel: &str) -> Result<File, i32> {
-        let root_fd: OwnedFd = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_DIRECTORY | O_NONBLOCK)
-            .open(root)
-            .map_err(|_| -1)?
-            .into();
-        let names: Vec<_> = Path::new(rel)
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(n) => Some(n.as_bytes()),
-                _ => None,
-            })
-            .collect();
-        let mut dir = root_fd;
-        for (i, name) in names.iter().enumerate() {
-            let leaf = i + 1 == names.len();
-            let flags = if leaf {
-                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-            } else {
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-            };
-            match openat_nofollow(&dir, name, flags) {
-                Ok(fd) if leaf => return Ok(File::from(fd)),
-                Ok(fd) => dir = fd,
-                Err(e) => return Err(classify(root, &names[..=i], leaf, e.raw_os_error())),
-            }
-        }
-        Err(-4)
-    }
-
-    // O_DIRECTORY|O_NOFOLLOW reports a symlink as ENOTDIR on Linux, so only the error path re-checks the name.
-    fn classify(root: &Path, prefix: &[&[u8]], leaf: bool, errno: Option<i32>) -> i32 {
-        match errno {
-            Some(ELOOP) => -4,
-            Some(ENOTDIR) if !leaf => {
-                let mut path = root.to_path_buf();
-                path.extend(prefix.iter().map(|n| std::ffi::OsStr::from_bytes(n)));
-                match std::fs::symlink_metadata(&path) {
-                    Ok(m) if m.file_type().is_symlink() => -4,
-                    _ => -1,
-                }
-            }
-            _ => -1,
-        }
-    }
-}
-
-#[cfg(unix)]
-use confined::open_confined;
-
-#[cfg(windows)]
-fn open_confined(root: &Path, rel: &str) -> Result<std::fs::File, i32> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-    let mut path = root.to_path_buf();
-    for component in Path::new(rel).components() {
-        path.push(component);
-        let meta = std::fs::symlink_metadata(&path).map_err(|_| -1)?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(-4);
-        }
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
-        .map_err(|_| -1)?;
-    let meta = file.metadata().map_err(|_| -1)?;
-    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(-4);
-    }
-    Ok(file)
 }
 
 fn build_engine() -> Engine {
