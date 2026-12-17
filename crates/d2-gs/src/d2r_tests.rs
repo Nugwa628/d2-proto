@@ -264,7 +264,8 @@ fn mod_handshake_accepts_valid_mods_and_rejects_missing_or_outdated() {
 
 #[test]
 fn wide_stats_capability_constants_extend_without_changing_the_native_masks() {
-    assert_eq!(CAP_WIDE_STATS, 1024);
+    assert_eq!(CAP_WIDE_STATS, 2048);
+    assert_eq!(CAP_WIDE_STATS & CAP_REALM_PROOF, 0);
     assert_eq!(ALL_CAPABILITIES, 927);
     assert_eq!(EXTENDED_CAPABILITIES, ALL_CAPABILITIES | CAP_WIDE_STATS);
     assert_eq!(EXTENDED_STASH_CAPABILITIES, STASH_CAPABILITIES | CAP_WIDE_STATS);
@@ -336,7 +337,7 @@ fn unknown_capability_bits_are_still_rejected_beside_wide_stats() {
         EXTENDED_CAPABILITIES | 0x20,
         STASH_CAPABILITIES | 0x20,
         EXTENDED_STASH_CAPABILITIES | 0x20,
-        EXTENDED_CAPABILITIES | (1 << 11),
+        EXTENDED_CAPABILITIES | (1 << 12),
         EXTENDED_STASH_CAPABILITIES | (1 << 31),
     ] {
         let p = Profile::new(95032, caps);
