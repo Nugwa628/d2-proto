@@ -18,6 +18,9 @@ use crate::hooks::{
     ShaderResolveWgsl, TableParseTsv,
 };
 use crate::net::OpcodeMask;
+pub use crate::plugin::{
+    CAP_DEBUG, CAP_HUD, CAP_INPUT, CAP_PANEL, CAP_TELEMETRY, CAP_WORLD_READ,
+};
 use crate::plugin::{LogLevel, ModContext, ModPlugin, PluginMetadata};
 use crate::tsv::TsvTable;
 use crate::{ModError, ModResult};
@@ -36,6 +39,18 @@ fn default_key_column() -> String {
 
 fn default_nth() -> usize {
     1
+}
+
+fn capability_bit(name: &str) -> Option<u32> {
+    Some(match name {
+        "hud" => CAP_HUD,
+        "panel" => CAP_PANEL,
+        "world_read" => CAP_WORLD_READ,
+        "input" => CAP_INPUT,
+        "debug" => CAP_DEBUG,
+        "telemetry" => CAP_TELEMETRY,
+        _ => return None,
+    })
 }
 
 /// Execution side targeted by a mod package.
@@ -97,6 +112,55 @@ impl ModConfig {
     }
 }
 
+/// One `[[credits]]` attribution entry in `mod.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// SPDX license identifier of the credited work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// One `[[keybinds]]` declaration: an action the host binds to a key for this mod.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindDecl {
+    pub id: String,
+    pub label: String,
+    /// Default key name; unbound when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+/// Format of a loot filter file shipped by a mod.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LootFilterFormat {
+    Advanced,
+    Bh,
+}
+
+/// One `[[loot_filters]]` declaration: a filter file relative to the mod directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LootFilterDecl {
+    pub format: LootFilterFormat,
+    pub path: String,
+}
+
+/// One `[[reference_panels]]` declaration: a static reference document shown in a host panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencePanelDecl {
+    pub id: String,
+    pub title: String,
+    /// File relative to the mod directory.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
 /// Declarative mod manifest loaded from `mods/<mod-id>/mod.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModManifest {
@@ -140,6 +204,12 @@ pub struct ModManifest {
     /// Optional relative path to a compiled Core WebAssembly module (`*.wasm`).
     #[serde(default)]
     pub wasm_module: Option<String>,
+    /// Client-side Wasm module; replaces `wasm_module` on the client and is never loaded by a server.
+    #[serde(default)]
+    pub wasm_client_module: Option<String>,
+    /// Server-side Wasm module; replaces `wasm_module` on the server and is never loaded by a client.
+    #[serde(default)]
+    pub wasm_server_module: Option<String>,
     /// Optional name of a compiled-in Rust [`ModPlugin`] registered in [`crate::BuiltinPluginRegistry`].
     #[serde(default)]
     pub builtin_plugin: Option<String>,
@@ -161,6 +231,24 @@ pub struct ModManifest {
     /// Free-form mod settings (`[config]`), interpreted by the mod's plugin or the host.
     #[serde(default, skip_serializing_if = "ModConfig::is_empty")]
     pub config: ModConfig,
+    /// SPDX license expression of the mod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<CreditEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybinds: Vec<KeybindDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot_filters: Vec<LootFilterDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_panels: Vec<ReferencePanelDecl>,
+    /// Requested host capabilities (`"hud"`, `"panel"`, `"world_read"`, `"input"`, `"debug"`, `"telemetry"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl ModManifest {
@@ -182,6 +270,11 @@ impl ModManifest {
         }
         for overlay in &manifest.asset_overlays {
             overlay.validated_paths()?;
+        }
+        for cap in &manifest.capabilities {
+            if capability_bit(cap).is_none() {
+                return Err(ModError::Manifest(format!("unknown capability {cap:?}")));
+            }
         }
         Ok(manifest)
     }
@@ -226,6 +319,7 @@ impl ModManifest {
             || !self.hooks.c2s_opcodes.is_empty()
             || !self.hooks.s2c_opcodes.is_empty()
             || self.wasm_module.is_some()
+            || self.wasm_server_module.is_some()
             || self.builtin_plugin.is_some()
         {
             return true;
@@ -233,6 +327,24 @@ impl ModManifest {
         self.raw_overrides
             .iter()
             .any(|r| is_server_raw_asset(&r.virtual_path))
+    }
+
+    /// Wasm module path for one side: the side-specific module when set, else `wasm_module`.
+    pub fn wasm_module_for_side(&self, server: bool) -> Option<&str> {
+        let side_specific = if server {
+            &self.wasm_server_module
+        } else {
+            &self.wasm_client_module
+        };
+        side_specific.as_deref().or(self.wasm_module.as_deref())
+    }
+
+    /// Bitmask of the declared `capabilities` (`CAP_*` constants); unknown names are ignored.
+    pub fn capabilities_mask(&self) -> u32 {
+        self.capabilities
+            .iter()
+            .filter_map(|c| capability_bit(c))
+            .fold(0, |mask, bit| mask | bit)
     }
 
     pub fn to_metadata(&self) -> PluginMetadata {
@@ -256,6 +368,7 @@ impl ModManifest {
                 .collect(),
             c2s_opcodes: OpcodeMask::from_opcodes(&self.hooks.c2s_opcodes),
             s2c_opcodes: OpcodeMask::from_opcodes(&self.hooks.s2c_opcodes),
+            capabilities: self.capabilities_mask(),
         }
     }
 }
@@ -1268,5 +1381,135 @@ mod tests {
         let text = toml::to_string(&m).unwrap();
         assert_eq!(ModManifest::parse_toml(&text).unwrap().config, m.config);
         assert!(!toml::to_string(&parse("").unwrap()).unwrap().contains("config"));
+    }
+
+    #[test]
+    fn extended_metadata_round_trips() {
+        let m = parse(
+            r#"
+            license = 'AGPL-3.0-or-later'
+            authors = ['A', 'B']
+            source_url = 'https://example.org/src'
+            wasm_client_module = 'client.wasm'
+            wasm_server_module = 'server.wasm'
+            capabilities = ['hud', 'input']
+            [[credits]]
+            name = 'Someone'
+            role = 'art'
+            license = 'CC-BY-4.0'
+            url = 'https://example.org'
+            [[credits]]
+            name = 'Other'
+            [[keybinds]]
+            id = 'toggle'
+            label = 'Toggle'
+            default = 'F5'
+            [[keybinds]]
+            id = 'unbound'
+            label = 'Unbound'
+            [[loot_filters]]
+            format = 'advanced'
+            path = 'filters/a.filter'
+            [[loot_filters]]
+            format = 'bh'
+            path = 'filters/b.cfg'
+            [[reference_panels]]
+            id = 'help'
+            title = 'Help'
+            file = 'docs/help.md'
+            key = 'F1'
+            [[reference_panels]]
+            id = 'notes'
+            title = 'Notes'
+            file = 'docs/notes.md'
+        "#,
+        )
+        .unwrap();
+        assert_eq!(m.license.as_deref(), Some("AGPL-3.0-or-later"));
+        assert_eq!(m.authors, ["A", "B"]);
+        assert_eq!(m.source_url.as_deref(), Some("https://example.org/src"));
+        assert_eq!(m.wasm_client_module.as_deref(), Some("client.wasm"));
+        assert_eq!(m.wasm_server_module.as_deref(), Some("server.wasm"));
+        assert_eq!(m.credits.len(), 2);
+        assert_eq!(m.credits[0].role.as_deref(), Some("art"));
+        assert_eq!(m.credits[0].license.as_deref(), Some("CC-BY-4.0"));
+        assert_eq!(m.credits[0].url.as_deref(), Some("https://example.org"));
+        assert_eq!(m.credits[1].role, None);
+        assert_eq!(m.keybinds[0].default.as_deref(), Some("F5"));
+        assert_eq!(m.keybinds[1].default, None);
+        assert_eq!(m.loot_filters[0].format, LootFilterFormat::Advanced);
+        assert_eq!(m.loot_filters[1].format, LootFilterFormat::Bh);
+        assert_eq!(m.reference_panels[0].key.as_deref(), Some("F1"));
+        assert_eq!(m.reference_panels[1].key, None);
+        let encoded = toml::to_string(&m).unwrap();
+        assert_eq!(ModManifest::parse_toml(&encoded).unwrap(), m);
+    }
+
+    #[test]
+    fn minimal_manifest_has_empty_extended_metadata() {
+        let m = parse("").unwrap();
+        assert_eq!(m.license, None);
+        assert!(m.authors.is_empty());
+        assert_eq!(m.source_url, None);
+        assert!(m.credits.is_empty());
+        assert_eq!(m.wasm_client_module, None);
+        assert_eq!(m.wasm_server_module, None);
+        assert!(m.keybinds.is_empty());
+        assert!(m.loot_filters.is_empty());
+        assert!(m.reference_panels.is_empty());
+        assert!(m.capabilities.is_empty());
+        assert_eq!(m.capabilities_mask(), 0);
+        assert_eq!(m.to_metadata().capabilities, 0);
+        let encoded = toml::to_string(&m).unwrap();
+        assert_eq!(ModManifest::parse_toml(&encoded).unwrap(), m);
+    }
+
+    #[test]
+    fn capabilities_mask_maps_each_name() {
+        for (name, bit) in [
+            ("hud", CAP_HUD),
+            ("panel", CAP_PANEL),
+            ("world_read", CAP_WORLD_READ),
+            ("input", CAP_INPUT),
+            ("debug", CAP_DEBUG),
+            ("telemetry", CAP_TELEMETRY),
+        ] {
+            let m = parse(&format!("capabilities = ['{name}']")).unwrap();
+            assert_eq!(m.capabilities_mask(), bit, "{name}");
+            assert_eq!(m.to_metadata().capabilities, bit, "{name}");
+        }
+        let all = [CAP_HUD, CAP_PANEL, CAP_WORLD_READ, CAP_INPUT, CAP_DEBUG, CAP_TELEMETRY];
+        assert_eq!(all.into_iter().fold(0, |a, b| a | b), 0b11_1111);
+        let m = parse("capabilities = ['hud', 'hud', 'telemetry']").unwrap();
+        assert_eq!(m.capabilities_mask(), CAP_HUD | CAP_TELEMETRY);
+        assert_eq!(m.to_metadata().capabilities, CAP_HUD | CAP_TELEMETRY);
+    }
+
+    #[test]
+    fn unknown_capability_is_rejected_by_parse_and_ignored_by_mask() {
+        assert!(parse("capabilities = ['hud', 'teleport']").is_err());
+        let mut m = parse("capabilities = ['hud']").unwrap();
+        m.capabilities.push("teleport".to_owned());
+        assert_eq!(m.capabilities_mask(), CAP_HUD);
+    }
+
+    #[test]
+    fn wasm_module_for_side_prefers_side_specific_module() {
+        let m = parse(
+            "wasm_module = 'base.wasm'\nwasm_client_module = 'c.wasm'\nwasm_server_module = 's.wasm'",
+        )
+        .unwrap();
+        assert_eq!(m.wasm_module_for_side(false), Some("c.wasm"));
+        assert_eq!(m.wasm_module_for_side(true), Some("s.wasm"));
+        let m = parse("wasm_module = 'base.wasm'").unwrap();
+        assert_eq!(m.wasm_module_for_side(false), Some("base.wasm"));
+        assert_eq!(m.wasm_module_for_side(true), Some("base.wasm"));
+        let m = parse("wasm_client_module = 'c.wasm'").unwrap();
+        assert_eq!(m.wasm_module_for_side(false), Some("c.wasm"));
+        assert_eq!(m.wasm_module_for_side(true), None);
+        assert!(!m.has_server_content());
+        let m = parse("wasm_server_module = 's.wasm'").unwrap();
+        assert_eq!(m.wasm_module_for_side(false), None);
+        assert!(m.has_server_content());
     }
 }

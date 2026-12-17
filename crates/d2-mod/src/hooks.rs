@@ -307,6 +307,55 @@ pub struct ShaderResolveWgslPayload {
     pub wgsl: String,
 }
 
+/// Per-frame HUD tick payload for `hud.tick`; guests answer with `mod:hud.*` service calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HudTickPayload {
+    pub frame_index: u64,
+    pub dt_seconds: f32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub area_id: u32,
+}
+
+/// Panel interaction payload for `ui.panel.event`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPanelEventPayload {
+    pub event: crate::ui_abi::PanelEvent,
+}
+
+/// Logical input action payload for `input.action`; a callback sets `consumed` to swallow it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputActionPayload {
+    pub action: String,
+    pub pressed: bool,
+    #[serde(default)]
+    pub consumed: bool,
+}
+
+/// Gamepad state payload for `input.pad`; `buttons` is a bitmask, axes are in `-1.0..=1.0`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InputPadPayload {
+    pub buttons: u32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    #[serde(default)]
+    pub consumed: bool,
+}
+
+/// Subtitle payload for `ui.subtitle`; a callback may rewrite `text` or set `suppress`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiSubtitlePayload {
+    pub text: String,
+    pub speaker: Option<String>,
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub suppress: bool,
+}
+
 define_hooks! {
     /// Inspect or replace raw bytes of any loaded game asset or config file by virtual path.
     pub struct AssetReadRaw => "asset.read_raw" : AssetReadRawPayload;
@@ -332,6 +381,16 @@ define_hooks! {
     pub struct LootEvaluate => "loot.evaluate" : LootEvaluatePayload;
     /// Supply or override WGSL source for named shader slots.
     pub struct ShaderResolveWgsl => "shader.resolve_wgsl" : ShaderResolveWgslPayload;
+    /// Fired once per frame so mods can refresh retained HUD layers.
+    pub struct HudTick => "hud.tick" : HudTickPayload;
+    /// Fired when the user interacts with a mod panel.
+    pub struct UiPanelEvent => "ui.panel.event" : UiPanelEventPayload;
+    /// Fired for each logical input action before the game handles it.
+    pub struct InputAction => "input.action" : InputActionPayload;
+    /// Fired with the polled gamepad state before the game handles it.
+    pub struct InputPad => "input.pad" : InputPadPayload;
+    /// Fired when a subtitle is about to be shown.
+    pub struct UiSubtitle => "ui.subtitle" : UiSubtitlePayload;
 }
 
 /// Complete catalog of built-in hook IDs exported by `d2-mod`.
@@ -850,5 +909,108 @@ impl HookRegistry {
             }
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod ui_hook_tests {
+    use super::*;
+    use crate::ui_abi::{PanelEvent, PanelEventKind};
+
+    fn json_rt<H: HookPoint>(payload: &H::Payload)
+    where
+        H::Payload: PartialEq + std::fmt::Debug,
+    {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let back: H::Payload = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(&back, payload, "{}", H::ID);
+    }
+
+    #[test]
+    fn ui_hooks_are_registered_builtins() {
+        for id in ["hud.tick", "ui.panel.event", "input.action", "input.pad", "ui.subtitle"] {
+            assert!(BUILTIN_HOOK_IDS.contains(&id), "{id}");
+            assert!(!is_custom_hook_id(id));
+        }
+        assert_eq!(HudTick::ID, "hud.tick");
+        assert_eq!(UiPanelEvent::ID, "ui.panel.event");
+        assert_eq!(InputAction::ID, "input.action");
+        assert_eq!(InputPad::ID, "input.pad");
+        assert_eq!(UiSubtitle::ID, "ui.subtitle");
+        let mut ids = BUILTIN_HOOK_IDS.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), BUILTIN_HOOK_IDS.len());
+    }
+
+    #[test]
+    fn ui_hook_payloads_roundtrip_json() {
+        json_rt::<HudTick>(&HudTickPayload {
+            frame_index: 42,
+            dt_seconds: 0.5,
+            screen_w: 1920,
+            screen_h: 1080,
+            area_id: 7,
+        });
+        json_rt::<UiPanelEvent>(&UiPanelEventPayload {
+            event: PanelEvent {
+                panel_id: "p".to_owned(),
+                kind: PanelEventKind::ListSelect { node_id: "l".to_owned(), index: 3 },
+            },
+        });
+        json_rt::<InputAction>(&InputActionPayload {
+            action: "toggle_map".to_owned(),
+            pressed: true,
+            consumed: false,
+        });
+        json_rt::<InputPad>(&InputPadPayload {
+            buttons: 0b1010,
+            left_x: -1.0,
+            left_y: 0.25,
+            right_x: 0.0,
+            right_y: 0.5,
+            left_trigger: 0.0,
+            right_trigger: 1.0,
+            consumed: true,
+        });
+        json_rt::<UiSubtitle>(&UiSubtitlePayload {
+            text: "Stay awhile".to_owned(),
+            speaker: Some("Deckard".to_owned()),
+            duration_ms: 2500,
+            suppress: false,
+        });
+        json_rt::<UiSubtitle>(&UiSubtitlePayload {
+            text: String::new(),
+            speaker: None,
+            duration_ms: 0,
+            suppress: true,
+        });
+    }
+
+    #[test]
+    fn consumed_and_suppress_default_to_false_when_omitted() {
+        let a: InputActionPayload =
+            serde_json::from_str(r#"{"action":"a","pressed":false}"#).unwrap();
+        assert!(!a.consumed);
+        let s: UiSubtitlePayload =
+            serde_json::from_str(r#"{"text":"t","speaker":null,"duration_ms":1}"#).unwrap();
+        assert!(!s.suppress);
+    }
+
+    #[test]
+    fn ui_hooks_dispatch_and_mutate_through_the_registry() {
+        let reg = HookRegistry::new();
+        reg.register::<InputAction, _>("t", Phase::Before, 0, |p| {
+            p.consumed = true;
+            HookFlow::Continue
+        });
+        let mut payload = InputActionPayload {
+            action: "x".to_owned(),
+            pressed: true,
+            consumed: false,
+        };
+        let report = reg.dispatch::<InputAction>(&mut payload);
+        assert_eq!(report.invoked, 1);
+        assert!(payload.consumed);
     }
 }

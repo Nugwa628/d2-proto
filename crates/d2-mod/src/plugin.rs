@@ -18,6 +18,24 @@ use crate::net::{
 };
 use crate::{ModError, ModResult};
 
+/// Capability bit: draw HUD overlays.
+pub const CAP_HUD: u32 = 1 << 0;
+/// Capability bit: open host panels.
+pub const CAP_PANEL: u32 = 1 << 1;
+/// Capability bit: read world state.
+pub const CAP_WORLD_READ: u32 = 1 << 2;
+/// Capability bit: receive input events.
+pub const CAP_INPUT: u32 = 1 << 3;
+/// Capability bit: use debug facilities.
+pub const CAP_DEBUG: u32 = 1 << 4;
+/// Capability bit: emit telemetry.
+pub const CAP_TELEMETRY: u32 = 1 << 5;
+
+/// [`ModContext::side`] value on the client.
+pub const SIDE_CLIENT: u8 = 0;
+/// [`ModContext::side`] value on the server.
+pub const SIDE_SERVER: u8 = 1;
+
 /// Severity level for mod log messages (also used by the Wasm `log` hostcall).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
@@ -87,6 +105,8 @@ pub struct PluginMetadata {
     pub c2s_opcodes: OpcodeMask,
     /// Declarative S2C opcodes subscribed in `mod.toml` (`[hooks] s2c_opcodes`).
     pub s2c_opcodes: OpcodeMask,
+    /// Requested host capabilities as a `CAP_*` bitmask (`mod.toml` `capabilities`).
+    pub capabilities: u32,
 }
 
 impl PluginMetadata {
@@ -104,6 +124,7 @@ impl PluginMetadata {
             conflicts: Vec::new(),
             c2s_opcodes: OpcodeMask::EMPTY,
             s2c_opcodes: OpcodeMask::EMPTY,
+            capabilities: 0,
         }
     }
 }
@@ -118,6 +139,8 @@ pub struct ModContext {
     world_bridge: Option<Arc<dyn ModWorldBridge>>,
     logger: Arc<dyn ModLogger>,
     mod_dir: Option<PathBuf>,
+    side: u8,
+    frame: u64,
 }
 
 impl ModContext {
@@ -136,6 +159,8 @@ impl ModContext {
             world_bridge: None,
             logger,
             mod_dir,
+            side: SIDE_CLIENT,
+            frame: 0,
         }
     }
 
@@ -147,6 +172,35 @@ impl ModContext {
     pub fn with_world_bridge(mut self, world_bridge: Option<Arc<dyn ModWorldBridge>>) -> Self {
         self.world_bridge = world_bridge;
         self
+    }
+
+    /// Sets the execution side ([`SIDE_CLIENT`] or [`SIDE_SERVER`]).
+    pub fn with_side(mut self, side: u8) -> Self {
+        self.side = side;
+        self
+    }
+
+    pub fn with_frame(mut self, frame: u64) -> Self {
+        self.frame = frame;
+        self
+    }
+
+    pub fn set_side(&mut self, side: u8) {
+        self.side = side;
+    }
+
+    pub fn set_frame(&mut self, frame: u64) {
+        self.frame = frame;
+    }
+
+    /// Execution side: [`SIDE_CLIENT`] (`0`) or [`SIDE_SERVER`] (`1`).
+    pub fn side(&self) -> u8 {
+        self.side
+    }
+
+    /// Host frame (client) or tick (server) counter at the time the context was built.
+    pub fn frame(&self) -> u64 {
+        self.frame
     }
 
     pub fn plugin_id(&self) -> &PluginId {
@@ -467,5 +521,41 @@ impl BuiltinPluginRegistry {
     /// Returns all registered built-in plugin names in sorted order.
     pub fn names(&self) -> Vec<&str> {
         self.factories.keys().map(String::as_str).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> ModContext {
+        ModContext::new(
+            PluginId::from("example"),
+            Arc::new(HookRegistry::new()),
+            None,
+            Arc::new(StderrLogger),
+            None,
+        )
+    }
+
+    #[test]
+    fn metadata_defaults_to_no_capabilities() {
+        assert_eq!(PluginMetadata::new("example", "Example", "1.0.0").capabilities, 0);
+    }
+
+    #[test]
+    fn context_defaults_to_client_frame_zero() {
+        let ctx = context();
+        assert_eq!(ctx.side(), SIDE_CLIENT);
+        assert_eq!(ctx.frame(), 0);
+    }
+
+    #[test]
+    fn context_side_and_frame_builders_and_setters() {
+        let mut ctx = context().with_side(SIDE_SERVER).with_frame(42);
+        assert_eq!((ctx.side(), ctx.frame()), (SIDE_SERVER, 42));
+        ctx.set_side(SIDE_CLIENT);
+        ctx.set_frame(7);
+        assert_eq!((ctx.side(), ctx.frame()), (SIDE_CLIENT, 7));
     }
 }

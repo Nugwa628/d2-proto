@@ -17,6 +17,7 @@ pub mod manager;
 pub mod net;
 pub mod plugin;
 pub mod tsv;
+pub mod ui_abi;
 #[cfg(feature = "wasm")]
 pub mod wasm_host;
 

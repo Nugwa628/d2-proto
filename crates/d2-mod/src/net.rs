@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ModError, ModResult};
 
+pub mod builtin_wire;
+
 /// Maximum payload bytes carried by a single `0xEC` ModMessage frame (16 KiB).
 pub const MAX_MOD_MESSAGE_PAYLOAD: usize = 16 * 1024;
 
@@ -468,6 +470,15 @@ pub struct UnitResists {
     pub poison: ResistValue,
 }
 
+/// One active state of a unit with its remaining lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateTimer {
+    /// `states.txt` row id.
+    pub state: u16,
+    /// Frames until the state expires; `0` = untimed.
+    pub remaining_frames: u32,
+}
+
 /// Authoritative server world query and corpse transport bridge exposed to mods on-demand.
 ///
 /// Every method after the corpse trio has a default that reports [`BridgeError::Unsupported`] (or
@@ -528,6 +539,11 @@ pub trait ModWorldBridge: Send + Sync {
     /// Active state ids (`states.txt` rows) of a unit (`unit_kind`: `0` player, `1` monster).
     fn unit_states(&self, unit_kind: u8, unit_id: u32) -> Result<Vec<u16>, BridgeError> {
         let _ = (unit_kind, unit_id);
+        Err(BridgeError::Unsupported)
+    }
+
+    /// Active states of a player (`unit_id`) with their remaining frames (`0` = untimed).
+    fn unit_state_timers(&self, _unit_id: u32) -> Result<Vec<StateTimer>, BridgeError> {
         Err(BridgeError::Unsupported)
     }
 
@@ -639,6 +655,15 @@ mod bridge_tests {
         assert_eq!(b.belt_slots(1), Err(BridgeError::Unsupported));
         assert_eq!(b.unit_states(0, 1), Err(BridgeError::Unsupported));
         assert_eq!(b.unit_resists(0, 1), Err(BridgeError::Unsupported));
+        assert_eq!(b.unit_state_timers(1), Err(BridgeError::Unsupported));
         assert_eq!(b.session_policy(), SessionPolicy::ServerManaged);
+    }
+
+    #[test]
+    fn state_timer_serializes_with_named_fields() {
+        let timer = StateTimer { state: 9, remaining_frames: 250 };
+        let json = serde_json::to_string(&timer).unwrap();
+        assert_eq!(json, r#"{"state":9,"remaining_frames":250}"#);
+        assert_eq!(serde_json::from_str::<StateTimer>(&json).unwrap(), timer);
     }
 }

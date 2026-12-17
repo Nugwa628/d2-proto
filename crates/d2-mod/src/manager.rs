@@ -13,7 +13,7 @@ use crate::hooks::{HookRegistry, PluginId};
 use crate::net::{ModNetSender, ModWorldBridge, OpcodeMask, PacketDirection, PacketVerdict};
 use crate::plugin::{
     AssetReader, BuiltinPluginRegistry, LogLevel, ModContext, ModLogger, ModPlugin, PluginMetadata,
-    StderrLogger,
+    StderrLogger, SIDE_CLIENT, SIDE_SERVER,
 };
 #[cfg(feature = "wasm")]
 use crate::wasm_host::{WasmLimits, WasmPlugin};
@@ -60,6 +60,7 @@ pub struct ModManager {
     world_bridge: Option<Arc<dyn ModWorldBridge>>,
     logger: Arc<dyn ModLogger>,
     server_mode: bool,
+    frame: u64,
     c2s_mask: OpcodeMask,
     s2c_mask: OpcodeMask,
     #[cfg(feature = "wasm")]
@@ -81,6 +82,7 @@ impl ModManager {
             world_bridge: None,
             logger: Arc::new(StderrLogger),
             server_mode: false,
+            frame: 0,
             c2s_mask: OpcodeMask::EMPTY,
             s2c_mask: OpcodeMask::EMPTY,
             #[cfg(feature = "wasm")]
@@ -132,6 +134,30 @@ impl ModManager {
     /// are cleanly skipped instead of failing startup.
     pub fn set_server_mode(&mut self, server_mode: bool) {
         self.server_mode = server_mode;
+    }
+
+    /// Sets the host frame (client) or tick (server) counter reported by [`ModContext::frame`].
+    pub fn set_frame(&mut self, frame: u64) {
+        self.frame = frame;
+    }
+
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    fn context_for(&self, id: &PluginId) -> ModContext {
+        let mod_dir = self.mods.get(id).and_then(|m| m.mod_dir.clone());
+        ModContext::new(
+            id.clone(),
+            Arc::clone(&self.hooks),
+            self.asset_reader.clone(),
+            Arc::clone(&self.logger),
+            mod_dir,
+        )
+        .with_net_sender(self.net_sender.clone())
+        .with_world_bridge(self.world_bridge.clone())
+        .with_side(if self.server_mode { SIDE_SERVER } else { SIDE_CLIENT })
+        .with_frame(self.frame)
     }
 
     pub fn set_logger(&mut self, logger: Arc<dyn ModLogger>) {
@@ -190,7 +216,7 @@ impl ModManager {
             && !self.builtins.contains(builtin_name)
             && manifest.side != crate::data_patch::ModSide::Server
             && manifest.data_patches.tables.is_empty()
-            && manifest.wasm_module.is_none()
+            && manifest.wasm_module_for_side(true).is_none()
         {
             let has_server_raw = manifest.raw_overrides.iter().any(|r| {
                 let lower = r.virtual_path.replace('\\', "/").to_ascii_lowercase();
@@ -214,6 +240,7 @@ impl ModManager {
         manifest: ModManifest,
         mod_dir: Option<PathBuf>,
     ) -> ModResult<PluginId> {
+        validate_manifest_paths(&manifest)?;
         let metadata = manifest.to_metadata();
         let id = metadata.id.clone();
         if self.mods.contains_key(&id) {
@@ -230,10 +257,10 @@ impl ModManager {
             )));
         }
 
-        if let Some(wasm_rel) = &manifest.wasm_module {
+        if let Some(wasm_rel) = manifest.wasm_module_for_side(self.server_mode) {
             #[cfg(feature = "wasm")]
             {
-                let wasm_path = resolve_rel_path(mod_dir.as_deref(), wasm_rel)?;
+                let wasm_path = resolve_rel_path(mod_dir.as_deref(), wasm_rel, "wasm module")?;
                 let plugin = WasmPlugin::from_file(metadata.clone(), &wasm_path, self.wasm_limits)?;
                 layers.push(Box::new(plugin));
             }
@@ -252,6 +279,15 @@ impl ModManager {
                     id.as_str(),
                     LogLevel::Info,
                     &format!("ignoring client-side builtin_plugin '{builtin_name}' on server"),
+                );
+            } else if !self.server_mode
+                && !self.builtins.contains(builtin_name)
+                && !manifest.is_client_only()
+            {
+                self.logger.log(
+                    id.as_str(),
+                    LogLevel::Info,
+                    &format!("server builtin {builtin_name}"),
                 );
             } else {
                 let plugin = self.builtins.create(builtin_name)?;
@@ -377,6 +413,7 @@ impl ModManager {
     /// registered by `id` are removed from [`HookRegistry`]. Returns the count of removed hooks.
     pub fn disable_mod(&mut self, id: &str) -> ModResult<usize> {
         let key = PluginId::from(id);
+        let mut ctx = self.context_for(&key);
         let Some(entry) = self.mods.get_mut(&key) else {
             return Err(ModError::UnknownMod(id.to_owned()));
         };
@@ -386,15 +423,6 @@ impl ModManager {
         }
 
         let before = self.hooks.plugin_hook_count(id);
-        let mut ctx = ModContext::new(
-            key.clone(),
-            Arc::clone(&self.hooks),
-            self.asset_reader.clone(),
-            Arc::clone(&self.logger),
-            entry.mod_dir.clone(),
-        )
-        .with_net_sender(self.net_sender.clone())
-        .with_world_bridge(self.world_bridge.clone());
         for layer in entry.layers.iter_mut().rev() {
             if let Err(err) = layer.on_disable(&mut ctx) {
                 self.logger.log(
@@ -452,21 +480,13 @@ impl ModManager {
         payload: &[u8],
     ) -> ModResult<bool> {
         let key = PluginId::from(mod_id);
+        let mut ctx = self.context_for(&key);
         let Some(entry) = self.mods.get_mut(&key) else {
             return Ok(false);
         };
         if !entry.active {
             return Ok(false);
         }
-        let mut ctx = ModContext::new(
-            key,
-            Arc::clone(&self.hooks),
-            self.asset_reader.clone(),
-            Arc::clone(&self.logger),
-            entry.mod_dir.clone(),
-        )
-        .with_net_sender(self.net_sender.clone())
-        .with_world_bridge(self.world_bridge.clone());
         for layer in &mut entry.layers {
             layer.on_net_message(&mut ctx, sender_id, channel_id, payload)?;
         }
@@ -496,6 +516,7 @@ impl ModManager {
         let mut modified = false;
         let order = self.active_order.clone();
         for id in order {
+            let mut ctx = self.context_for(&id);
             let Some(entry) = self.mods.get_mut(&id) else {
                 continue;
             };
@@ -506,15 +527,6 @@ impl ModManager {
                 PacketDirection::C2S => entry.metadata.c2s_opcodes,
                 PacketDirection::S2C => entry.metadata.s2c_opcodes,
             };
-            let mut ctx = ModContext::new(
-                id.clone(),
-                Arc::clone(&self.hooks),
-                self.asset_reader.clone(),
-                Arc::clone(&self.logger),
-                entry.mod_dir.clone(),
-            )
-            .with_net_sender(self.net_sender.clone())
-            .with_world_bridge(self.world_bridge.clone());
             for layer in &mut entry.layers {
                 let layer_mask = match dir {
                     PacketDirection::C2S => layer.subscribed_c2s_opcodes(),
@@ -579,19 +591,11 @@ impl ModManager {
     }
 
     fn activate_single(&mut self, key: &PluginId) -> ModResult<()> {
+        let mut ctx = self.context_for(key);
         let entry = self
             .mods
             .get_mut(key)
             .ok_or_else(|| ModError::UnknownMod(key.as_str().to_owned()))?;
-        let mut ctx = ModContext::new(
-            key.clone(),
-            Arc::clone(&self.hooks),
-            self.asset_reader.clone(),
-            Arc::clone(&self.logger),
-            entry.mod_dir.clone(),
-        )
-        .with_net_sender(self.net_sender.clone())
-        .with_world_bridge(self.world_bridge.clone());
         for layer in &mut entry.layers {
             if let Err(err) = layer.on_enable(&mut ctx) {
                 self.hooks.deregister_plugin(key.as_str());
@@ -677,8 +681,29 @@ impl ModManager {
     }
 }
 
-#[cfg(feature = "wasm")]
-fn resolve_rel_path(mod_dir: Option<&Path>, rel: &str) -> ModResult<PathBuf> {
+fn validate_manifest_paths(manifest: &ModManifest) -> ModResult<()> {
+    let mod_paths = [
+        ("wasm_module", manifest.wasm_module.as_deref()),
+        ("wasm_client_module", manifest.wasm_client_module.as_deref()),
+        ("wasm_server_module", manifest.wasm_server_module.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(field, path)| path.map(|p| (field, p)));
+    let filters = manifest
+        .loot_filters
+        .iter()
+        .map(|f| ("loot_filters path", f.path.as_str()));
+    let panels = manifest
+        .reference_panels
+        .iter()
+        .map(|p| ("reference_panels file", p.file.as_str()));
+    for (field, rel) in mod_paths.chain(filters).chain(panels) {
+        resolve_rel_path(None, rel, field)?;
+    }
+    Ok(())
+}
+
+fn resolve_rel_path(mod_dir: Option<&Path>, rel: &str, field: &str) -> ModResult<PathBuf> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel_path
@@ -686,11 +711,205 @@ fn resolve_rel_path(mod_dir: Option<&Path>, rel: &str) -> ModResult<PathBuf> {
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(ModError::Manifest(format!(
-            "wasm_module path '{rel}' must be relative and stay inside the mod directory"
+            "{field} path '{rel}' must be relative and stay inside the mod directory"
         )));
     }
     Ok(match mod_dir {
         Some(dir) => dir.join(rel_path),
         None => rel_path.to_path_buf(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::plugin::{CAP_HUD, CAP_PANEL};
+
+    type Seen = Arc<Mutex<Vec<(&'static str, u8, u64)>>>;
+
+    #[derive(Default)]
+    struct Probe {
+        seen: Seen,
+    }
+
+    impl ModPlugin for Probe {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata::new("probe", "Probe", "1.0.0")
+        }
+
+        fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+            self.seen.lock().unwrap().push(("enable", ctx.side(), ctx.frame()));
+            Ok(())
+        }
+
+        fn on_disable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+            self.seen.lock().unwrap().push(("disable", ctx.side(), ctx.frame()));
+            Ok(())
+        }
+
+        fn on_net_message(
+            &mut self,
+            ctx: &mut ModContext,
+            _sender_id: u32,
+            _channel_id: u16,
+            _payload: &[u8],
+        ) -> ModResult<()> {
+            self.seen.lock().unwrap().push(("net", ctx.side(), ctx.frame()));
+            Ok(())
+        }
+    }
+
+    fn manager(server: bool) -> ModManager {
+        let mut m = ModManager::new(Arc::new(HookRegistry::new()));
+        m.set_server_mode(server);
+        m
+    }
+
+    fn manifest(extra: &str) -> ModManifest {
+        ModManifest::parse_toml(&format!("id = 'example'\nname = 'Example'\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn context_side_and_frame_follow_manager() {
+        for (server, side) in [(false, SIDE_CLIENT), (true, SIDE_SERVER)] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut m = manager(server);
+            m.register_plugin(Box::new(Probe { seen: Arc::clone(&seen) })).unwrap();
+            assert_eq!(m.frame(), 0);
+            m.enable_all().unwrap();
+            m.set_frame(99);
+            assert_eq!(m.frame(), 99);
+            assert!(m.dispatch_net_message("probe", 1, 1, &[]).unwrap());
+            m.disable_mod("probe").unwrap();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [("enable", side, 0), ("net", side, 99), ("disable", side, 99)]
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_capabilities_reach_registered_metadata() {
+        let mut m = manager(false);
+        m.register_manifest(manifest("capabilities = ['hud', 'panel']"), None).unwrap();
+        assert_eq!(m.metadata_for("example").unwrap().capabilities, CAP_HUD | CAP_PANEL);
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn side_specific_wasm_module_selection() {
+        const BOTH: &str = "wasm_module = 'base.wasm'\nwasm_client_module = 'client.wasm'\nwasm_server_module = 'server.wasm'";
+        let dir = std::env::temp_dir().join(format!("d2-mod-manager-wasm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = |files: &[&str]| {
+            for f in ["base.wasm", "client.wasm", "server.wasm"] {
+                let path = dir.join(f);
+                let _ = std::fs::remove_file(&path);
+                if files.contains(&f) {
+                    std::fs::write(path, b"stub").unwrap();
+                }
+            }
+        };
+        let register = |server: bool, extra: &str| {
+            manager(server).register_manifest(manifest(extra), Some(dir.clone()))
+        };
+
+        // Only the loading side's own module exists, so reading any other module would fail.
+        present(&["server.wasm"]);
+        assert!(register(true, BOTH).is_ok());
+        assert!(register(false, BOTH).is_err());
+        present(&["client.wasm"]);
+        assert!(register(false, BOTH).is_ok());
+        assert!(register(true, BOTH).is_err());
+
+        // Falls back to `wasm_module` when the side-specific module is unset.
+        present(&["base.wasm"]);
+        assert!(register(true, "wasm_module = 'base.wasm'\nwasm_client_module = 'client.wasm'").is_ok());
+        assert!(register(false, "wasm_module = 'base.wasm'\nwasm_server_module = 'server.wasm'").is_ok());
+
+        // A side with no applicable module loads nothing and never touches the other side's file.
+        present(&[]);
+        assert!(register(true, "wasm_client_module = 'client.wasm'").is_ok());
+        assert!(register(false, "wasm_server_module = 'server.wasm'").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_tolerates_unknown_server_builtin() {
+        for side in ["server", "both"] {
+            let mut m = manager(false);
+            let id = m
+                .register_manifest(
+                    manifest(&format!("side = '{side}'\nbuiltin_plugin = 'srv-only'")),
+                    None,
+                )
+                .unwrap();
+            m.enable_all().unwrap();
+            assert!(m.is_enabled(id.as_str()), "{side}");
+            assert_eq!(m.statuses().len(), 1);
+        }
+    }
+
+    #[test]
+    fn client_still_rejects_unknown_client_builtin() {
+        let mut m = manager(false);
+        let err = m
+            .register_manifest(manifest("side = 'client'\nbuiltin_plugin = 'missing'"), None)
+            .unwrap_err();
+        assert!(matches!(err, ModError::UnknownBuiltinPlugin(_)));
+    }
+
+    #[test]
+    fn client_logs_unknown_server_builtin_at_info() {
+        struct Capture(Mutex<Vec<(LogLevel, String)>>);
+        impl ModLogger for Capture {
+            fn log(&self, _plugin_id: &str, level: LogLevel, message: &str) {
+                self.0.lock().unwrap().push((level, message.to_owned()));
+            }
+        }
+        let log = Arc::new(Capture(Mutex::new(Vec::new())));
+        let mut m = manager(false);
+        m.set_logger(log.clone());
+        m.register_manifest(manifest("side = 'server'\nbuiltin_plugin = 'srv-only'"), None)
+            .unwrap();
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            [(LogLevel::Info, "server builtin srv-only".to_owned())]
+        );
+    }
+
+    #[test]
+    fn registered_builtin_still_loads_on_client() {
+        let mut m = manager(false);
+        m.builtins_mut().register("probe", || Box::new(Probe::default()));
+        let id = m
+            .register_manifest(manifest("side = 'both'\nbuiltin_plugin = 'probe'"), None)
+            .unwrap();
+        m.enable_all().unwrap();
+        assert!(m.is_enabled(id.as_str()));
+    }
+
+    #[test]
+    fn bad_relative_paths_are_rejected() {
+        for bad in ["../escape.wasm", "/abs/path.wasm"] {
+            for extra in [
+                format!("wasm_module = '{bad}'"),
+                format!("wasm_client_module = '{bad}'"),
+                format!("wasm_server_module = '{bad}'"),
+                format!("[[loot_filters]]\nformat = 'bh'\npath = '{bad}'"),
+                format!("[[reference_panels]]\nid = 'p'\ntitle = 'P'\nfile = '{bad}'"),
+            ] {
+                for server in [false, true] {
+                    let err = manager(server).register_manifest(manifest(&extra), None).unwrap_err();
+                    assert!(matches!(err, ModError::Manifest(_)), "{extra}: {err}");
+                }
+            }
+        }
+        let ok = "[[loot_filters]]\nformat = 'advanced'\npath = 'filters/a.filter'\n\
+                  [[reference_panels]]\nid = 'p'\ntitle = 'P'\nfile = 'docs/p.md'";
+        assert!(manager(false).register_manifest(manifest(ok), None).is_ok());
+    }
 }
