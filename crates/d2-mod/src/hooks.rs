@@ -420,6 +420,38 @@ pub fn is_custom_hook_id(hook_id: &str) -> bool {
     valid_part(namespace) && event.split('.').all(valid_part)
 }
 
+std::thread_local! {
+    static DISPATCH_CALLER_STACK: std::cell::RefCell<Vec<PluginId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII guard pushing the authenticated caller plugin id for the current thread's hook dispatch.
+pub struct DispatchCallerGuard {
+    _private: (),
+}
+
+impl Drop for DispatchCallerGuard {
+    fn drop(&mut self) {
+        DISPATCH_CALLER_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Enters an authenticated hook-dispatch caller scope on the current thread (nestable, RAII).
+pub fn enter_dispatch_caller(plugin_id: impl Into<PluginId>) -> DispatchCallerGuard {
+    let id = plugin_id.into();
+    DISPATCH_CALLER_STACK.with(|stack| {
+        stack.borrow_mut().push(id);
+    });
+    DispatchCallerGuard { _private: () }
+}
+
+/// Returns the innermost authenticated caller plugin id for the current thread's hook dispatch.
+pub fn current_dispatch_caller() -> Option<PluginId> {
+    DISPATCH_CALLER_STACK.with(|stack| stack.borrow().last().cloned())
+}
+
 // ---------------------------------------------------------------------------
 // Unified HookRegistry implementation
 // ---------------------------------------------------------------------------
@@ -1022,5 +1054,20 @@ mod ui_hook_tests {
         let report = reg.dispatch::<InputAction>(&mut payload);
         assert_eq!(report.invoked, 1);
         assert!(payload.consumed);
+    }
+
+    #[test]
+    fn dispatch_caller_scope_nests_and_restores_on_drop() {
+        assert_eq!(current_dispatch_caller(), None);
+        {
+            let _outer = enter_dispatch_caller("plugin.a");
+            assert_eq!(current_dispatch_caller(), Some(PluginId::from("plugin.a")));
+            {
+                let _inner = enter_dispatch_caller("plugin.b");
+                assert_eq!(current_dispatch_caller(), Some(PluginId::from("plugin.b")));
+            }
+            assert_eq!(current_dispatch_caller(), Some(PluginId::from("plugin.a")));
+        }
+        assert_eq!(current_dispatch_caller(), None);
     }
 }

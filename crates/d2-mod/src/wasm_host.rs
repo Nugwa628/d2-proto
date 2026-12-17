@@ -876,6 +876,8 @@ impl ModPlugin for WasmPlugin {
                     let Some(_depth_guard) = DispatchDepthGuard::enter() else {
                         return -5;
                     };
+                    let _caller_guard =
+                        crate::hooks::enter_dispatch_caller(caller.data().plugin_id.clone());
                     let hooks = Arc::clone(&caller.data().hooks);
                     hooks.dispatch_serialized(&hook_name, &mut payload_bytes);
                     let Ok(len_i32) = i32::try_from(payload_bytes.len()) else {
