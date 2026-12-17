@@ -99,6 +99,19 @@ pub fn sections(bytes: &[u8]) -> io::Result<[&[u8]; SECTION_COUNT]> {
     sections_fixed(bytes, false)
 }
 
+/// Return the exact file slices used by the native extended transfer.
+pub fn sections_extended(bytes: &[u8]) -> io::Result<[&[u8]; SECTION_COUNT]> {
+    sections_fixed(bytes, true)
+}
+
+/// Return the exact file slices for either a vanilla or extended native transfer
+/// (never mixing both), along with whether the stash uses the extended profile.
+pub fn sections_any(bytes: &[u8]) -> io::Result<([&[u8]; SECTION_COUNT], bool)> {
+    let h = Header::read(&mut Reader::new(bytes), &Params {}).map_err(invalid)?;
+    let extended = h.version == EXTENDED_STASH_VERSION;
+    Ok((sections_fixed(bytes, extended)?, extended))
+}
+
 fn sections_fixed(mut bytes: &[u8], extended: bool) -> io::Result<[&[u8]; SECTION_COUNT]> {
     let mut files = [&[][..]; SECTION_COUNT];
     let mut counts = [0; 3];
@@ -292,6 +305,10 @@ impl Stash {
 
     pub fn empty_bytes() -> Vec<u8> {
         Self::empty().write(None).expect("fixed empty stash has no item records")
+    }
+
+    pub fn empty_extended_bytes() -> Vec<u8> {
+        Self::empty_extended().write(None).expect("fixed empty extended stash has no item records")
     }
 
     /// The complete Chronicle section, including its header and any writer padding.

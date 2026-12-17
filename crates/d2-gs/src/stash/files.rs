@@ -2,7 +2,7 @@ use super::{CHECKPOINT, CHUNK, CONTROL, Control, decode_control, invalid, io, wi
 use crate::layout::d2r_stash_chunk::{D2rStashChunk as Chunk, Header};
 use crate::open_game::D2R_UPLOAD_LIMIT;
 use d2_save::save_header::{MAGIC, checksum};
-use d2_save::stash::{SECTION_COUNT, Stash, sections};
+use d2_save::stash::{SECTION_COUNT, Stash, sections, sections_any, sections_extended};
 
 /// A full replacement, never a partial file. Realm clients receive an empty
 /// character field and must keep both images off local persistent storage.
@@ -22,22 +22,29 @@ pub enum Update {
     Rewards { owner_id: u32, enabled: u8 },
 }
 
-fn check_character(bytes: &[u8]) -> io::Result<()> {
+fn check_character(bytes: &[u8]) -> io::Result<bool> {
     if bytes.len() < 0xf9 || bytes.len() >= D2R_UPLOAD_LIMIT as usize || bytes[..4] != MAGIC
-        || bytes[4..8] != 105u32.to_le_bytes() || bytes[0xf8] != 3
+        || bytes[0xf8] != 3
         || bytes[8..12] != (bytes.len() as u32).to_le_bytes()
         || bytes[12..16] != checksum(bytes).to_le_bytes()
     {
         return Err(invalid("invalid native paired character header, length or checksum"));
     }
-    Ok(())
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    match version {
+        105 => Ok(false),
+        d2_save::d2r::EXTENDED_VERSION => Ok(true),
+        _ => Err(invalid("invalid native paired character header, length or checksum")),
+    }
 }
 
 fn file_frames(character: &[u8], stash: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-    if !character.is_empty() {
-        check_character(character)?;
-    }
-    let parts = sections(stash)?;
+    let parts = if !character.is_empty() {
+        let extended = check_character(character)?;
+        if extended { sections_extended(stash)? } else { sections(stash)? }
+    } else {
+        sections_any(stash)?.0
+    };
     let mut frames = Vec::new();
     for file in std::iter::once(character).chain(parts) {
         for (i, data) in file.chunks(255).enumerate() {
@@ -57,8 +64,10 @@ pub fn upload_frames(character: &[u8], stash: &[u8], generation: u64) -> io::Res
     if character.is_empty() || generation != 0 {
         return Err(invalid("expected an initial paired upload"));
     }
+    let extended = check_character(character)?;
     if stash.is_empty() {
-        file_frames(character, &Stash::empty_bytes())
+        let empty = if extended { Stash::empty_extended_bytes() } else { Stash::empty_bytes() };
+        file_frames(character, &empty)
     } else {
         file_frames(character, stash)
     }
@@ -116,10 +125,12 @@ impl Stream {
             if start || self.files != char_files + SECTION_COUNT {
                 return Err(invalid("premature or invalid save terminator"));
             }
-            if !realm {
-                check_character(&self.character)?;
-            }
-            let slices = sections(&self.stash)?;
+            let slices = if !realm {
+                let extended = check_character(&self.character)?;
+                if extended { sections_extended(&self.stash)? } else { sections(&self.stash)? }
+            } else {
+                sections_any(&self.stash)?.0
+            };
             if self.lengths != slices.map(<[u8]>::len) {
                 return Err(invalid("stash boundaries disagree with file lengths"));
             }

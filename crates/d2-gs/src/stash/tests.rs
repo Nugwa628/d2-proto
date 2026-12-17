@@ -74,6 +74,32 @@ fn file_chunks_use_exact_newfile_and_end_markers_including_multiples() {
 }
 
 #[test]
+fn extended_paired_upload_initializes_extended_stash_and_rejects_mismatched_pairs() {
+    let mut ext = vec![0x43; 1114];
+    ext[..4].copy_from_slice(&save_header::MAGIC);
+    ext[4..8].copy_from_slice(&d2_save::d2r::EXTENDED_VERSION.to_le_bytes());
+    ext[8..12].copy_from_slice(&(1114u32).to_le_bytes());
+    ext[0xf8] = 3;
+    let check = save_header::checksum(&ext);
+    ext[12..16].copy_from_slice(&check.to_le_bytes());
+
+    // Empty local stash initializes an extended stash and round-trips through Upload.
+    let frames = upload_frames(&ext, &[], 0).unwrap();
+    let mut upload = Upload::default();
+    let mut loaded = None;
+    for f in &frames {
+        loaded = upload.push(f).unwrap();
+    }
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.character, ext);
+    assert_eq!(loaded.stash, Stash::empty_extended_bytes());
+
+    // Cross-profile pairs are rejected.
+    assert!(upload_frames(&ext, &Stash::empty_bytes(), 0).is_err());
+    assert!(upload_frames(&character(1114), &Stash::empty_extended_bytes(), 0).is_err());
+}
+
+#[test]
 fn corrupt_or_partial_upload_cannot_restart_or_complete() {
     let mut s = pair(1);
     let ok = upload_frames(&s.character, &s.stash, 0).unwrap();
