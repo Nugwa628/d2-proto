@@ -68,6 +68,7 @@ pub struct ModManager {
     mods: BTreeMap<PluginId, ManagedMod>,
     active_order: Vec<PluginId>,
     disabled_transitions: Vec<PluginId>,
+    on_plugin_disabled: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl ModManager {
@@ -91,6 +92,7 @@ impl ModManager {
             mods: BTreeMap::new(),
             active_order: Vec::new(),
             disabled_transitions: Vec::new(),
+            on_plugin_disabled: None,
         }
     }
 
@@ -160,6 +162,12 @@ impl ModManager {
         .with_world_bridge(self.world_bridge.clone())
         .with_side(if self.server_mode { SIDE_SERVER } else { SIDE_CLIENT })
         .with_frame(self.frame)
+    }
+
+    /// Registers a host teardown callback invoked synchronously inside [`Self::disable_mod`]
+    /// right after the plugin's hooks are deregistered and before any subsequent re-enable runs.
+    pub fn set_on_plugin_disabled(&mut self, callback: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.on_plugin_disabled = Some(callback);
     }
 
     pub fn set_logger(&mut self, logger: Arc<dyn ModLogger>) {
@@ -439,6 +447,9 @@ impl ModManager {
         self.disabled_transitions.push(key);
         let _ = self.hooks.deregister_plugin(id);
         self.recompute_packet_masks();
+        if let Some(cb) = &self.on_plugin_disabled {
+            cb(id);
+        }
         let after = self.hooks.plugin_hook_count(id);
         Ok(before.saturating_sub(after))
     }
