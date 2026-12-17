@@ -326,6 +326,8 @@ pub struct UiPanelEventPayload {
 /// Logical input action payload for `input.action`; a callback sets `consumed` to swallow it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputActionPayload {
+    #[serde(default)]
+    pub mod_id: Option<String>,
     pub action: String,
     pub pressed: bool,
     #[serde(default)]
@@ -349,6 +351,8 @@ pub struct InputPadPayload {
 /// Subtitle payload for `ui.subtitle`; a callback may rewrite `text` or set `suppress`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSubtitlePayload {
+    #[serde(default)]
+    pub voice_key: Option<String>,
     pub text: String,
     pub speaker: Option<String>,
     pub duration_ms: u32,
@@ -959,6 +963,7 @@ mod ui_hook_tests {
             },
         });
         json_rt::<InputAction>(&InputActionPayload {
+            mod_id: Some("sample.mod".to_owned()),
             action: "toggle_map".to_owned(),
             pressed: true,
             consumed: false,
@@ -974,12 +979,14 @@ mod ui_hook_tests {
             consumed: true,
         });
         json_rt::<UiSubtitle>(&UiSubtitlePayload {
+            voice_key: Some("cain_intro".to_owned()),
             text: "Stay awhile".to_owned(),
             speaker: Some("Deckard".to_owned()),
             duration_ms: 2500,
             suppress: false,
         });
         json_rt::<UiSubtitle>(&UiSubtitlePayload {
+            voice_key: None,
             text: String::new(),
             speaker: None,
             duration_ms: 0,
@@ -992,9 +999,11 @@ mod ui_hook_tests {
         let a: InputActionPayload =
             serde_json::from_str(r#"{"action":"a","pressed":false}"#).unwrap();
         assert!(!a.consumed);
+        assert_eq!(a.mod_id, None);
         let s: UiSubtitlePayload =
             serde_json::from_str(r#"{"text":"t","speaker":null,"duration_ms":1}"#).unwrap();
         assert!(!s.suppress);
+        assert_eq!(s.voice_key, None);
     }
 
     #[test]
@@ -1005,6 +1014,7 @@ mod ui_hook_tests {
             HookFlow::Continue
         });
         let mut payload = InputActionPayload {
+            mod_id: None,
             action: "x".to_owned(),
             pressed: true,
             consumed: false,
