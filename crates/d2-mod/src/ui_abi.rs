@@ -914,6 +914,11 @@ pub enum PanelNode {
         id: String,
         children: Vec<PanelNode>,
     },
+    TextInput {
+        id: String,
+        value: String,
+        placeholder: String,
+    },
 }
 
 impl PanelNode {
@@ -970,6 +975,12 @@ impl PanelNode {
                 put_count(w, children.len(), MAX_PANEL_CHILDREN, "panel child")?;
                 children.iter().try_for_each(|c| c.write(w, depth + 1, nodes))
             }
+            Self::TextInput { id, value, placeholder } => {
+                w.write_u8(7);
+                put_id(w, id, "panel node id")?;
+                put_text(w, value, "text input value")?;
+                put_text(w, placeholder, "text input placeholder")
+            }
         }
     }
 
@@ -1018,6 +1029,11 @@ impl PanelNode {
             6 => Ok(Self::Row {
                 id: get_id(r, "panel node id")?,
                 children: read_children(r, nodes)?,
+            }),
+            7 => Ok(Self::TextInput {
+                id: get_id(r, "panel node id")?,
+                value: get_text(r, "text input value")?,
+                placeholder: get_text(r, "text input placeholder")?,
             }),
             other => Err(bad_tag("panel node", other)),
         }
@@ -1142,6 +1158,7 @@ pub enum PanelEventKind {
     ListSelect { node_id: String, index: u32 },
     SearchChange { node_id: String, text: String },
     Close,
+    TextChange { node_id: String, text: String },
 }
 
 /// A user interaction in panel `panel_id`, delivered through the `ui.panel.event` hook.
@@ -1186,6 +1203,11 @@ impl UiAbiCodec for PanelEvent {
                 w.write_u8(6);
                 Ok(())
             }
+            PanelEventKind::TextChange { node_id, text } => {
+                w.write_u8(7);
+                put_id(w, node_id, "node id")?;
+                put_text(w, text, "input text")
+            }
         }
     }
 
@@ -1210,6 +1232,10 @@ impl UiAbiCodec for PanelEvent {
                 text: get_text(r, "search text")?,
             },
             6 => PanelEventKind::Close,
+            7 => PanelEventKind::TextChange {
+                node_id: get_id(r, "node id")?,
+                text: get_text(r, "input text")?,
+            },
             other => return Err(bad_tag("panel event", other)),
         };
         Ok(Self { panel_id, kind })
@@ -1682,6 +1708,7 @@ mod tests {
             PanelNode::TextBlock { id: "x".to_owned(), text: String::new(), rgba: 7 },
             PanelNode::Button { id: "b".to_owned(), label: "b".to_owned(), enabled: false },
             PanelNode::Row { id: "r".to_owned(), children: vec![] },
+            PanelNode::TextInput { id: "in".to_owned(), value: "42".to_owned(), placeholder: "num".to_owned() },
             PanelNode::Window { id: "w".to_owned(), title: "w".to_owned(), w: 1.0, h: 2.0, children: vec![] },
         ] {
             let msg = SetPanelTree { panel_id: "p".to_owned(), root: node };
@@ -1699,6 +1726,7 @@ mod tests {
             PanelEventKind::ListSelect { node_id: "l".to_owned(), index: 41 },
             PanelEventKind::SearchChange { node_id: "l".to_owned(), text: "q".to_owned() },
             PanelEventKind::Close,
+            PanelEventKind::TextChange { node_id: "in".to_owned(), text: "99".to_owned() },
         ];
         for kind in kinds {
             let ev = PanelEvent { panel_id: "p".to_owned(), kind };
@@ -1735,6 +1763,43 @@ mod tests {
         assert_eq!(golden::PANEL_EVENT_BYTES, &[
             0x01, 0x01, 0x00, b'p', 0x05, 0x01, 0x00, b'l', 0x03, 0x00, b'a', b'x', b'e',
         ]);
+    }
+
+    #[test]
+    fn text_input_and_text_change_golden_bytes_and_truncation() {
+        let tree = SetPanelTree {
+            panel_id: "p".to_owned(),
+            root: PanelNode::TextInput {
+                id: "i".to_owned(),
+                value: "42".to_owned(),
+                placeholder: "lvl".to_owned(),
+            },
+        };
+        let tree_bytes: &[u8] = &[
+            0x01, 0x01, 0x00, b'p', 0x07, 0x01, 0x00, b'i', 0x02, 0x00, b'4', b'2', 0x03, 0x00,
+            b'l', b'v', b'l',
+        ];
+        check_golden(&tree, tree_bytes);
+        json_rt(&tree);
+        for cut in 0..tree_bytes.len() {
+            assert!(SetPanelTree::decode(&tree_bytes[..cut]).is_err(), "cut {cut}");
+        }
+
+        let event = PanelEvent {
+            panel_id: "p".to_owned(),
+            kind: PanelEventKind::TextChange {
+                node_id: "i".to_owned(),
+                text: "99".to_owned(),
+            },
+        };
+        let event_bytes: &[u8] = &[
+            0x01, 0x01, 0x00, b'p', 0x07, 0x01, 0x00, b'i', 0x02, 0x00, b'9', b'9',
+        ];
+        check_golden(&event, event_bytes);
+        json_rt(&event);
+        for cut in 0..event_bytes.len() {
+            assert!(PanelEvent::decode(&event_bytes[..cut]).is_err(), "cut {cut}");
+        }
     }
 
     #[test]
@@ -1824,9 +1889,11 @@ mod tests {
         assert!(SetLayer::decode(&text(3)).unwrap_err().contains("text align"));
 
         let mut ev = golden::panel_event().encode().unwrap();
-        ev[4] = 7;
+        ev[4] = 8;
         assert!(PanelEvent::decode(&ev).unwrap_err().contains("panel event"));
         let mut tree = golden::set_panel_tree().encode().unwrap();
+        tree[4] = 8;
+        assert!(SetPanelTree::decode(&tree).unwrap_err().contains("panel node"));
         tree[4] = 9;
         assert!(SetPanelTree::decode(&tree).unwrap_err().contains("panel node"));
         let mut bool_bad = QueryUnitsRequest { max_units: 1, include_corpses: false, hovered_only: false }
@@ -1928,8 +1995,28 @@ mod tests {
             kind: PanelEventKind::SearchChange { node_id: "n".to_owned(), text: big.clone() },
         };
         assert!(search.encode().is_err());
-        // Identifier cap.
         let long_id = "i".repeat(MAX_ID_BYTES + 1);
+        for ti in [
+            PanelNode::TextInput { id: long_id.clone(), value: String::new(), placeholder: String::new() },
+            PanelNode::TextInput { id: "n".to_owned(), value: big.clone(), placeholder: String::new() },
+            PanelNode::TextInput { id: "n".to_owned(), value: String::new(), placeholder: big.clone() },
+        ] {
+            assert!(SetPanelTree { panel_id: "p".to_owned(), root: ti }.encode().is_err());
+        }
+        rt(&SetPanelTree {
+            panel_id: "p".to_owned(),
+            root: PanelNode::TextInput { id: "n".to_owned(), value: ok.clone(), placeholder: ok.clone() },
+        });
+        for ev in [
+            PanelEventKind::TextChange { node_id: long_id.clone(), text: String::new() },
+            PanelEventKind::TextChange { node_id: "n".to_owned(), text: big.clone() },
+        ] {
+            assert!(PanelEvent { panel_id: "p".to_owned(), kind: ev }.encode().is_err());
+        }
+        rt(&PanelEvent {
+            panel_id: "p".to_owned(),
+            kind: PanelEventKind::TextChange { node_id: "n".to_owned(), text: ok.clone() },
+        });
         assert!(ClearLayer { layer_id: long_id }.encode().is_err());
     }
 

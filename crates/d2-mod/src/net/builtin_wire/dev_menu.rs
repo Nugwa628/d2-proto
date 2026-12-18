@@ -5,6 +5,9 @@
 //! - C2S `OP_TRAVEL` `[0x02][level_id: u16]`
 //! - C2S `OP_SET_LEVEL` `[0x03][target_level: u8]`
 //! - C2S `OP_SET_STAT` `[0x04][stat_id: u16][value: i32]`
+//! - C2S `OP_UNLOCK_WAYPOINTS` `[0x05]`
+//! - C2S `OP_COMPLETE_QUESTS` `[0x06]`
+//! - C2S `OP_TRAVEL_UBER` `[0x07][index: u16]`
 //! - S2C `OP_REPLY` `[0x80][request_op][status][msg_len: u8][msg]`
 
 /// Catalog file, relative to the mod package directory.
@@ -17,6 +20,12 @@ pub const OP_TRAVEL: u8 = 0x02;
 pub const OP_SET_LEVEL: u8 = 0x03;
 /// C2S `[0x04][stat_id: u16 LE][value: i32 LE]`.
 pub const OP_SET_STAT: u8 = 0x04;
+/// C2S `[0x05]`.
+pub const OP_UNLOCK_WAYPOINTS: u8 = 0x05;
+/// C2S `[0x06]`.
+pub const OP_COMPLETE_QUESTS: u8 = 0x06;
+/// C2S `[0x07][index: u16 LE]`.
+pub const OP_TRAVEL_UBER: u8 = 0x07;
 /// S2C `[0x80][request_op][status][msg_len: u8][msg]`.
 pub const OP_REPLY: u8 = 0x80;
 
@@ -44,6 +53,10 @@ pub const MAX_RUNES: usize = 6;
 pub const QUALITY_NORMAL: u32 = 2;
 pub const QUALITY_SET: u32 = 5;
 pub const QUALITY_UNIQUE: u32 = 7;
+/// Quest word indices that open act tabs in the waypoint panel (`ActWords`).
+pub const ACT_TAB_QUEST_WORDS: [u8; 5] = [7, 15, 23, 26, 28];
+/// Quest bits (`rewarded`, `completed before`) set on [`ACT_TAB_QUEST_WORDS`].
+pub const ACT_TAB_QUEST_BITS: [u8; 2] = [0, 12];
 
 /// A client request of this channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +65,23 @@ pub enum Request {
     Travel { level: u16 },
     SetLevel { target: u8 },
     SetStat { stat: u16, value: i32 },
+    UnlockWaypoints,
+    CompleteQuests,
+    TravelUber { index: u16 },
+}
+
+impl Request {
+    pub const fn op(self) -> u8 {
+        match self {
+            Self::Spawn { .. } => OP_SPAWN,
+            Self::Travel { .. } => OP_TRAVEL,
+            Self::SetLevel { .. } => OP_SET_LEVEL,
+            Self::SetStat { .. } => OP_SET_STAT,
+            Self::UnlockWaypoints => OP_UNLOCK_WAYPOINTS,
+            Self::CompleteQuests => OP_COMPLETE_QUESTS,
+            Self::TravelUber { .. } => OP_TRAVEL_UBER,
+        }
+    }
 }
 
 /// Why a request frame was not accepted; each maps to the status the server replies with.
@@ -77,6 +107,9 @@ pub fn encode_request(request: Request) -> Vec<u8> {
         Request::Travel { level } => [&[OP_TRAVEL][..], &level.to_le_bytes()].concat(),
         Request::SetLevel { target } => vec![OP_SET_LEVEL, target],
         Request::SetStat { stat, value } => [&[OP_SET_STAT][..], &stat.to_le_bytes(), &value.to_le_bytes()].concat(),
+        Request::UnlockWaypoints => vec![OP_UNLOCK_WAYPOINTS],
+        Request::CompleteQuests => vec![OP_COMPLETE_QUESTS],
+        Request::TravelUber { index } => [&[OP_TRAVEL_UBER][..], &index.to_le_bytes()].concat(),
     }
 }
 
@@ -93,7 +126,16 @@ pub fn decode_request(payload: &[u8]) -> Result<Request, RequestError> {
             }
             Ok(Request::SetStat { stat, value: i32::from_le_bytes([c, d, e, f]) })
         }
-        [OP_SPAWN | OP_TRAVEL | OP_SET_LEVEL | OP_SET_STAT, ..] => Err(RequestError::Malformed),
+        [OP_UNLOCK_WAYPOINTS] => Ok(Request::UnlockWaypoints),
+        [OP_COMPLETE_QUESTS] => Ok(Request::CompleteQuests),
+        [OP_TRAVEL_UBER, a, b] => Ok(Request::TravelUber { index: u16::from_le_bytes([a, b]) }),
+        [OP_SPAWN
+        | OP_TRAVEL
+        | OP_SET_LEVEL
+        | OP_SET_STAT
+        | OP_UNLOCK_WAYPOINTS
+        | OP_COMPLETE_QUESTS
+        | OP_TRAVEL_UBER, ..] => Err(RequestError::Malformed),
         _ => Err(RequestError::UnknownOpcode),
     }
 }
@@ -229,6 +271,94 @@ impl Catalog {
     pub fn find_level(&self, id: i32) -> Option<&Level> {
         self.levels.iter().find(|l| l.id == id)
     }
+
+    /// Sorted unique waypoint indices (`0..255`) present in `self.levels`.
+    pub fn waypoint_numbers(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = self
+            .levels
+            .iter()
+            .filter_map(|l| (0..255).contains(&l.waypoint).then_some(l.waypoint as u8))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Highest reachable level in `self.thresholds`, falling back to [`MAX_LEVEL`] when empty.
+    pub fn max_level(&self) -> u8 {
+        self.thresholds
+            .iter()
+            .filter_map(|row| row.iter().rposition(|&xp| xp >= 0).map(|i| (i + 1) as u8))
+            .max()
+            .unwrap_or(MAX_LEVEL as u8)
+    }
+
+    /// Replaces `self.ubers` from config when non-empty and marks `map_only` areas as `note = 1` without overwriting `note = 2`.
+    pub fn apply_uber_config(&mut self, config: &crate::ModConfig) {
+        let parsed = parse_uber_levels_config(config);
+        if parsed.is_empty() {
+            return;
+        }
+        self.ubers.clear();
+        self.ubers.reserve(parsed.len());
+        for (uber, map_only) in parsed {
+            if map_only {
+                for level in &mut self.levels {
+                    if level.id == uber.id && level.note != 2 {
+                        level.note = 1;
+                    }
+                }
+            }
+            self.ubers.push(uber);
+        }
+    }
+}
+
+/// Reads `uber_levels` (or `dev-menu.uber_levels`) entries from `config`, skipping malformed rows.
+pub fn parse_uber_levels_config(config: &crate::ModConfig) -> Vec<(Uber, bool)> {
+    let Some(rows) = config
+        .get("uber_levels")
+        .or_else(|| config.get("dev-menu.uber_levels"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let table = row.as_table()?;
+            let name = table.get("name")?.as_str()?;
+            if name.trim().is_empty() {
+                return None;
+            }
+            let level_id = table
+                .get("level_id")?
+                .as_integer()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&id| id > 0)?;
+            let entry_level_id = table
+                .get("entry_level_id")?
+                .as_integer()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&id| id > 0)?;
+            let portal = match table.get("portal") {
+                None => false,
+                Some(v) => v.as_bool()?,
+            };
+            let map_only = match table.get("map_only") {
+                None => false,
+                Some(v) => v.as_bool()?,
+            };
+            Some((
+                Uber {
+                    id: i32::from(level_id),
+                    entry: i32::from(entry_level_id),
+                    how: i32::from(portal),
+                    name: name.to_owned(),
+                },
+                map_only,
+            ))
+        })
+        .collect()
 }
 
 /// Port of `ParseCatalog` in `devmenu_logic.h`: a malformed file yields `ok == false` and `error` names the problem.
@@ -435,13 +565,17 @@ mod tests {
 
     #[test]
     fn request_golden_bytes_and_round_trip() {
-        let cases: [(Request, &[u8]); 4] = [
-            (Request::Spawn { kind: 1, index: 0x0102 }, &[0x01, 1, 2, 1]),
-            (Request::Travel { level: 111 }, &[0x02, 111, 0]),
-            (Request::SetLevel { target: 50 }, &[0x03, 50]),
-            (Request::SetStat { stat: 12, value: -5 }, &[0x04, 12, 0, 0xFB, 0xFF, 0xFF, 0xFF]),
+        let cases: [(Request, u8, &[u8]); 7] = [
+            (Request::Spawn { kind: 1, index: 0x0102 }, OP_SPAWN, &[0x01, 1, 2, 1]),
+            (Request::Travel { level: 111 }, OP_TRAVEL, &[0x02, 111, 0]),
+            (Request::SetLevel { target: 50 }, OP_SET_LEVEL, &[0x03, 50]),
+            (Request::SetStat { stat: 12, value: -5 }, OP_SET_STAT, &[0x04, 12, 0, 0xFB, 0xFF, 0xFF, 0xFF]),
+            (Request::UnlockWaypoints, OP_UNLOCK_WAYPOINTS, &[0x05]),
+            (Request::CompleteQuests, OP_COMPLETE_QUESTS, &[0x06]),
+            (Request::TravelUber { index: 0x0205 }, OP_TRAVEL_UBER, &[0x07, 5, 2]),
         ];
-        for (request, bytes) in cases {
+        for (request, op, bytes) in cases {
+            assert_eq!(request.op(), op);
             assert_eq!(encode_request(request), bytes);
             assert_eq!(decode_request(bytes), Ok(request));
         }
@@ -449,7 +583,19 @@ mod tests {
 
     #[test]
     fn malformed_and_unknown_requests_classify_like_the_server() {
-        for payload in [&[OP_SPAWN, 0, 1][..], &[OP_SPAWN, 0, 1, 0, 0], &[OP_TRAVEL, 1], &[OP_SET_LEVEL], &[OP_SET_LEVEL, 1, 2]] {
+        for payload in [
+            &[OP_SPAWN, 0, 1][..],
+            &[OP_SPAWN, 0, 1, 0, 0],
+            &[OP_TRAVEL, 1],
+            &[OP_SET_LEVEL],
+            &[OP_SET_LEVEL, 1, 2],
+            &[OP_UNLOCK_WAYPOINTS, 0],
+            &[OP_UNLOCK_WAYPOINTS, 0, 1],
+            &[OP_COMPLETE_QUESTS, 0],
+            &[OP_TRAVEL_UBER],
+            &[OP_TRAVEL_UBER, 1],
+            &[OP_TRAVEL_UBER, 1, 0, 0],
+        ] {
             assert_eq!(decode_request(payload), Err(RequestError::Malformed), "{payload:?}");
         }
         assert_eq!(decode_request(&encode_request(Request::SetStat { stat: MAX_STAT_ID + 1, value: 0 })), Err(RequestError::Malformed));
@@ -562,5 +708,122 @@ mod tests {
         let kit = &c.kits[0];
         let runeword = SpawnSpec::Runeword { base: kit.base, sockets: u32::try_from(kit.sockets).unwrap_or(0), runes: kit.runes.clone() };
         assert_eq!(runeword, SpawnSpec::Runeword { base: make_code(b"crs"), sockets: 2, runes: vec![make_code(b"r01"), make_code(b"r02")] });
+    }
+
+    #[test]
+    fn waypoint_numbers_and_act_tab_constants_match_reference() {
+        assert_eq!(ACT_TAB_QUEST_WORDS, [7, 15, 23, 26, 28]);
+        assert_eq!(ACT_TAB_QUEST_BITS, [0, 12]);
+        let mut c = parse_catalog(&sample());
+        c.levels.push(Level { id: 200, act: 0, note: 0, waypoint: 31, name: "Dup".into() });
+        c.levels.push(Level { id: 201, act: 0, note: 0, waypoint: -1, name: "Neg".into() });
+        c.levels.push(Level { id: 202, act: 0, note: 0, waypoint: 5, name: "Mid".into() });
+        c.levels.push(Level { id: 203, act: 0, note: 0, waypoint: 256, name: "High".into() });
+        assert_eq!(c.waypoint_numbers(), vec![0, 5, 31, 34]);
+        assert!(Catalog::default().waypoint_numbers().is_empty());
+    }
+
+    #[test]
+    fn catalog_max_level_uses_thresholds_with_fallback() {
+        assert_eq!(Catalog::default().max_level(), MAX_LEVEL as u8);
+        let c = parse_catalog(&sample());
+        assert_eq!(c.max_level(), MAX_LEVEL as u8);
+        let mut trimmed = Catalog::default();
+        for lvl in 0..99 {
+            trimmed.thresholds[2][lvl] = (lvl as i32) * 100;
+        }
+        assert_eq!(trimmed.max_level(), 99);
+        trimmed.thresholds[5][104] = 500_000;
+        assert_eq!(trimmed.max_level(), 105);
+    }
+
+    #[test]
+    fn parse_and_apply_uber_levels_config() {
+        let parse_cfg = |body: &str| {
+            crate::ModManifest::parse_toml(&format!("id = 'example'\nname = 'Example'\n{body}"))
+                .unwrap()
+                .config
+        };
+
+        assert!(parse_uber_levels_config(&crate::ModConfig::default()).is_empty());
+
+        let cfg = parse_cfg(
+            r#"
+            [[config.uber_levels]]
+            name = 'Hidden Sanctum'
+            level_id = 59
+            entry_level_id = 55
+            map_only = true
+
+            [[config.uber_levels]]
+            name = 'Portal Arena'
+            level_id = 125
+            entry_level_id = 111
+            portal = true
+            map_only = true
+
+            [[config.uber_levels]]
+            name = 'Open Trial'
+            level_id = 115
+            entry_level_id = 111
+
+            [[config.uber_levels]]
+            name = ''
+            level_id = 10
+            entry_level_id = 1
+
+            [[config.uber_levels]]
+            name = 'Zero Id'
+            level_id = 0
+            entry_level_id = 1
+
+            [[config.uber_levels]]
+            name = 'Bad Portal Type'
+            level_id = 10
+            entry_level_id = 1
+            portal = 'yes'
+        "#,
+        );
+        let parsed = parse_uber_levels_config(&cfg);
+        assert_eq!(
+            parsed,
+            vec![
+                (Uber { id: 59, entry: 55, how: 0, name: "Hidden Sanctum".into() }, true),
+                (Uber { id: 125, entry: 111, how: 1, name: "Portal Arena".into() }, true),
+                (Uber { id: 115, entry: 111, how: 0, name: "Open Trial".into() }, false),
+            ]
+        );
+
+        let nested = parse_cfg(
+            r#"
+            [[config.dev-menu.uber_levels]]
+            name = 'Nested Trial'
+            level_id = 59
+            entry_level_id = 55
+            portal = true
+        "#,
+        );
+        assert_eq!(
+            parse_uber_levels_config(&nested),
+            vec![(Uber { id: 59, entry: 55, how: 1, name: "Nested Trial".into() }, false)]
+        );
+
+        let mut c = parse_catalog(&sample());
+        let before = c.ubers.clone();
+        c.apply_uber_config(&crate::ModConfig::default());
+        assert_eq!(c.ubers, before);
+
+        // Preserve note = 2 on portal areas even when marked map_only.
+        c.levels.iter_mut().find(|l| l.id == 125).unwrap().note = 2;
+        assert_eq!(c.find_level(59).unwrap().note, 0);
+        assert_eq!(c.find_level(115).unwrap().note, 0);
+
+        c.apply_uber_config(&cfg);
+        assert_eq!(c.ubers.len(), 3);
+        assert_eq!(c.ubers[0].name, "Hidden Sanctum");
+        assert_eq!(c.ubers[1].how, 1);
+        assert_eq!(c.find_level(59).unwrap().note, 1);
+        assert_eq!(c.find_level(125).unwrap().note, 2);
+        assert_eq!(c.find_level(115).unwrap().note, 0);
     }
 }

@@ -133,6 +133,9 @@ pub struct KeybindDecl {
     /// Default key name; unbound when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// Secondary default key name; unbound when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_default: Option<String>,
 }
 
 /// Format of a loot filter file shipped by a mod.
@@ -274,6 +277,24 @@ impl ModManifest {
         for cap in &manifest.capabilities {
             if capability_bit(cap).is_none() {
                 return Err(ModError::Manifest(format!("unknown capability {cap:?}")));
+            }
+        }
+        for kb in &manifest.keybinds {
+            if kb.default.as_deref().is_some_and(|k| k.trim().is_empty()) {
+                return Err(ModError::Manifest(format!(
+                    "empty default keybind for {:?}",
+                    kb.id
+                )));
+            }
+            if kb
+                .secondary_default
+                .as_deref()
+                .is_some_and(|k| k.trim().is_empty())
+            {
+                return Err(ModError::Manifest(format!(
+                    "empty secondary_default keybind for {:?}",
+                    kb.id
+                )));
             }
         }
         Ok(manifest)
@@ -1436,7 +1457,9 @@ mod tests {
         assert_eq!(m.credits[0].url.as_deref(), Some("https://example.org"));
         assert_eq!(m.credits[1].role, None);
         assert_eq!(m.keybinds[0].default.as_deref(), Some("F5"));
+        assert_eq!(m.keybinds[0].secondary_default, None);
         assert_eq!(m.keybinds[1].default, None);
+        assert_eq!(m.keybinds[1].secondary_default, None);
         assert_eq!(m.loot_filters[0].format, LootFilterFormat::Advanced);
         assert_eq!(m.loot_filters[1].format, LootFilterFormat::Bh);
         assert_eq!(m.reference_panels[0].key.as_deref(), Some("F1"));
@@ -1491,6 +1514,56 @@ mod tests {
         let mut m = parse("capabilities = ['hud']").unwrap();
         m.capabilities.push("teleport".to_owned());
         assert_eq!(m.capabilities_mask(), CAP_HUD);
+    }
+
+    #[test]
+    fn keybind_secondary_default_round_trips_and_validates() {
+        let m = parse(
+            r#"
+            [[keybinds]]
+            id = 'menu'
+            label = 'Open Menu'
+            default = 'F8'
+            secondary_default = 'Shift+F8'
+            [[keybinds]]
+            id = 'alt'
+            label = 'Alt Action'
+            secondary_default = 'Ctrl+K'
+            [[keybinds]]
+            id = 'plain'
+            label = 'Plain Action'
+            default = 'F6'
+        "#,
+        )
+        .unwrap();
+        assert_eq!(m.keybinds[0].default.as_deref(), Some("F8"));
+        assert_eq!(m.keybinds[0].secondary_default.as_deref(), Some("Shift+F8"));
+        assert_eq!(m.keybinds[1].default, None);
+        assert_eq!(m.keybinds[1].secondary_default.as_deref(), Some("Ctrl+K"));
+        assert_eq!(m.keybinds[2].default.as_deref(), Some("F6"));
+        assert_eq!(m.keybinds[2].secondary_default, None);
+        let encoded = toml::to_string(&m).unwrap();
+        assert_eq!(ModManifest::parse_toml(&encoded).unwrap(), m);
+
+        let without_secondary = parse(
+            r#"
+            [[keybinds]]
+            id = 'only'
+            label = 'Only'
+            default = 'F5'
+        "#,
+        )
+        .unwrap();
+        assert!(!toml::to_string(&without_secondary).unwrap().contains("secondary_default"));
+
+        for invalid in [
+            "[[keybinds]]\nid = 'a'\nlabel = 'A'\ndefault = ''",
+            "[[keybinds]]\nid = 'a'\nlabel = 'A'\ndefault = '   '",
+            "[[keybinds]]\nid = 'a'\nlabel = 'A'\nsecondary_default = ''",
+            "[[keybinds]]\nid = 'a'\nlabel = 'A'\ndefault = 'F5'\nsecondary_default = '  '",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
