@@ -92,14 +92,18 @@ pub fn stat_change_player_for_profile(
     Ok(out)
 }
 
-/// S2C 0x19 (gold byte delta): a delta of 1..=0xFE as 0x19, else the absolute
-/// gold value as 0x1D / 0x1E / 0x1F.
-pub fn gold(new_value: u32, current_value: u32) -> Vec<u8> {
+/// Profile-aware S2C 0x19 (gold byte delta) or 0x1D / 0x1E / 0x1F (absolute gold stat).
+pub fn gold_for_profile(profile: d2_tables::DataProfile, new_value: u32, current_value: u32) -> Vec<u8> {
     let delta = new_value.wrapping_sub(current_value) as i32;
     if (1..=0xFE).contains(&delta) {
         return ServerMessage::GoldSmall(s2c::GoldSmall { amount: delta as u8 }).encode();
     }
-    stat_value(STAT_GOLD, new_value)
+    set_attribute_for_profile(profile, u16::from(STAT_GOLD), new_value).expect("STAT_GOLD fits every data profile")
+}
+
+/// S2C 0x19 (gold byte delta): a delta of 1..=0xFE as 0x19, else the absolute gold value as 0x1D / 0x1E / 0x1F.
+pub fn gold(new_value: u32, current_value: u32) -> Vec<u8> {
+    gold_for_profile(d2_tables::DataProfile::D2r34Vanilla, new_value, current_value)
 }
 
 /// S2C 0x1A / 0x1B / 0x1C (experience): the delta as byte or word, else 0x1C with the absolute value.

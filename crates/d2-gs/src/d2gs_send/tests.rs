@@ -384,7 +384,9 @@ fn bit_buffer_overflow_sets_end() {
 }
 
 mod wide_stats {
-    use super::super::{set_attribute, set_attribute_for_profile, stat_change_player, stat_change_player_for_profile, Halt};
+    use super::super::{gold, gold_for_profile, set_attribute, set_attribute_for_profile, stat_change_player, stat_change_player_for_profile, Halt, STAT_GOLD};
+    use crate::d2gs::{decode_world_for_profile, WorldEvent};
+    use crate::ui_commands::ServerUiPacket;
     use d2_tables::DataProfile::{D2r34Extended, D2r34Vanilla, Legacy114d};
 
     const STATS: [u16; 7] = [0, 254, 255, 510, 511, 538, 1022];
@@ -455,6 +457,88 @@ mod wide_stats {
             }
             assert_eq!(stat_change_player_for_profile(profile, 0x20, 1, 254, 5).map(|v| v.len()), Ok(10));
             assert_eq!(stat_change_player_for_profile(profile, 0x20, 1, 255, 5), Err(Halt("0x20 stat >= 0xFF")));
+        }
+    }
+
+    #[test]
+    fn gold_for_profile_round_trips_all_profiles_and_value_ranges() {
+        for profile in [Legacy114d, D2r34Vanilla, D2r34Extended] {
+            for (current, new, delta) in [(0, 1, 1u8), (100, 150, 50), (500, 754, 254)] {
+                let frame = gold_for_profile(profile, new, current);
+                assert_eq!(frame, vec![0x19, delta], "{profile:?} {current} -> {new}");
+                assert_eq!(frame, gold(new, current));
+                let stream = [frame.as_slice(), &[0x04]].concat();
+                assert_eq!(
+                    decode_world_for_profile(&stream, profile).unwrap(),
+                    Some((WorldEvent::Ui(ServerUiPacket::GoldGain(delta)), 2)),
+                    "{profile:?} {current} -> {new}"
+                );
+                assert_eq!(decode_world_for_profile(&stream[2..], profile).unwrap(), Some((WorldEvent::LoadComplete, 1)));
+            }
+
+            let abs_cases: [(u32, u32, u8, usize, usize); 14] = [
+                (3000, 100, 0x1D, 3, 4),
+                (200, 0, 0x1D, 3, 4),
+                (0, 0, 0x1D, 3, 4),
+                (100, 100, 0x1D, 3, 4),
+                (200, 199, 0x1D, 3, 4),
+                (300, 254, 0x1D, 3, 4),
+                (0, 255, 0x1E, 4, 5),
+                (100, 355, 0x1E, 4, 5),
+                (2000, 3000, 0x1E, 4, 5),
+                (0, 2000, 0x1E, 4, 5),
+                (0, 3000, 0x1E, 4, 5),
+                (0, 0xFFFE, 0x1E, 4, 5),
+                (0, 0xFFFF, 0x1F, 6, 7),
+                (0, 100_000, 0x1F, 6, 7),
+            ];
+            for (current, new, opcode, vanilla_len, extended_len) in abs_cases {
+                let frame = gold_for_profile(profile, new, current);
+                let expected_len = if profile.is_extended() { extended_len } else { vanilla_len };
+                assert_eq!(frame[0], opcode, "{profile:?} {current} -> {new}");
+                assert_eq!(frame.len(), expected_len, "{profile:?} {current} -> {new}");
+                if !profile.is_extended() {
+                    assert_eq!(frame, gold(new, current), "{profile:?} {current} -> {new}");
+                }
+                let expected_event = if profile.is_extended() {
+                    WorldEvent::WideAttribute { id: u16::from(STAT_GOLD), raw: new }
+                } else {
+                    WorldEvent::Attribute { id: STAT_GOLD, raw: new }
+                };
+                let stream = [frame.as_slice(), &[0x04]].concat();
+                assert_eq!(
+                    decode_world_for_profile(&stream, profile).unwrap(),
+                    Some((expected_event, expected_len)),
+                    "{profile:?} {current} -> {new}"
+                );
+                assert_eq!(decode_world_for_profile(&stream[expected_len..], profile).unwrap(), Some((WorldEvent::LoadComplete, 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn set_attribute_for_profile_round_trips_wide_stat_ids() {
+        for stat in [0u16, 14, 255, 256, 511, 1022] {
+            for (value, opcode, expected_len) in [
+                (0u32, 0x1Du8, 4usize),
+                (0xFE, 0x1D, 4),
+                (0xFF, 0x1E, 5),
+                (0xFFFE, 0x1E, 5),
+                (0xFFFF, 0x1F, 7),
+                (100_000, 0x1F, 7),
+                (u32::MAX, 0x1F, 7),
+            ] {
+                let frame = set_attribute_for_profile(D2r34Extended, stat, value).unwrap();
+                assert_eq!(frame[0], opcode, "stat {stat} value {value}");
+                assert_eq!(frame.len(), expected_len, "stat {stat} value {value}");
+                let stream = [frame.as_slice(), &[0x04]].concat();
+                assert_eq!(
+                    decode_world_for_profile(&stream, D2r34Extended).unwrap(),
+                    Some((WorldEvent::WideAttribute { id: stat, raw: value }, expected_len)),
+                    "stat {stat} value {value}"
+                );
+                assert_eq!(decode_world_for_profile(&stream[expected_len..], D2r34Extended).unwrap(), Some((WorldEvent::LoadComplete, 1)));
+            }
         }
     }
 }
