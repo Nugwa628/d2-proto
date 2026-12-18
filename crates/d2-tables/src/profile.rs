@@ -10,6 +10,10 @@ pub const VANILLA_STAT_ID_TERMINATOR: u16 = 0x1FF;
 pub const EXTENDED_STAT_ID_BITS: u8 = 10;
 /// Stat-list terminator sentinel for 10-bit stat IDs (`0x3FF` = 1023).
 pub const EXTENDED_STAT_ID_TERMINATOR: u16 = 0x3FF;
+/// Maximum character level for legacy 1.14d and vanilla D2R 3.4 profiles.
+pub const VANILLA_MAX_CHARACTER_LEVEL: u8 = 99;
+/// Maximum character level for the extended D2R 3.4 profile (7-bit unsigned stat 12 save ceiling).
+pub const EXTENDED_MAX_CHARACTER_LEVEL: u8 = 127;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DataProfile {
@@ -64,6 +68,14 @@ impl DataProfile {
     /// The most stat rows the profile can address (ids `0..terminator`).
     pub const fn max_stat_count(self) -> usize {
         self.stat_id_terminator() as usize
+    }
+
+    /// Maximum character level supported by the profile's save format.
+    pub const fn max_character_level(self) -> u8 {
+        match self {
+            Self::Legacy114d | Self::D2r34Vanilla => VANILLA_MAX_CHARACTER_LEVEL,
+            Self::D2r34Extended => EXTENDED_MAX_CHARACTER_LEVEL,
+        }
     }
 }
 
@@ -121,5 +133,16 @@ mod tests {
             assert_eq!(profile.max_stat_count(), max_count);
             assert_eq!(u32::from(profile.stat_id_terminator()), (1u32 << profile.stat_id_bits()) - 1);
         }
+    }
+
+    #[test]
+    fn max_character_level_follows_the_profile() {
+        use DataProfile::*;
+        assert_eq!(Legacy114d.max_character_level(), super::VANILLA_MAX_CHARACTER_LEVEL);
+        assert_eq!(D2r34Vanilla.max_character_level(), super::VANILLA_MAX_CHARACTER_LEVEL);
+        assert_eq!(D2r34Extended.max_character_level(), super::EXTENDED_MAX_CHARACTER_LEVEL);
+        assert_eq!(Legacy114d.max_character_level(), 99);
+        assert_eq!(D2r34Vanilla.max_character_level(), 99);
+        assert_eq!(D2r34Extended.max_character_level(), 127);
     }
 }
