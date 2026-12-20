@@ -1,11 +1,23 @@
 //! QUIC realm transport over quinn (ring provider), bridged to blocking streams.
 
-use std::convert::Infallible;
+use std::fmt;
+use std::future::{Future, poll_fn};
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{Ipv6Addr, SocketAddr};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
+use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
+use quinn::{ConnectionError, EndpointConfig, Incoming, TokenMemoryCache, TokenStore, VarInt};
+use rustls_pki_types::CertificateDer;
+use sha2::{Digest, Sha256};
+use tokio::runtime::{Handle, Runtime};
+use tokio::sync::{Notify, Semaphore, mpsc as tokio_mpsc};
+
+use crate::limits::{Limiter, Rate};
 use crate::{ConnId, PeerStream, ServerTrust};
 
 pub mod config;
@@ -21,7 +33,10 @@ pub use identity::Identity;
 pub use ping::{PingClient, PingServer};
 pub use socket::WatchedUdpSocket;
 pub use stream::QuicStream;
-pub use trust::{build_client_tls_config, build_server_tls_config, compute_spki_sha256};
+pub use trust::{
+    build_client_tls_config, build_client_tls_config_with_counter, build_server_tls_config, compute_spki_sha256,
+    export_channel_binding,
+};
 
 pub const ALPN_GATEWAY: &[u8] = b"d2-gateway/1";
 pub const ALPN_GS: &[u8] = b"d2-gs/1";
@@ -31,140 +46,925 @@ pub const ALPN_PING: &[u8] = b"d2-ping/1";
 pub const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
 /// Application error code resetting a second concurrent MCP stream on a gateway connection (`"MCPB"`).
 pub const MCP_BUSY_ERROR_CODE: u32 = 0x4D43_5042;
+/// Application error code closing a connection that broke its stream roles or ALPN (`"ROLE"`).
+pub const STREAM_ROLE_ERROR_CODE: u32 = 0x524F_4C45;
+/// Application error code closing a connection the listener had no room for (`"BUSY"`).
+pub const LISTENER_BUSY_ERROR_CODE: u32 = 0x4255_5359;
+/// How long a server connection may take to open its first bidirectional stream.
+pub const FIRST_STREAM_DEADLINE: Duration = Duration::from_secs(5);
+/// The ping budget per candidate in [`QuicEndpoint::connect_candidates`].
+pub const CANDIDATE_PING_TIMEOUT: Duration = Duration::from_secs(1);
+/// The watchdog's evaluation interval.
+pub const WATCHDOG_TICK: Duration = Duration::from_secs(1);
 
-pub(crate) fn pending() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "L1 quic implementation pending")
+pub(crate) enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+/// Polls both futures, `a` first; the loser is dropped, so `a` must be cancel-safe when `b` can win.
+pub(crate) async fn race<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Output> {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = a.as_mut().poll(cx) {
+            return Poll::Ready(Either::Left(value));
+        }
+        b.as_mut().poll(cx).map(Either::Right)
+    })
+    .await
+}
+
+pub(crate) fn connection_error(error: &ConnectionError) -> (io::ErrorKind, String) {
+    let kind = match error {
+        ConnectionError::ApplicationClosed(_) | ConnectionError::ConnectionClosed(_) | ConnectionError::TimedOut => {
+            io::ErrorKind::ConnectionAborted
+        }
+        ConnectionError::Reset => io::ErrorKind::ConnectionReset,
+        ConnectionError::LocallyClosed => io::ErrorKind::NotConnected,
+        ConnectionError::TransportError(error) if (0x100..0x200).contains(&u64::from(error.code)) => {
+            io::ErrorKind::PermissionDenied
+        }
+        _ => io::ErrorKind::Other,
+    };
+    (kind, format!("QUIC connection: {error}"))
+}
+
+fn io_connection_error(error: &ConnectionError) -> io::Error {
+    let (kind, message) = connection_error(error);
+    io::Error::new(kind, message)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn unspecified_v6() -> SocketAddr {
+    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
+}
+
+/// `0.0.0.0:p` binds as dual-stack `[::]:p`; every other address binds as given.
+fn dual_stack_bind_addr(addr: SocketAddr) -> SocketAddr {
+    if addr.is_ipv4() && addr.ip().is_unspecified() {
+        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), addr.port())
+    } else {
+        addr
+    }
+}
+
+/// Owns the endpoint's runtime; the last owner shuts it down without blocking.
+struct RuntimeHolder(Option<Runtime>);
+
+impl Drop for RuntimeHolder {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+fn build_runtime(worker_threads: usize) -> io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads.max(1))
+        .thread_name("d2-quic")
+        .enable_all()
+        .build()
+}
+
+/// Watchdog counters, for diagnostics and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchdogStats {
+    pub ticks: u64,
+    pub rebinds: u64,
+    pub send_errors: u64,
+    /// Client connections tracked at the last tick.
+    pub tracked: usize,
+    /// Tracked connections without ACK progress for their stall window at the last tick.
+    pub stalled: usize,
+}
+
+/// Server accept-pipeline counters, for diagnostics and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerStats {
+    pub retries: u64,
+    pub retries_ignored: u64,
+    pub gate_admitted: u64,
+    pub gate_refused: u64,
+    pub handshakes_refused: u64,
+    pub pings: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WatchdogTiming {
+    tick: Duration,
+    stall_window: Option<Duration>,
+    rebind: bool,
+}
+
+struct Tracked {
+    info: Weak<ConnInfo>,
+    last_acks: u64,
+    eliciting_at_progress: u64,
+    last_progress: Instant,
+}
+
+/// Frames that make the peer acknowledge; ACK-only packets never get an answer, so they cannot show a stall.
+fn ack_eliciting_frames(frames: &quinn::FrameStats) -> u64 {
+    frames.stream
+        + frames.ping
+        + frames.crypto
+        + frames.max_data
+        + frames.max_stream_data
+        + frames.max_streams_bidi
+        + frames.max_streams_uni
+        + frames.new_connection_id
+        + frames.retire_connection_id
+        + frames.path_challenge
+        + frames.path_response
+        + frames.reset_stream
+        + frames.stop_sending
+        + frames.new_token
+        + frames.datagram
+        + frames.data_blocked
+        + frames.stream_data_blocked
+        + frames.streams_blocked_bidi
+        + frames.streams_blocked_uni
+        + frames.immediate_ack
+        + frames.ack_frequency
+        + u64::from(frames.handshake_done)
+}
+
+#[derive(Default)]
+struct ServerCounters {
+    retries: AtomicU64,
+    retries_ignored: AtomicU64,
+    gate_admitted: AtomicU64,
+    gate_refused: AtomicU64,
+    handshakes_refused: AtomicU64,
+    pings: AtomicU64,
+}
+
+/// State the endpoint's tasks share; never owns the runtime.
+pub(crate) struct EndpointShared {
+    endpoint: quinn::Endpoint,
+    runtime: Handle,
+    socket: Mutex<Arc<WatchedUdpSocket>>,
+    is_server: bool,
+    reuse_port: bool,
+    client_bind: Option<SocketAddr>,
+    closed: AtomicBool,
+    wake: Notify,
+    timing: Mutex<WatchdogTiming>,
+    stats: Mutex<WatchdogStats>,
+    stats_changed: Condvar,
+    tracked: Mutex<Vec<Tracked>>,
+    server: ServerCounters,
+}
+
+impl EndpointShared {
+    fn current_socket(&self) -> Arc<WatchedUdpSocket> {
+        Arc::clone(&lock(&self.socket))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.current_socket().local_addr()
+    }
+
+    fn rebind_to(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        let _entered = self.runtime.enter();
+        let addr = dual_stack_bind_addr(addr);
+        let socket = if self.reuse_port {
+            WatchedUdpSocket::bind_dual_reuseaddr(addr)?
+        } else {
+            WatchedUdpSocket::bind_dual(addr)?
+        };
+        let local = socket.local_addr()?;
+        self.endpoint.rebind_abstract(Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>)?;
+        *lock(&self.socket) = socket;
+        let now = Instant::now();
+        for tracked in lock(&self.tracked).iter_mut() {
+            tracked.last_progress = now;
+        }
+        self.wake.notify_one();
+        Ok(local)
+    }
+
+    fn watchdog_target(&self) -> io::Result<SocketAddr> {
+        if self.is_server {
+            return self.local_addr();
+        }
+        Ok(self.client_bind.map_or_else(unspecified_v6, |bind| SocketAddr::new(bind.ip(), 0)))
+    }
+
+    fn track(&self, info: &Arc<ConnInfo>) {
+        let stats = info.conn.stats();
+        lock(&self.tracked).push(Tracked {
+            info: Arc::downgrade(info),
+            last_acks: stats.frame_rx.acks,
+            eliciting_at_progress: ack_eliciting_frames(&stats.frame_tx),
+            last_progress: Instant::now(),
+        });
+    }
+
+    fn scan_stalls(&self, timing: WatchdogTiming) -> (usize, usize) {
+        let now = Instant::now();
+        let mut stalled = 0;
+        let mut tracked = lock(&self.tracked);
+        tracked.retain_mut(|entry| {
+            let Some(info) = entry.info.upgrade() else { return false };
+            if info.conn.close_reason().is_some() {
+                return false;
+            }
+            let stats = info.conn.stats();
+            if stats.frame_rx.acks != entry.last_acks {
+                entry.last_acks = stats.frame_rx.acks;
+                entry.eliciting_at_progress = ack_eliciting_frames(&stats.frame_tx);
+                entry.last_progress = now;
+            }
+            let window = timing.stall_window.unwrap_or(info.keepalive * 2);
+            if ack_eliciting_frames(&stats.frame_tx) > entry.eliciting_at_progress
+                && now.duration_since(entry.last_progress) >= window
+            {
+                stalled += 1;
+            }
+            true
+        });
+        (tracked.len(), stalled)
+    }
+
+    fn watchdog_pass(&self) {
+        let timing = *lock(&self.timing);
+        let send_error = self.current_socket().take_send_error();
+        let (tracked, stalled) = if self.is_server { (0, 0) } else { self.scan_stalls(timing) };
+        let all_stalled = tracked > 0 && stalled == tracked;
+        let rebound = timing.rebind
+            && (send_error || all_stalled)
+            && self.watchdog_target().and_then(|target| self.rebind_to(target)).is_ok();
+        let mut stats = lock(&self.stats);
+        stats.ticks += 1;
+        stats.rebinds += u64::from(rebound);
+        stats.send_errors += u64::from(send_error);
+        stats.tracked = tracked;
+        stats.stalled = stalled;
+        drop(stats);
+        self.stats_changed.notify_all();
+    }
+}
+
+async fn watchdog(shared: Arc<EndpointShared>) {
+    loop {
+        let notify = shared.current_socket().send_error_notify();
+        let tick = lock(&shared.timing).tick;
+        let _ = race(tokio::time::sleep(tick), race(notify.notified(), shared.wake.notified())).await;
+        if shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        shared.watchdog_pass();
+    }
+}
+
+/// What every stream of a connection shares.
+pub(crate) struct ConnInfo {
+    pub(crate) conn: quinn::Connection,
+    pub(crate) conn_id: ConnId,
+    pub(crate) alpn: Option<Vec<u8>>,
+    pub(crate) channel_binding: Option<[u8; 32]>,
+    pub(crate) peer_fingerprint: Option<[u8; 32]>,
+    pub(crate) runtime: Handle,
+    keepalive: Duration,
+    endpoint: Arc<EndpointShared>,
+    released: Notify,
+    _runtime: Arc<RuntimeHolder>,
+}
+
+impl ConnInfo {
+    fn new(
+        conn: quinn::Connection,
+        role: AlpnRole,
+        endpoint: Arc<EndpointShared>,
+        runtime: Arc<RuntimeHolder>,
+    ) -> Self {
+        let alpn =
+            conn.handshake_data().and_then(|data| data.downcast::<HandshakeData>().ok()).and_then(|data| data.protocol);
+        let peer_fingerprint = conn
+            .peer_identity()
+            .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+            .and_then(|chain| chain.first().map(|leaf| Sha256::digest(leaf.as_ref()).into()));
+        Self {
+            channel_binding: export_channel_binding(&conn).ok(),
+            conn,
+            conn_id: ConnId::next(),
+            alpn,
+            peer_fingerprint,
+            runtime: endpoint.runtime.clone(),
+            keepalive: role.client_timing().0,
+            endpoint,
+            released: Notify::new(),
+            _runtime: runtime,
+        }
+    }
+
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+}
+
+struct IncomingStreams {
+    first: Option<QuicStream>,
+    rest: tokio_mpsc::UnboundedReceiver<QuicStream>,
+}
+
+struct ConnHandle {
+    info: Arc<ConnInfo>,
+    incoming: Option<Mutex<IncomingStreams>>,
+}
+
+impl Drop for ConnHandle {
+    fn drop(&mut self) {
+        self.info.released.notify_one();
+    }
 }
 
 /// A client or server QUIC endpoint: one UDP socket shared by all its connections.
-#[derive(Debug)]
 pub struct QuicEndpoint {
-    never: Infallible,
+    shared: Arc<EndpointShared>,
+    runtime: Arc<RuntimeHolder>,
+    handle: Handle,
+    congestion: CongestionControl,
+    token_store: Arc<dyn TokenStore>,
+    verifications: Arc<AtomicUsize>,
+}
+
+impl fmt::Debug for QuicEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicEndpoint")
+            .field("server", &self.shared.is_server)
+            .field("local_addr", &self.local_addr().ok())
+            .finish_non_exhaustive()
+    }
+}
+
+struct ServerParts {
+    runtime: Weak<RuntimeHolder>,
+    addr_gate: Arc<crate::limits::AddrGate>,
+    retry_budget: Mutex<Limiter<()>>,
+    handshakes: Arc<Semaphore>,
+    enforce_gateway_roles: bool,
+    listener: mpsc::SyncSender<QuicConn>,
 }
 
 impl QuicEndpoint {
-    pub fn client(_config: ClientEndpointConfig) -> io::Result<Arc<Self>> {
-        Err(pending())
+    fn start(
+        runtime: Runtime,
+        bind: SocketAddr,
+        reuse_port: bool,
+        server_config: Option<quinn::ServerConfig>,
+        client_bind: Option<SocketAddr>,
+        rebind: bool,
+        congestion: CongestionControl,
+    ) -> io::Result<Self> {
+        let handle = runtime.handle().clone();
+        let _entered = runtime.enter();
+        let bind = dual_stack_bind_addr(bind);
+        let socket =
+            if reuse_port { WatchedUdpSocket::bind_dual_reuseaddr(bind)? } else { WatchedUdpSocket::bind_dual(bind)? };
+        let is_server = server_config.is_some();
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            server_config,
+            Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        let shared = Arc::new(EndpointShared {
+            endpoint,
+            runtime: handle.clone(),
+            socket: Mutex::new(socket),
+            is_server,
+            reuse_port,
+            client_bind,
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+            timing: Mutex::new(WatchdogTiming { tick: WATCHDOG_TICK, stall_window: None, rebind }),
+            stats: Mutex::new(WatchdogStats::default()),
+            stats_changed: Condvar::new(),
+            tracked: Mutex::new(Vec::new()),
+            server: ServerCounters::default(),
+        });
+        handle.spawn(watchdog(Arc::clone(&shared)));
+        Ok(Self {
+            shared,
+            runtime: Arc::new(RuntimeHolder(Some(runtime))),
+            handle,
+            congestion,
+            token_store: Arc::new(TokenMemoryCache::default()),
+            verifications: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn client(config: ClientEndpointConfig) -> io::Result<Arc<Self>> {
+        let runtime = build_runtime(config.worker_threads)?;
+        let bind = config.bind_addr.unwrap_or_else(unspecified_v6);
+        Self::start(runtime, bind, false, None, config.bind_addr, true, config.congestion).map(Arc::new)
     }
 
     pub fn client_default() -> io::Result<Arc<Self>> {
         Self::client(ClientEndpointConfig::default())
     }
 
-    pub fn server(_config: ServerEndpointConfig) -> io::Result<(Arc<Self>, QuicListener)> {
-        Err(pending())
+    pub fn server(config: ServerEndpointConfig) -> io::Result<(Arc<Self>, QuicListener)> {
+        let tls = build_server_tls_config(&config.identity, &config.alpns)?;
+        let crypto =
+            QuicServerConfig::try_from(tls).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        server_config
+            .transport_config(Arc::new(config::server_transport_config(config.congestion)))
+            .migration(true)
+            .max_incoming(config.max_incoming);
+        let runtime = build_runtime(config.worker_threads)?;
+        let endpoint = Self::start(
+            runtime,
+            config.bind_addr,
+            config.watchdog_rebind,
+            Some(server_config),
+            None,
+            config.watchdog_rebind,
+            config.congestion,
+        )?;
+        let (sender, receiver) = mpsc::sync_channel(config.max_incoming.max(1));
+        let per_sec = config.retry_per_sec.max(1);
+        let parts = Arc::new(ServerParts {
+            runtime: Arc::downgrade(&endpoint.runtime),
+            addr_gate: Arc::clone(&config.addr_gate),
+            retry_budget: Mutex::new(Limiter::new(Rate::per_window(per_sec, per_sec, Duration::from_secs(1)), 1)),
+            handshakes: Arc::new(Semaphore::new(config.max_concurrent_handshakes.max(1))),
+            enforce_gateway_roles: config.enforce_gateway_stream_roles,
+            listener: sender,
+        });
+        endpoint.handle.spawn(accept_loop(Arc::clone(&endpoint.shared), parts));
+        let listener = QuicListener {
+            shared: Arc::new(ListenerShared {
+                receiver: Mutex::new(receiver),
+                nonblocking: AtomicBool::new(false),
+                endpoint: Arc::clone(&endpoint.shared),
+            }),
+            _runtime: Arc::clone(&endpoint.runtime),
+        };
+        Ok((Arc::new(endpoint), listener))
+    }
+
+    fn client_config(
+        &self,
+        role: AlpnRole,
+        trust: &ServerTrust,
+        initial_rtt: Option<Duration>,
+    ) -> io::Result<quinn::ClientConfig> {
+        let tls = build_client_tls_config_with_counter(trust, role.alpn(), Some(Arc::clone(&self.verifications)))?;
+        let crypto =
+            QuicClientConfig::try_from(tls).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        config
+            .transport_config(Arc::new(config::client_transport_config(role, initial_rtt, self.congestion)))
+            .token_store(Arc::clone(&self.token_store));
+        Ok(config)
+    }
+
+    fn start_connect(
+        &self,
+        addr: SocketAddr,
+        role: AlpnRole,
+        trust: &ServerTrust,
+        initial_rtt: Option<Duration>,
+    ) -> io::Result<quinn::Connecting> {
+        let config = self.client_config(role, trust, initial_rtt)?;
+        let _entered = self.handle.enter();
+        self.shared
+            .endpoint
+            .connect_with(config, addr, &trust.server_name())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC connect: {error}")))
+    }
+
+    fn role(alpn: &[u8]) -> io::Result<AlpnRole> {
+        AlpnRole::from_alpn(alpn).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown ALPN"))
     }
 
     /// `initial_rtt` is the client's own ping to that server, when it has one.
     pub fn connect(
         &self,
-        _addr: SocketAddr,
-        _alpn: &[u8],
-        _trust: &ServerTrust,
-        _initial_rtt: Option<Duration>,
+        addr: SocketAddr,
+        alpn: &[u8],
+        trust: &ServerTrust,
+        initial_rtt: Option<Duration>,
     ) -> io::Result<QuicConn> {
-        match self.never {}
+        let role = Self::role(alpn)?;
+        if role == AlpnRole::Ping {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "d2-ping/1 is dialed through ping()"));
+        }
+        let connecting = self.start_connect(addr, role, trust, initial_rtt)?;
+        let conn = self.handle.block_on(connecting).map_err(|error| io_connection_error(&error))?;
+        let info = Arc::new(ConnInfo::new(conn, role, Arc::clone(&self.shared), Arc::clone(&self.runtime)));
+        self.shared.track(&info);
+        Ok(QuicConn { inner: Arc::new(ConnHandle { info, incoming: None }) })
     }
 
     /// Pings the candidates, then dials them in preference order until one connects.
     pub fn connect_candidates(
         &self,
-        _candidates: &[SocketAddr],
-        _alpn: &[u8],
-        _trust: &ServerTrust,
+        candidates: &[SocketAddr],
+        alpn: &[u8],
+        trust: &ServerTrust,
     ) -> io::Result<QuicConn> {
-        match self.never {}
+        if candidates.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no candidate addresses"));
+        }
+        let rtts = self.ping_all(candidates, trust, CANDIDATE_PING_TIMEOUT);
+        let answered = candidates.iter().zip(&rtts).filter_map(|(addr, rtt)| Some((*addr, *rtt.as_ref().ok()?)));
+        let silent = candidates.iter().zip(&rtts).filter(|(_, rtt)| rtt.is_err()).map(|(addr, _)| (*addr, None));
+        let mut last_error = None;
+        for (addr, rtt) in answered.map(|(addr, rtt)| (addr, Some(rtt))).chain(silent) {
+            match self.connect(addr, alpn, trust, rtt) {
+                Ok(conn) => return Ok(conn),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("at least one candidate was dialed"))
+    }
+
+    fn ping_future(
+        &self,
+        addr: SocketAddr,
+        trust: &ServerTrust,
+        timeout: Duration,
+    ) -> impl Future<Output = io::Result<Duration>> + Send + 'static {
+        let connecting = self.start_connect(addr, AlpnRole::Ping, trust, None);
+        async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let connecting = connecting?;
+            match tokio::time::timeout_at(deadline, connecting).await {
+                Ok(Ok(conn)) => {
+                    let rtt = conn.rtt();
+                    // The server answers by closing; waiting for it keeps the ping a full exchange.
+                    if tokio::time::timeout_at(deadline, conn.closed()).await.is_err() {
+                        conn.close(0u32.into(), b"");
+                    }
+                    Ok(rtt)
+                }
+                Ok(Err(error)) => Err(io_connection_error(&error)),
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "QUIC ping timed out")),
+            }
+        }
     }
 
     /// The round-trip time of a `d2-ping/1` handshake.
-    pub fn ping(&self, _addr: SocketAddr, _trust: &ServerTrust, _timeout: Duration) -> io::Result<Duration> {
-        match self.never {}
+    pub fn ping(&self, addr: SocketAddr, trust: &ServerTrust, timeout: Duration) -> io::Result<Duration> {
+        self.handle.block_on(self.ping_future(addr, trust, timeout))
+    }
+
+    /// Pings every candidate at once; results in candidate order.
+    pub fn ping_all(
+        &self,
+        candidates: &[SocketAddr],
+        trust: &ServerTrust,
+        timeout: Duration,
+    ) -> Vec<io::Result<Duration>> {
+        let tasks: Vec<_> =
+            candidates.iter().map(|&addr| self.handle.spawn(self.ping_future(addr, trust, timeout))).collect();
+        tasks
+            .into_iter()
+            .map(|task| self.handle.block_on(task).unwrap_or_else(|error| Err(io::Error::other(error))))
+            .collect()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        match self.never {}
+        self.shared.local_addr()
     }
 
     /// Moves the endpoint to a fresh socket (`None`: `[::]:0`); clients migrate their connections.
-    pub fn rebind(&self, _addr: Option<SocketAddr>) -> io::Result<SocketAddr> {
-        match self.never {}
+    pub fn rebind(&self, addr: Option<SocketAddr>) -> io::Result<SocketAddr> {
+        self.shared.rebind_to(addr.unwrap_or_else(unspecified_v6))
     }
 
     pub fn close(&self) {
-        match self.never {}
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.endpoint.close(0u32.into(), b"endpoint closed");
+        self.shared.wake.notify_one();
+    }
+
+    /// The current UDP socket.
+    pub fn socket(&self) -> Arc<WatchedUdpSocket> {
+        self.shared.current_socket()
+    }
+
+    pub fn rebind_count(&self) -> u64 {
+        self.watchdog_stats().rebinds
+    }
+
+    pub fn watchdog_stats(&self) -> WatchdogStats {
+        *lock(&self.shared.stats)
+    }
+
+    /// Blocks until `done` holds for the watchdog counters or `timeout` passes; returns the last counters.
+    pub fn wait_watchdog(&self, timeout: Duration, mut done: impl FnMut(&WatchdogStats) -> bool) -> WatchdogStats {
+        let stats = lock(&self.shared.stats);
+        let (stats, _) = self
+            .shared
+            .stats_changed
+            .wait_timeout_while(stats, timeout, |stats| !done(stats))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *stats
+    }
+
+    /// Full server-certificate verifications this endpoint's client configs ran.
+    pub fn cert_verifications(&self) -> usize {
+        self.verifications.load(Ordering::Relaxed)
+    }
+
+    pub fn server_stats(&self) -> ServerStats {
+        let counters = &self.shared.server;
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        ServerStats {
+            retries: get(&counters.retries),
+            retries_ignored: get(&counters.retries_ignored),
+            gate_admitted: get(&counters.gate_admitted),
+            gate_refused: get(&counters.gate_refused),
+            handshakes_refused: get(&counters.handshakes_refused),
+            pings: get(&counters.pings),
+        }
+    }
+
+    /// Overrides the watchdog tick, the stall window (`None`: twice each connection's keepalive) and rebinding.
+    #[doc(hidden)]
+    pub fn set_watchdog_timing_for_test(&self, tick: Duration, stall_window: Option<Duration>, rebind: bool) {
+        *lock(&self.shared.timing) = WatchdogTiming { tick, stall_window, rebind };
+        self.shared.wake.notify_one();
+    }
+}
+
+async fn accept_loop(shared: Arc<EndpointShared>, parts: Arc<ServerParts>) {
+    let counters = &shared.server;
+    while let Some(incoming) = shared.endpoint.accept().await {
+        if !incoming.remote_address_validated() {
+            if lock(&parts.retry_budget).check_now(()) {
+                counters.retries.fetch_add(1, Ordering::Relaxed);
+                if let Err(error) = incoming.retry() {
+                    error.into_incoming().ignore();
+                }
+            } else {
+                counters.retries_ignored.fetch_add(1, Ordering::Relaxed);
+                incoming.ignore();
+            }
+            continue;
+        }
+        if !parts.addr_gate.admit_now(incoming.remote_address().ip()) {
+            counters.gate_refused.fetch_add(1, Ordering::Relaxed);
+            incoming.refuse();
+            continue;
+        }
+        counters.gate_admitted.fetch_add(1, Ordering::Relaxed);
+        let Ok(permit) = Arc::clone(&parts.handshakes).try_acquire_owned() else {
+            counters.handshakes_refused.fetch_add(1, Ordering::Relaxed);
+            incoming.refuse();
+            continue;
+        };
+        shared.runtime.spawn(handshake(Arc::clone(&shared), Arc::clone(&parts), incoming, permit));
+    }
+}
+
+async fn handshake(
+    shared: Arc<EndpointShared>,
+    parts: Arc<ServerParts>,
+    incoming: Incoming,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let Ok(connecting) = incoming.accept() else { return };
+    let conn = match connecting.await {
+        Ok(conn) => conn,
+        Err(_) => return,
+    };
+    drop(permit);
+    let role = conn
+        .handshake_data()
+        .and_then(|data| data.downcast::<HandshakeData>().ok())
+        .and_then(|data| data.protocol)
+        .and_then(|alpn| AlpnRole::from_alpn(&alpn));
+    let role = match role {
+        Some(AlpnRole::Ping) => {
+            shared.server.pings.fetch_add(1, Ordering::Relaxed);
+            conn.close(0u32.into(), b"");
+            return;
+        }
+        Some(role) => role,
+        None => {
+            conn.close(STREAM_ROLE_ERROR_CODE.into(), b"unsupported ALPN");
+            return;
+        }
+    };
+    if role == AlpnRole::Gs {
+        conn.set_max_concurrent_bi_streams(VarInt::from_u32(config::GS_MAX_BIDI_STREAMS));
+    }
+    let Some(runtime) = parts.runtime.upgrade() else { return };
+    let info = Arc::new(ConnInfo::new(conn, role, Arc::clone(&shared), runtime));
+    let (sender, mut receiver) = tokio_mpsc::unbounded_channel();
+    let gateway_roles = role == AlpnRole::Gateway && parts.enforce_gateway_roles;
+    shared.runtime.spawn(accept_streams(Arc::clone(&info), sender, gateway_roles));
+    let first = match tokio::time::timeout(FIRST_STREAM_DEADLINE, receiver.recv()).await {
+        Ok(Some(first)) => first,
+        _ => {
+            info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"no stream opened");
+            info.released.notify_one();
+            return;
+        }
+    };
+    let incoming = IncomingStreams { first: Some(first), rest: receiver };
+    let conn = QuicConn { inner: Arc::new(ConnHandle { info, incoming: Some(Mutex::new(incoming)) }) };
+    if let Err(mpsc::TrySendError::Full(conn) | mpsc::TrySendError::Disconnected(conn)) = parts.listener.try_send(conn)
+    {
+        conn.close(LISTENER_BUSY_ERROR_CODE, b"listener busy");
+    }
+}
+
+/// Accepts a server connection's bidirectional streams; on `d2-gateway/1` also applies the stream roles.
+async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender<QuicStream>, gateway_roles: bool) {
+    let mcp_active = Arc::new(AtomicBool::new(false));
+    loop {
+        let event = race(
+            info.conn.accept_bi(),
+            race(info.released.notified(), async {
+                if gateway_roles { info.conn.accept_uni().await.is_ok() } else { std::future::pending().await }
+            }),
+        )
+        .await;
+        let (mut send, mut recv) = match event {
+            Either::Left(Ok(pair)) => pair,
+            Either::Left(Err(_)) | Either::Right(Either::Left(())) => return,
+            Either::Right(Either::Right(true)) => {
+                info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"unidirectional stream on gateway");
+                return;
+            }
+            Either::Right(Either::Right(false)) => return,
+        };
+        let is_mcp = gateway_roles && send.id().index() > 0;
+        if is_mcp && mcp_active.swap(true, Ordering::AcqRel) {
+            let _ = send.reset(MCP_BUSY_ERROR_CODE.into());
+            let _ = recv.stop(MCP_BUSY_ERROR_CODE.into());
+            continue;
+        }
+        let stream = QuicStream::spawn(Arc::clone(&info), send, recv);
+        if gateway_roles && !is_mcp {
+            stream.close_connection_on_end();
+        }
+        if is_mcp {
+            let active = Arc::clone(&mcp_active);
+            stream.set_release_hook(Box::new(move || active.store(false, Ordering::Release)));
+        }
+        if sender.send(stream).is_err() {
+            return;
+        }
     }
 }
 
 /// One QUIC connection; clones share it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct QuicConn {
-    never: Infallible,
+    inner: Arc<ConnHandle>,
+}
+
+impl fmt::Debug for QuicConn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicConn")
+            .field("conn_id", &self.conn_id())
+            .field("alpn", &self.inner.info.alpn.as_deref().map(String::from_utf8_lossy))
+            .finish_non_exhaustive()
+    }
 }
 
 impl QuicConn {
-    pub fn open_bi(&self) -> io::Result<QuicStream> {
-        match self.never {}
+    fn info(&self) -> &ConnInfo {
+        &self.inner.info
     }
 
+    pub fn open_bi(&self) -> io::Result<QuicStream> {
+        let info = &self.inner.info;
+        let (send, recv) = info.runtime.block_on(info.conn.open_bi()).map_err(|error| io_connection_error(&error))?;
+        Ok(QuicStream::spawn(Arc::clone(info), send, recv))
+    }
+
+    /// The next stream the peer opened; on a server connection the first one is ready at accept time.
     pub fn accept_bi(&self) -> io::Result<QuicStream> {
-        match self.never {}
+        let info = &self.inner.info;
+        let Some(incoming) = &self.inner.incoming else {
+            let (send, recv) =
+                info.runtime.block_on(info.conn.accept_bi()).map_err(|error| io_connection_error(&error))?;
+            return Ok(QuicStream::spawn(Arc::clone(info), send, recv));
+        };
+        let mut incoming = lock(incoming);
+        if let Some(first) = incoming.first.take() {
+            return Ok(first);
+        }
+        incoming.rest.blocking_recv().ok_or_else(|| match info.conn.close_reason() {
+            Some(error) => io_connection_error(&error),
+            None => io::Error::new(io::ErrorKind::NotConnected, "QUIC connection accepts no more streams"),
+        })
     }
 
     pub fn conn_id(&self) -> ConnId {
-        match self.never {}
+        self.info().conn_id
     }
 
     /// The TLS exporter under [`CHANNEL_BINDING_LABEL`], equal to the TCP-TLS realm-proof binding.
     pub fn channel_binding(&self) -> io::Result<[u8; 32]> {
-        match self.never {}
+        export_channel_binding(&self.info().conn)
     }
 
     pub fn peer_fingerprint(&self) -> Option<[u8; 32]> {
-        match self.never {}
+        self.info().peer_fingerprint
     }
 
     /// The peer's current address; observational only.
     pub fn remote_address(&self) -> SocketAddr {
-        match self.never {}
+        self.info().conn.remote_address()
     }
 
     pub fn alpn(&self) -> Option<Vec<u8>> {
-        match self.never {}
+        self.info().alpn.clone()
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.info().conn.rtt()
+    }
+
+    pub fn stats(&self) -> quinn::ConnectionStats {
+        self.info().conn.stats()
     }
 
     pub fn is_closed(&self) -> bool {
-        match self.never {}
+        self.info().conn.close_reason().is_some()
     }
 
-    pub fn close(&self, _code: u32, _reason: &[u8]) {
-        match self.never {}
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        self.info().conn.close(code.into(), reason);
+    }
+
+    /// Grants an authenticated `d2-node/1` peer its uni-stream credit and large windows.
+    pub fn promote_authenticated_node(&self) -> io::Result<()> {
+        if self.info().alpn.as_deref() != Some(ALPN_NODE) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "only d2-node/1 connections are promoted"));
+        }
+        let conn = &self.info().conn;
+        conn.set_max_concurrent_uni_streams(VarInt::from_u32(config::NODE_MAX_UNI_STREAMS));
+        conn.set_receive_window(VarInt::from_u32(config::NODE_RECEIVE_WINDOW));
+        conn.set_send_window(config::NODE_SEND_WINDOW);
+        Ok(())
     }
 }
 
+struct ListenerShared {
+    receiver: Mutex<mpsc::Receiver<QuicConn>>,
+    nonblocking: AtomicBool,
+    endpoint: Arc<EndpointShared>,
+}
+
 /// Accepts connections on a server endpoint; `accept` yields each connection's first bidirectional stream.
-#[derive(Debug)]
 pub struct QuicListener {
-    never: Infallible,
+    shared: Arc<ListenerShared>,
+    _runtime: Arc<RuntimeHolder>,
+}
+
+impl fmt::Debug for QuicListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicListener").field("local_addr", &self.local_addr().ok()).finish_non_exhaustive()
+    }
 }
 
 impl QuicListener {
     pub fn try_clone(&self) -> io::Result<QuicListener> {
-        match self.never {}
+        Ok(Self { shared: Arc::clone(&self.shared), _runtime: Arc::clone(&self._runtime) })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        match self.never {}
+        self.shared.endpoint.local_addr()
     }
 
+    /// The next connection's first stream only; multi-stream protocols use [`accept_conn`](Self::accept_conn).
     pub fn accept(&self) -> io::Result<(PeerStream, SocketAddr)> {
-        match self.never {}
+        let conn = self.accept_conn()?;
+        let stream = conn.accept_bi()?;
+        Ok((PeerStream::Quic(stream), conn.remote_address()))
     }
 
     pub fn accept_conn(&self) -> io::Result<QuicConn> {
-        match self.never {}
+        let closed = || io::Error::new(io::ErrorKind::NotConnected, "QUIC endpoint closed");
+        if self.shared.nonblocking.load(Ordering::Acquire) {
+            let receiver = self.shared.receiver.try_lock().map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+            return receiver.try_recv().map_err(|error| match error {
+                mpsc::TryRecvError::Empty => io::ErrorKind::WouldBlock.into(),
+                mpsc::TryRecvError::Disconnected => closed(),
+            });
+        }
+        lock(&self.shared.receiver).recv().map_err(|_| closed())
     }
 
-    pub fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
-        match self.never {}
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.shared.nonblocking.store(nonblocking, Ordering::Release);
+        Ok(())
     }
 }

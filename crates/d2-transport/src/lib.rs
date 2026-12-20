@@ -144,9 +144,13 @@ impl ServerTrust {
     }
 }
 
-/// `<64 lowercase hex digits>.d2.invalid`.
+/// `<first 32 lowercase hex digits>.<last 32 lowercase hex digits>.d2.invalid`.
+///
+/// Split into two 32-character labels to stay within the 63-octet RFC 1035 DNS label limit enforced by
+/// `rustls-pki-types`.
 pub fn format_pinned_server_name(fingerprint: &[u8; 32]) -> String {
-    format!("{}{PINNED_SERVER_NAME_SUFFIX}", format_fingerprint_hex(fingerprint))
+    let hex = format_fingerprint_hex(fingerprint);
+    format!("{}.{}{PINNED_SERVER_NAME_SUFFIX}", &hex[..32], &hex[32..])
 }
 
 /// Parses exactly 64 hex digits (either case).
@@ -651,7 +655,8 @@ mod tests {
         assert_eq!(parse_fingerprint_hex(&hex[..62]), None);
         assert_eq!(parse_fingerprint_hex(&format!("{}zz", &hex[..62])), None);
         let name = ServerTrust::Pinned { fingerprint: fp }.server_name();
-        assert_eq!(name, format!("{hex}.d2.invalid"));
+        assert_eq!(name, format!("{}.{}.d2.invalid", &hex[..32], &hex[32..]));
+        assert!(name.split('.').all(|label| !label.is_empty() && label.len() <= 63));
     }
 
     #[test]

@@ -4,9 +4,73 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
+
+use quinn::congestion::{BbrConfig, CubicConfig};
+use quinn::{IdleTimeout, TransportConfig, VarInt};
 
 use super::{ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, Identity};
 use crate::limits::AddrGate;
+
+const KIB: u32 = 1024;
+const MIB: u32 = 1024 * KIB;
+
+/// Initial server credit (every ALPN): BNCS plus one MCP stream.
+pub const SERVER_MAX_BIDI_STREAMS: u32 = 2;
+pub const SERVER_STREAM_RECEIVE_WINDOW: u32 = MIB;
+/// Bounds an unauthenticated connection's buffered data.
+pub const SERVER_RECEIVE_WINDOW: u32 = 512 * KIB;
+pub const SERVER_SEND_WINDOW: u64 = MIB as u64;
+pub const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// `d2-gs/1` narrows to its single game stream after dispatch.
+pub const GS_MAX_BIDI_STREAMS: u32 = 1;
+/// `d2-node/1` credit and windows once the node is authenticated.
+pub const NODE_MAX_UNI_STREAMS: u32 = 16;
+pub const NODE_RECEIVE_WINDOW: u32 = 8 * MIB;
+pub const NODE_SEND_WINDOW: u64 = 8 * MIB as u64;
+/// The handshake RTT guess when the client has no ping sample.
+pub const DEFAULT_INITIAL_RTT: Duration = Duration::from_millis(333);
+
+fn idle_timeout(duration: Duration) -> Option<IdleTimeout> {
+    Some(IdleTimeout::try_from(duration).expect("idle timeouts fit a VarInt"))
+}
+
+fn apply_congestion(transport: &mut TransportConfig, congestion: CongestionControl) {
+    match congestion {
+        CongestionControl::Cubic => transport.congestion_controller_factory(Arc::new(CubicConfig::default())),
+        CongestionControl::Bbr => transport.congestion_controller_factory(Arc::new(BbrConfig::default())),
+    };
+}
+
+/// The server endpoint's transport, shared by every ALPN until dispatch narrows or widens it.
+pub fn server_transport_config(congestion: CongestionControl) -> TransportConfig {
+    let mut transport = TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(VarInt::from_u32(SERVER_MAX_BIDI_STREAMS))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(SERVER_STREAM_RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(SERVER_RECEIVE_WINDOW))
+        .send_window(SERVER_SEND_WINDOW)
+        .max_idle_timeout(idle_timeout(SERVER_IDLE_TIMEOUT));
+    apply_congestion(&mut transport, congestion);
+    transport
+}
+
+/// A client connection's transport: the role's keepalive and idle timeout, and the initial RTT.
+pub fn client_transport_config(
+    role: AlpnRole,
+    initial_rtt: Option<Duration>,
+    congestion: CongestionControl,
+) -> TransportConfig {
+    let (keepalive, idle) = role.client_timing();
+    let mut transport = TransportConfig::default();
+    transport
+        .keep_alive_interval(Some(keepalive))
+        .max_idle_timeout(idle_timeout(idle))
+        .initial_rtt(initial_rtt.unwrap_or(DEFAULT_INITIAL_RTT));
+    apply_congestion(&mut transport, congestion);
+    transport
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CongestionControl {
@@ -66,6 +130,16 @@ impl AlpnRole {
 
     pub fn from_alpn(alpn: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|role| role.alpn() == alpn)
+    }
+
+    /// The client's `(keepalive interval, idle timeout)`; the server's 120 s idle bounds it from above.
+    pub fn client_timing(self) -> (Duration, Duration) {
+        let secs = Duration::from_secs;
+        match self {
+            Self::Gs | Self::Node => (secs(5), secs(30)),
+            Self::Gateway => (secs(15), secs(120)),
+            Self::Ping => (secs(2), secs(10)),
+        }
     }
 }
 
@@ -142,5 +216,8 @@ mod tests {
         assert_eq!(AlpnRole::from_alpn(b"h3"), None);
         assert_eq!("bbr".parse::<CongestionControl>(), Ok(CongestionControl::Bbr));
         assert!("reno".parse::<CongestionControl>().is_err());
+        assert_eq!(AlpnRole::Gs.client_timing(), (Duration::from_secs(5), Duration::from_secs(30)));
+        assert_eq!(AlpnRole::Gateway.client_timing(), (Duration::from_secs(15), Duration::from_secs(120)));
+        assert_eq!(AlpnRole::Ping.client_timing(), (Duration::from_secs(2), Duration::from_secs(10)));
     }
 }
