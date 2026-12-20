@@ -27,3 +27,8 @@ pub mod session;
 pub mod statstring;
 pub mod udp;
 pub mod wire;
+
+#[cfg(feature = "client")]
+pub use session::JoinEndpoint;
+#[cfg(all(feature = "client", feature = "quic"))]
+pub use session::QuicJoinTarget;

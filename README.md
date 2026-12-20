@@ -113,6 +113,8 @@ crates/
   d2-realm    realm control links (D2CS, D2GS, D2DBS, bnetd), decode only
   d2-compat   hand-written rules that fit a later build's text tables to the 1.14d wire and content;
               no dependencies, no table rows
+  d2-transport  TCP or QUIC peer streams for the realm protocols, transport policy, address helpers, the GS
+              preface and rate limits; std only unless the `quic` feature is on
 tools/
   d2hero      test-character command line tool on top of d2-save
 ```
@@ -122,8 +124,9 @@ tools/
 | `d2-tables` | `d2-bits`, `d2-mpq` |
 | `d2-items` | `d2-bits`, `d2-tables` |
 | `d2-save` | `d2-bits`, `d2-tables`, `d2-items` |
-| `d2-gs` | `d2-bits`, `d2-tables`, `d2-items` |
-| `d2-bnet`, `d2-realm` | `d2-bits` |
+| `d2-gs` | `d2-bits`, `d2-tables`, `d2-items`, `d2-transport` |
+| `d2-bnet` | `d2-bits`, `d2-transport` |
+| `d2-realm` | `d2-bits` |
 
 `d2-gs` and `d2-bnet` have two direction features, both on by default:
 

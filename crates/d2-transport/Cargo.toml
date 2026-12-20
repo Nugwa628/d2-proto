@@ -1,0 +1,38 @@
+[package]
+name = "d2-transport"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+publish = false
+description = "Transport seam for the realm protocols: TCP or QUIC peer streams, transport policy, UDP and address helpers, the GS preface and rate limits"
+
+[features]
+default = []
+# QUIC realm transport (quinn with the ring provider). Off by default: without it the crate is std only.
+quic = [
+    "dep:quinn",
+    "dep:tokio",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-webpki",
+    "dep:rcgen",
+    "dep:socket2",
+    "dep:sha2",
+    "dep:bytes",
+    "dep:ring",
+]
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "net"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"], optional = true }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"], optional = true }
+socket2 = { version = "0.6", optional = true }
+sha2 = { version = "0.10", optional = true }
+bytes = { version = "1", optional = true }
+ring = { version = "0.17", optional = true }
+
+[dev-dependencies]
+d2-realm-tls = { path = "../d2-realm-tls" }

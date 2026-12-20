@@ -12,6 +12,7 @@ d2-save = { path = "../d2-save" }
 d2-bits = { path = "../d2-bits" }
 d2-tables = { path = "../d2-tables" }
 d2-items = { path = "../d2-items" }
+d2-transport = { path = "../d2-transport" }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 
@@ -29,6 +30,8 @@ server = []
 fixtures = []
 # Structured serde JSON adapters for on-demand mod packet inspection, mutation, and injection.
 serde = ["dep:serde", "dep:serde_json"]
+# The QUIC realm transport for the game stream (`d2_transport::quic`).
+quic = ["d2-transport/quic"]
 
 # The integration tests check both directions (round trips), so they need both features.
 

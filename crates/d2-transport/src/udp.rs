@@ -1,0 +1,278 @@
+//! Address helpers: canonical forms, dual-stack mapping, host:port parsing, Happy Eyeballs order, UDP binding.
+
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
+
+/// Folds an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to plain IPv4.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    ip.to_canonical()
+}
+
+pub fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonical_ip(addr.ip()), addr.port())
+}
+
+/// Maps an IPv4 destination to `::ffff:a.b.c.d` for a dual-stack `[::]` socket; IPv6 passes unchanged.
+pub fn ensure_ipv6(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)),
+        SocketAddr::V6(_) => addr,
+    }
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn parse_port(text: &str, input: &str) -> io::Result<u16> {
+    match text.parse::<u16>() {
+        Ok(port) if port != 0 && text.bytes().all(|b| b.is_ascii_digit()) => Ok(port),
+        _ => Err(invalid(format!("bad port in {input:?}"))),
+    }
+}
+
+/// Splits `host[:port]`, `a.b.c.d[:port]`, a bare IPv6 literal or `[v6][:port]`; the host comes back unbracketed.
+pub fn parse_host_port(input: &str, default_port: u16) -> io::Result<(String, u16)> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Err(invalid("empty address".to_owned()));
+    }
+    if let Some(rest) = text.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or_else(|| invalid(format!("unclosed bracket in {input:?}")))?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(invalid(format!("not an IPv6 literal in {input:?}")));
+        }
+        let port = match after {
+            "" => default_port,
+            _ => parse_port(
+                after.strip_prefix(':').ok_or_else(|| invalid(format!("junk after bracket in {input:?}")))?,
+                input,
+            )?,
+        };
+        return Ok((host.to_owned(), port));
+    }
+    if text.contains(['[', ']']) || text.contains(char::is_whitespace) {
+        return Err(invalid(format!("malformed address {input:?}")));
+    }
+    match text.matches(':').count() {
+        0 => Ok((text.to_owned(), default_port)),
+        1 => {
+            let (host, port) = text.split_once(':').expect("one colon");
+            if host.is_empty() {
+                return Err(invalid(format!("missing host in {input:?}")));
+            }
+            Ok((host.to_owned(), parse_port(port, input)?))
+        }
+        _ => match text.parse::<Ipv6Addr>() {
+            Ok(_) => Ok((text.to_owned(), default_port)),
+            Err(_) => Err(invalid(format!("malformed IPv6 address {input:?} (bracket it to add a port)"))),
+        },
+    }
+}
+
+/// RFC 8305 order: canonical, deduplicated, IPv6 first, then alternating families.
+pub fn interleave_happy_eyeballs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = Vec::new();
+    for addr in addrs.into_iter().map(canonical_addr) {
+        if !seen.contains(&addr) {
+            seen.push(addr);
+        }
+    }
+    let (mut v6, mut v4): (Vec<_>, Vec<_>) = seen.into_iter().partition(SocketAddr::is_ipv6);
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    v6.reverse();
+    v4.reverse();
+    loop {
+        match (v6.pop(), v4.pop()) {
+            (None, None) => return out,
+            (a, b) => out.extend(a.into_iter().chain(b)),
+        }
+    }
+}
+
+/// Resolves `host` (an IP literal or a name, A and AAAA) in Happy Eyeballs order.
+pub fn resolve_host_port(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![canonical_addr(SocketAddr::new(ip, port))]);
+    }
+    let addrs = interleave_happy_eyeballs((host, port).to_socket_addrs()?);
+    if addrs.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{host:?} resolved to no address")));
+    }
+    Ok(addrs)
+}
+
+/// Refuses addresses no endpoint can bind to or be reached at: multicast and IPv4 broadcast.
+pub fn validate_endpoint_ip(ip: IpAddr) -> io::Result<()> {
+    let ip = canonical_ip(ip);
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_multicast() || broadcast {
+        return Err(invalid(format!("{ip} is not a unicast endpoint address")));
+    }
+    Ok(())
+}
+
+/// Binds a nonblocking UDP socket: IPv6 is dual-stack (`IPV6_V6ONLY` off); `[::]` falls back to IPv4 without IPv6.
+#[cfg(feature = "quic")]
+pub fn bind_dual_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    fn bind(domain: Domain, addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        if domain == Domain::IPV6 {
+            socket.set_only_v6(false)?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        Ok(socket.into())
+    }
+
+    fn ipv6_unavailable(error: &io::Error) -> bool {
+        matches!(error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+            || error.raw_os_error() == Some(EAFNOSUPPORT)
+    }
+
+    #[cfg(windows)]
+    const EAFNOSUPPORT: i32 = 10047;
+    #[cfg(not(windows))]
+    const EAFNOSUPPORT: i32 = 97;
+
+    match addr {
+        SocketAddr::V4(_) => bind(Domain::IPV4, addr),
+        SocketAddr::V6(v6) => match bind(Domain::IPV6, addr) {
+            Err(error) if v6.ip().is_unspecified() && ipv6_unavailable(&error) => {
+                bind(Domain::IPV4, SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), v6.port()))
+            }
+            result => result,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn sa(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn canonical_folds_mapped() {
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(canonical_ip(mapped), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(canonical_ip(v6), v6);
+        assert_eq!(canonical_addr(sa("[::ffff:192.0.2.10]:4000")), sa("192.0.2.10:4000"));
+    }
+
+    #[test]
+    fn ensure_ipv6_maps_v4() {
+        assert_eq!(ensure_ipv6(sa("192.0.2.7:6112")), sa("[::ffff:192.0.2.7]:6112"));
+        assert_eq!(ensure_ipv6(sa("[2001:db8::1]:6112")), sa("[2001:db8::1]:6112"));
+        assert_eq!(canonical_addr(ensure_ipv6(sa("192.0.2.7:1"))), sa("192.0.2.7:1"));
+    }
+
+    #[test]
+    fn parses_host_port_forms() {
+        let ok = |input: &str| parse_host_port(input, 6112).unwrap();
+        assert_eq!(ok("::1"), ("::1".into(), 6112));
+        assert_eq!(ok("2001:db8::1"), ("2001:db8::1".into(), 6112));
+        assert_eq!(ok("[::1]"), ("::1".into(), 6112));
+        assert_eq!(ok("[::1]:4000"), ("::1".into(), 4000));
+        assert_eq!(ok("[2001:db8::1]:65535"), ("2001:db8::1".into(), 65535));
+        assert_eq!(ok("192.0.2.7"), ("192.0.2.7".into(), 6112));
+        assert_eq!(ok("192.0.2.7:4000"), ("192.0.2.7".into(), 4000));
+        assert_eq!(ok("realm.example.org"), ("realm.example.org".into(), 6112));
+        assert_eq!(ok(" realm.example.org:6200 "), ("realm.example.org".into(), 6200));
+    }
+
+    #[test]
+    fn rejects_malformed_host_port() {
+        for bad in [
+            "",
+            "   ",
+            "[::1",
+            "[::1]x",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:+80",
+            "[not-v6]:80",
+            "[192.0.2.7]:80",
+            "::1]",
+            "host:",
+            ":4000",
+            "host:port",
+            "host:-1",
+            "a b:1",
+            "1:2:3:4:5:6:7:8:9",
+            "2001:db8::1::2",
+        ] {
+            assert!(parse_host_port(bad, 6112).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_and_dedups() {
+        let order = interleave_happy_eyeballs([
+            sa("192.0.2.1:1"),
+            sa("[2001:db8::1]:1"),
+            sa("192.0.2.2:1"),
+            sa("[::ffff:192.0.2.1]:1"),
+            sa("[2001:db8::2]:1"),
+            sa("[2001:db8::3]:1"),
+            sa("[2001:db8::1]:1"),
+        ]);
+        assert_eq!(
+            order,
+            vec![
+                sa("[2001:db8::1]:1"),
+                sa("192.0.2.1:1"),
+                sa("[2001:db8::2]:1"),
+                sa("192.0.2.2:1"),
+                sa("[2001:db8::3]:1"),
+            ]
+        );
+        assert_eq!(interleave_happy_eyeballs([sa("192.0.2.1:1")]), vec![sa("192.0.2.1:1")]);
+        assert!(interleave_happy_eyeballs([]).is_empty());
+    }
+
+    #[test]
+    fn resolves_literals_without_lookup() {
+        assert_eq!(resolve_host_port("::ffff:127.0.0.1", 9).unwrap(), vec![sa("127.0.0.1:9")]);
+        assert_eq!(resolve_host_port("::1", 9).unwrap(), vec![sa("[::1]:9")]);
+        assert!(!resolve_host_port("localhost", 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn endpoint_ip_validation() {
+        assert!(validate_endpoint_ip(Ipv4Addr::new(224, 0, 0, 1).into()).is_err());
+        for bad in ["255.255.255.255", "ff02::1", "::ffff:255.255.255.255"] {
+            assert!(validate_endpoint_ip(bad.parse().unwrap()).is_err(), "{bad}");
+        }
+        for good in ["0.0.0.0", "::", "127.0.0.1", "2001:db8::1", "192.0.2.255"] {
+            assert!(validate_endpoint_ip(good.parse().unwrap()).is_ok(), "{good}");
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn binds_dual_stack() {
+        let socket = bind_dual_udp(sa("[::]:0")).unwrap();
+        let local = socket.local_addr().unwrap();
+        assert_ne!(local.port(), 0);
+        let v4 = bind_dual_udp(sa("127.0.0.1:0")).unwrap();
+        assert!(v4.local_addr().unwrap().is_ipv4());
+        if local.is_ipv6() {
+            let target = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), local.port());
+            v4.send_to(b"ping", target).unwrap();
+            let mut buf = [0; 8];
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let (n, from) = socket.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"ping");
+            assert_eq!(canonical_addr(from), v4.local_addr().unwrap());
+        }
+    }
+}

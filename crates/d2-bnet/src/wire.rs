@@ -6,7 +6,7 @@
 //! decode and encode unchanged. Statstrings and other binary strings stay `CBytes`.
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
@@ -243,6 +243,91 @@ impl From<Ipv4Addr> for Ipv4 {
 /// A big-endian (network order) port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PortBe(pub u16);
+
+/// An endpoint candidate: `{ u8 family (4|6), [u8; 16] address, u16 port (big endian) }`, 19 bytes.
+///
+/// IPv4 fills the first four address bytes and zeroes the rest; IPv6 never holds an IPv4-mapped address
+/// (`::ffff:0:0/96`), which has one canonical form, IPv4. A zero port, an IPv6 flow label or a scope id is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockAddr(pub SocketAddr);
+
+impl SockAddr {
+    /// The encoded size of one candidate.
+    pub const LEN: usize = 19;
+
+    pub fn addr(self) -> SocketAddr {
+        self.0
+    }
+
+    pub fn encode(self, w: &mut Writer) -> WireResult<()> {
+        const FIELD: &str = "endpoint";
+        if self.0.port() == 0 {
+            return Err(WireError::InvalidValue { field: FIELD });
+        }
+        let mut address = [0u8; 16];
+        let family = match self.0.ip() {
+            IpAddr::V4(ip) => {
+                address[..4].copy_from_slice(&ip.octets());
+                4
+            }
+            IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => return Err(WireError::InvalidValue { field: FIELD }),
+            IpAddr::V6(_) if matches!(self.0, SocketAddr::V6(v6) if v6.flowinfo() != 0 || v6.scope_id() != 0) => {
+                return Err(WireError::InvalidValue { field: FIELD });
+            }
+            IpAddr::V6(ip) => {
+                address = ip.octets();
+                6
+            }
+        };
+        w.u8(family);
+        w.bytes(&address);
+        w.u16_be(self.0.port());
+        Ok(())
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> WireResult<Self> {
+        const FIELD: &str = "endpoint";
+        let family = r.u8(FIELD)?;
+        let address: [u8; 16] = r.array(FIELD)?;
+        let port = r.u16_be(FIELD)?;
+        let ip = match family {
+            4 if address[4..].iter().all(|&b| b == 0) => IpAddr::V4(Ipv4Addr::new(address[0], address[1], address[2], address[3])),
+            6 => {
+                let ip = Ipv6Addr::from(address);
+                if ip.to_ipv4_mapped().is_some() {
+                    return Err(WireError::InvalidValue { field: FIELD });
+                }
+                IpAddr::V6(ip)
+            }
+            _ => return Err(WireError::InvalidValue { field: FIELD }),
+        };
+        if port == 0 {
+            return Err(WireError::InvalidValue { field: FIELD });
+        }
+        Ok(Self(SocketAddr::new(ip, port)))
+    }
+}
+
+impl From<SocketAddr> for SockAddr {
+    fn from(value: SocketAddr) -> Self {
+        Self(value)
+    }
+}
+
+impl From<SockAddr> for SocketAddr {
+    fn from(value: SockAddr) -> Self {
+        value.0
+    }
+}
+
+impl Field for SockAddr {
+    fn put(&self, w: &mut Writer, _: &'static str) -> WireResult<()> {
+        self.encode(w)
+    }
+    fn get(r: &mut Reader<'_>, _: &'static str) -> WireResult<Self> {
+        Self::decode(r)
+    }
+}
 
 /// A field the message macro knows how to read and write.
 pub trait Field: Sized {

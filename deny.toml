@@ -34,6 +34,7 @@ confidence-threshold = 0.93
 # The allow list is the project policy, shared by the repositories; not every licence occurs in every graph.
 unused-allowed-license = "allow"
 
+# `ring` (d2-transport feature `quic`) is "Apache-2.0 AND ISC" as of 0.17.14, so it needs no exception.
 exceptions = [
     # TEMPORARY: the repository's own licence until the move to MIT (user goal, 2026-12-10). Our crates only, never
     # a third-party crate. Delete these lines when the repository is relicensed.
@@ -47,8 +48,24 @@ exceptions = [
     { allow = ["AGPL-3.0-or-later"], crate = "d2hero" },
     { allow = ["AGPL-3.0-or-later"], crate = "xtask" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-bnet" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-compat" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-mod" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-realm-tls" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-transport" },
 ]
 
 [licenses.private]
 # Our unpublished workspace crates are covered by the explicit exceptions above.
 ignore = false
+
+# Complement the licence gate: no wildcard version requirements, and crates only from crates.io.
+[bans]
+wildcards = "deny"
+# Our workspace crates (all `publish = false`) depend on each other by path without a version.
+allow-wildcard-paths = true
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -2,6 +2,11 @@
 use std::io::{self, Read, Write};
 #[cfg(feature = "client")]
 use std::net::{SocketAddr, TcpStream};
+
+#[cfg(feature = "client")]
+use d2_transport::PeerStream;
+#[cfg(feature = "client")]
+use d2_transport::preface::GsPreface;
 #[cfg(feature = "client")]
 use std::time::Duration;
 
@@ -455,6 +460,76 @@ impl Session {
         Self::connect_uploading_with_mods(address, logon, &[], timeout, Some(profile), installed_mods)
     }
 
+    /// Like [`Self::connect`] on a stream the caller already connected (TCP or QUIC). A QUIC stream first gets the
+    /// empty [`GsPreface`]; a TCP stream gets none, so its bytes equal [`Self::connect`]'s.
+    pub fn connect_over(stream: PeerStream, logon: &GameLogon<'_>, timeout: Duration) -> io::Result<Self> {
+        Self::connect_uploading_over(stream, logon, &[], timeout, None, &[]).map_err(mod_negotiation_to_io)
+    }
+
+    /// Like [`Self::connect_realm_d2r`] over an existing stream (see [`Self::connect_over`]).
+    pub fn connect_realm_d2r_over(
+        stream: PeerStream,
+        logon: &GameLogon<'_>,
+        timeout: Duration,
+        profile: crate::d2r::Profile,
+    ) -> io::Result<Self> {
+        Self::connect_realm_d2r_with_mods_over(stream, logon, timeout, profile, &[]).map_err(mod_negotiation_to_io)
+    }
+
+    /// Like [`Self::connect_realm_d2r_with_mods`] over an existing stream (see [`Self::connect_over`]).
+    pub fn connect_realm_d2r_with_mods_over(
+        stream: PeerStream,
+        logon: &GameLogon<'_>,
+        timeout: Duration,
+        profile: crate::d2r::Profile,
+        installed_mods: &[crate::d2r::ClientModEntry],
+    ) -> Result<Self, crate::d2r::ModNegotiationError> {
+        if profile.capabilities != crate::d2r::ALL_CAPABILITIES {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected the native realm profile").into());
+        }
+        Self::connect_uploading_over(stream, logon, &[], timeout, Some(profile), installed_mods)
+    }
+
+    /// Like [`Self::connect_realm_stash_d2r`] over an existing stream (see [`Self::connect_over`]).
+    pub fn connect_realm_stash_d2r_over(
+        stream: PeerStream,
+        logon: &GameLogon<'_>,
+        timeout: Duration,
+        profile: crate::d2r::Profile,
+    ) -> io::Result<Self> {
+        Self::connect_realm_stash_d2r_with_mods_over(stream, logon, timeout, profile, &[])
+            .map_err(mod_negotiation_to_io)
+    }
+
+    /// Like [`Self::connect_realm_stash_d2r_with_mods`] over an existing stream (see [`Self::connect_over`]).
+    pub fn connect_realm_stash_d2r_with_mods_over(
+        stream: PeerStream,
+        logon: &GameLogon<'_>,
+        timeout: Duration,
+        profile: crate::d2r::Profile,
+        installed_mods: &[crate::d2r::ClientModEntry],
+    ) -> Result<Self, crate::d2r::ModNegotiationError> {
+        if !profile.shared_stash() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected shared stash profile").into());
+        }
+        Self::connect_uploading_over(stream, logon, &[], timeout, Some(profile), installed_mods)
+    }
+
+    /// Continue a native realm join on a stream whose `D2RX`, `0xED` and `0xE9`–`0xEB` exchange the caller ran with
+    /// [`crate::d2r::negotiate_client_proof_and_mods`] (after [`write_gs_preface`] on QUIC): read the greeting and
+    /// send the login. A base profile without capabilities is the classic 1.14d wire, so the session reports no
+    /// [`Self::d2r_profile`] then.
+    pub fn resume_after_proof(
+        stream: PeerStream,
+        logon: &GameLogon<'_>,
+        outcome: crate::d2r::ProofOutcome,
+    ) -> io::Result<Self> {
+        let profile = (outcome.base_profile.capabilities != 0).then_some(outcome.base_profile);
+        let request = logon.encode_for(profile)?;
+        Self::join_uploading(stream, &request, logon.character_name, &[], profile, outcome.manifest_accepted)
+            .map_err(mod_negotiation_to_io)
+    }
+
     /// Wait for both the matching result and, on success, its following checkpoint.
     pub fn send_shared_stash(&mut self, request: &crate::stash::Request) -> io::Result<()> {
         if !self.profile.is_some_and(crate::d2r::Profile::shared_stash) {
@@ -516,14 +591,41 @@ impl Session {
         installed_mods: &[crate::d2r::ClientModEntry],
     ) -> Result<Self, crate::d2r::ModNegotiationError> {
         let request = logon.encode_for(profile)?;
-        let (tcp, mod_manifest) =
+        let (stream, mod_manifest) =
             connect_socket_with_mods(address, timeout, profile, installed_mods)?;
-        let mut stream = crate::d2gs_compression::Inbound::new(crate::d2gs_capture::Wire::new(tcp));
+        Self::join_uploading(stream, &request, logon.character_name, upload, profile, mod_manifest)
+    }
+
+    fn connect_uploading_over(
+        stream: PeerStream,
+        logon: &GameLogon<'_>,
+        upload: &[Vec<u8>],
+        timeout: Duration,
+        profile: Option<crate::d2r::Profile>,
+        installed_mods: &[crate::d2r::ClientModEntry],
+    ) -> Result<Self, crate::d2r::ModNegotiationError> {
+        let request = logon.encode_for(profile)?;
+        if let Some(profile) = profile {
+            profile.validate()?;
+        }
+        let (stream, mod_manifest) = negotiate_stream_with_mods(stream, timeout, profile, installed_mods)?;
+        Self::join_uploading(stream, &request, logon.character_name, upload, profile, mod_manifest)
+    }
+
+    fn join_uploading(
+        stream: PeerStream,
+        request: &[u8; 37],
+        character_name: &str,
+        upload: &[Vec<u8>],
+        profile: Option<crate::d2r::Profile>,
+        mod_manifest: Option<crate::d2r::ModManifest>,
+    ) -> Result<Self, crate::d2r::ModNegotiationError> {
+        let mut stream = crate::d2gs_compression::Inbound::new(crate::d2gs_capture::Wire::new(stream));
         let mut headers = PacketHeaders::new(
             (std::env::var_os("D2R_PACKET_HEADERS").as_deref() == Some(std::ffi::OsStr::new("1")))
                 .then(io::stderr),
         );
-        let flags = enter_uploading(&mut stream, &request, upload, &mut headers)?;
+        let flags = enter_uploading(&mut stream, request, upload, &mut headers)?;
         Ok(Self {
             stream,
             profile,
@@ -533,7 +635,7 @@ impl Session {
             headers,
             combat_attribution: combat_attribution::Trace::configured(
                 std::env::var_os(combat_attribution::ENV).as_deref(),
-                logon.character_name,
+                character_name,
             ),
             flags,
             commands_written: 0,
@@ -547,6 +649,17 @@ impl Session {
     /// Wake a client event loop periodically while keeping incomplete packet bytes buffered.
     pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
         self.stream.set_read_timeout(Some(timeout))
+    }
+
+    /// True when this session runs over a QUIC stream.
+    pub fn is_quic(&self) -> bool {
+        self.stream.is_quic()
+    }
+
+    /// Finishes the send side and waits up to `timeout` for the peer to acknowledge queued bytes
+    /// and close, so terminal commands such as [`Command::Leave`] are not lost on drop.
+    pub fn finish_and_drain(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stream.finish_and_drain(timeout)
     }
 
     pub fn send_item(&mut self, command: &crate::item_commands::ItemCommand) -> io::Result<()> {
@@ -1634,7 +1747,7 @@ fn connect_socket(
     address: SocketAddr,
     timeout: Duration,
     profile: Option<crate::d2r::Profile>,
-) -> io::Result<TcpStream> {
+) -> io::Result<PeerStream> {
     connect_socket_with_mods(address, timeout, profile, &[])
         .map(|(stream, _)| stream)
         .map_err(mod_negotiation_to_io)
@@ -1646,14 +1759,26 @@ fn connect_socket_with_mods(
     timeout: Duration,
     profile: Option<crate::d2r::Profile>,
     installed_mods: &[crate::d2r::ClientModEntry],
-) -> Result<(TcpStream, Option<crate::d2r::ModManifest>), crate::d2r::ModNegotiationError> {
+) -> Result<(PeerStream, Option<crate::d2r::ModManifest>), crate::d2r::ModNegotiationError> {
     if let Some(profile) = profile {
         profile.validate()?;
     }
-    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+    let tcp = TcpStream::connect_timeout(&address, timeout)?;
+    negotiate_stream_with_mods(tcp.into(), timeout, profile, installed_mods)
+}
+
+/// Apply the join timeouts, write the QUIC preface and run the optional profile and mod negotiation.
+#[cfg(feature = "client")]
+fn negotiate_stream_with_mods(
+    mut stream: PeerStream,
+    timeout: Duration,
+    profile: Option<crate::d2r::Profile>,
+    installed_mods: &[crate::d2r::ClientModEntry],
+) -> Result<(PeerStream, Option<crate::d2r::ModManifest>), crate::d2r::ModNegotiationError> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;
+    write_gs_preface(&mut stream, None)?;
     let mod_manifest = if let Some(profile) = profile {
         let manifest = crate::d2r::negotiate_client_with_mods(&mut stream, profile, installed_mods)?;
         profile
@@ -1665,8 +1790,26 @@ fn connect_socket_with_mods(
     Ok((stream, mod_manifest))
 }
 
+/// Write the client's [`GsPreface`] (optionally carrying a join `ticket`) when `stream` is QUIC, and nothing on TCP.
+/// A QUIC stream is invisible to the server until its opener writes, so this goes before `D2RX` or the greeting.
 #[cfg(feature = "client")]
-fn probe_greeting(mut stream: TcpStream) -> io::Result<()> {
+pub fn write_gs_preface(stream: &mut PeerStream, ticket: Option<&[u8]>) -> io::Result<()> {
+    let quic = stream.is_quic();
+    write_preface_if(quic, stream, ticket)
+}
+
+#[cfg(feature = "client")]
+fn write_preface_if(quic: bool, out: &mut impl Write, ticket: Option<&[u8]>) -> io::Result<()> {
+    if !quic {
+        return Ok(());
+    }
+    let preface = ticket.map_or_else(GsPreface::empty, |ticket| GsPreface::with_ticket(ticket.to_vec()));
+    preface.write_to(out)?;
+    out.flush()
+}
+
+#[cfg(feature = "client")]
+fn probe_greeting(mut stream: impl Read) -> io::Result<()> {
     let mut first = [0; 1];
     stream.read_exact(&mut first)?;
     match first[0] {
@@ -3048,5 +3191,35 @@ mod wide_stat_tests {
                 assert_eq!(decode_world_typed_for_profile(&frame, D2r34Extended).unwrap(), expected);
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod preface_tests {
+    use super::{write_gs_preface, write_preface_if};
+    use d2_transport::{PeerStream, preface::GsPreface};
+    use std::io::Read;
+
+    #[test]
+    fn quic_writes_the_preface_and_tcp_writes_nothing() {
+        let mut out = Vec::new();
+        write_preface_if(false, &mut out, Some(b"ticket")).unwrap();
+        assert!(out.is_empty());
+        write_preface_if(true, &mut out, None).unwrap();
+        assert_eq!(out, GsPreface::empty().encode().unwrap());
+        assert_eq!(GsPreface::decode(&out).unwrap(), GsPreface::empty());
+        out.clear();
+        write_preface_if(true, &mut out, Some(b"ticket")).unwrap();
+        assert_eq!(GsPreface::decode(&out).unwrap().ticket, b"ticket");
+    }
+
+    #[test]
+    fn a_tcp_peer_stream_gets_no_preface_bytes() {
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        write_gs_preface(&mut client, None).unwrap();
+        drop(client);
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
     }
 }

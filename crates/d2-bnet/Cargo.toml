@@ -8,6 +8,7 @@ description = "Battle.net (BNCS), realm (MCP), file transfer (BNFTP) and UDP pro
 
 [dependencies]
 d2-bits = { path = "../d2-bits" }
+d2-transport = { path = "../d2-transport" }
 
 [features]
 default = ["client", "server"]
@@ -15,6 +16,8 @@ default = ["client", "server"]
 client = []
 # The Battle.net server: server-to-client encoders and client-to-server decoders.
 server = []
+# The QUIC realm transport for the Battle.net and realm sessions (`d2_transport::quic`).
+quic = ["d2-transport/quic"]
 
 # The wire tests check both directions (round trips) and the session tests run a scripted server, so they need
 # both features.

@@ -41,6 +41,7 @@ seq:
         mcp::char_list2: char_list2
         mcp::character_acts: character_acts
         mcp::terror_zones: terror_zones
+        mcp::join_game_endpoint: join_game_endpoint
         mcp::unnamed08: callback_data
         mcp::unnamed09: callback_data_skip
         mcp::unnamed0b: result
@@ -311,6 +312,55 @@ types:
         doc: Eligibility by difficulty. Normal bit 0, Nightmare bit 1 and Hell bit 2.
         valid:
           max: 7
+  join_game_endpoint:
+    doc: |
+      Optional gateway extension, version 1: where to dial the game node over QUIC. Sent before the MCP_JOINGAME
+      (0x04) it belongs to and correlated with it by `request_id`. Each candidate holds an address family (4 or 6),
+      a 16-byte address (IPv4 in the first four bytes, the rest zero) and a big-endian port.
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: flags
+        type: u1
+        doc: Bit 0 player hosted, bit 1 reissue; the other bits are reserved and zero.
+        valid:
+          max: 3
+      - id: request_id
+        type: u2
+      - id: num_candidates
+        type: u1
+        valid:
+          min: 1
+          max: 4
+      - id: candidates
+        type: endpoint_candidate
+        repeat: expr
+        repeat-expr: num_candidates
+      - id: node_cert_sha256
+        size: 32
+        doc: SHA-256 of the game node's leaf certificate.
+      - id: reach
+        type: u1
+        doc: 0 dial directly, 1 coordinated hole punching.
+        valid:
+          max: 1
+      - id: ticket_len
+        type: u2
+      - id: ticket
+        size: ticket_len
+  endpoint_candidate:
+    seq:
+      - id: family
+        type: u1
+        enum: address_family
+        doc: 4 or 6.
+        valid:
+          in-enum: true
+      - id: address
+        size: 16
+      - id: port
+        type: u2be
 enums:
   mcp:
     0x00: no_op
@@ -338,6 +388,10 @@ enums:
     0x19: char_list2
     0xe2: character_acts
     0xe3: terror_zones
+    0xe4: join_game_endpoint
+  address_family:
+    '4': ipv4
+    '6': ipv6
   saved_act:
     '0': act_i
     '1': act_ii
