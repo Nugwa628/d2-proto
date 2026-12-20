@@ -161,8 +161,18 @@ fn connect_over_quic_sends_preface_before_greeting_without_deadlock() {
     let client_ep = QuicEndpoint::client_default().unwrap();
     let conn = client_ep.connect(addr, ALPN_GS, &ServerTrust::Pinned { fingerprint: fp }, None).unwrap();
     let stream = PeerStream::from(conn.open_bi().unwrap());
-    let session = Session::connect_over(stream, &logon(), TIMEOUT).unwrap();
+    let mut session = Session::connect_over(stream, &logon(), TIMEOUT).unwrap();
+    assert!(session.is_quic());
     assert!(session.is_compressed());
     assert_eq!((session.flags.difficulty, session.flags.expansion), (1, true));
-    served.join().unwrap();
+    session.send(d2_gs::d2gs::Command::Leave).unwrap();
+    let mut server = served.join().unwrap();
+    let leave = thread::spawn(move || {
+        let mut buf = Vec::new();
+        server.read_to_end(&mut buf).unwrap();
+        let _ = server.finish_and_drain(TIMEOUT);
+        buf
+    });
+    session.finish_and_drain(TIMEOUT).unwrap();
+    assert_eq!(leave.join().unwrap(), vec![0x69]);
 }

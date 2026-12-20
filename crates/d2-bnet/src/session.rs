@@ -513,6 +513,11 @@ impl BncsSession {
         self.link.stream.is_quic()
     }
 
+    /// Finishes the send side and drains until peer EOF or `timeout` so final commands reach the gateway.
+    pub fn finish_and_drain(&mut self, timeout: Duration) -> io::Result<()> {
+        self.link.stream.finish_and_drain(timeout)
+    }
+
     /// The QUIC endpoint the session dialed from; realm sessions and game joins share it.
     #[cfg(feature = "quic")]
     pub fn quic_endpoint(&self) -> Option<&Arc<QuicEndpoint>> {
@@ -1660,6 +1665,11 @@ impl McpSession {
     /// True when the session runs on a QUIC stream.
     pub fn is_quic(&self) -> bool {
         self.link.stream.is_quic()
+    }
+
+    /// Finishes the send side and drains until peer EOF or `timeout` so final commands reach the gateway.
+    pub fn finish_and_drain(&mut self, timeout: Duration) -> io::Result<()> {
+        self.link.stream.finish_and_drain(timeout)
     }
 
     pub fn state(&self) -> McpState {

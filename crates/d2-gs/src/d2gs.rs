@@ -651,6 +651,17 @@ impl Session {
         self.stream.set_read_timeout(Some(timeout))
     }
 
+    /// True when this session runs over a QUIC stream.
+    pub fn is_quic(&self) -> bool {
+        self.stream.is_quic()
+    }
+
+    /// Finishes the send side and waits up to `timeout` for the peer to acknowledge queued bytes
+    /// and close, so terminal commands such as [`Command::Leave`] are not lost on drop.
+    pub fn finish_and_drain(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stream.finish_and_drain(timeout)
+    }
+
     pub fn send_item(&mut self, command: &crate::item_commands::ItemCommand) -> io::Result<()> {
         self.write_command(|wire| command.write(wire))
     }
