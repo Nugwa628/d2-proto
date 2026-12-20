@@ -29,6 +29,7 @@ and algorithms need an MIT-compatible source.
 | [BNETDocs](https://bnetdocs.org) | no explicit content licence; its legal page calls the content "owned by the general public" | public protocol documentation | message layouts, CheckRevision (document 47), NLS/SRP (document 24), status codes | ok (facts) |
 | [BNETDocs/bncsutil](https://github.com/BNETDocs/bncsutil) (whole library) | LGPL-2.1-or-later | client library | test oracle only: `crates/d2-bnet/tests/support/auth_vectors` builds it in a separate container and records its outputs as vectors; nothing of it is linked or copied | ok (black box) |
 | [pvpgn/pvpgn-server](https://github.com/pvpgn/pvpgn-server) | GPL-2.0-or-later | open-source server | test harness only: `crates/d2-bnet/tests/support/pvpgn` patches and builds a separate server container; `d2-bnet` describes how PvPGN behaves on the wire (interoperability), with no PvPGN code, struct or function names | ok (black box, facts) |
+| [D2Gamma](https://git.wyrd.games/WyrdGames/D2Gamma) (`46764a4`) | MIT (`Copyright (c) 2026 Nugwa`) | multiplayer server project | rate-limit code: `crates/d2-limits/*` ported to `crates/d2-transport/src/limits.rs`; QUIC transport design (identity, ping, config patterns) from `crates/d2-quic/*` into `crates/d2-transport/src/quic/*` | ok |
 | zlib `contrib/blast/blast.c` (Mark Adler, version 1.3) | zlib | decompressor | PKWARE DCL explode algorithm (`crates/d2-mpq/src/explode.rs`) | ok |
 | StormLib MPQ format notes (Ladislav Zezula) and the community MPQ format page | documentation (StormLib itself is MIT) | format documentation | `crates/d2-mpq/src/mpq.rs` | ok (facts) |
 | The Phrozen Keep forum threads, the Arreat Summit, Trevin Beattie's save notes, Skywing's Lockdown documentation | public documentation | documentation | facts | ok (facts) |
@@ -48,3 +49,12 @@ is not included; tests read an installed game.
 - Test vectors: `tests/bnet_auth.rs` records the outputs of bncs.py (MIT) and of BNCSUtil (LGPL-2.1) run as a
   separate program; `tests/support/key_revision/` holds synthetic keys and files with computed outputs. No
   BNCSUtil code is in this repository or linked into it.
+
+## Transport (`crates/d2-transport`)
+
+- `limits.rs`: a port of D2Gamma `crates/d2-limits` (MIT, `46764a4`): the generic cell rate limiter with a bounded
+  key table, the address key and the rate presets. The hierarchical address gate (IPv4 /32, IPv6 /64, /56 and /48,
+  global budget, all-or-nothing admission) is own code. The MIT notice is at the top of the file.
+- `quic/*`: own code on quinn, rustls and ring (MIT or Apache-2.0); the transport design, peer identity, ping and
+  config patterns follow D2Gamma `crates/d2-quic` (MIT, `46764a4`).
+- `preface.rs`, `udp.rs`, `lib.rs`: own code; the preface layout is a protocol of this project.
