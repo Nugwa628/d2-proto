@@ -10,14 +10,15 @@
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::net::TcpStream;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::time::Instant;
 
-/// The game connection: the TCP stream, optionally teed into the capture file.
+use d2_transport::PeerStream;
+
+/// The game connection: the TCP or QUIC peer stream, optionally teed into the capture file.
 pub struct Wire {
-    stream: TcpStream,
+    stream: PeerStream,
     capture: Option<Capture>,
 }
 
@@ -73,18 +74,19 @@ impl Capture {
 
 impl Wire {
     /// Wrap a connected stream using the capture settings described in the module.
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: impl Into<PeerStream>) -> Self {
         let path = std::env::var_os("D2R_D2GS_CAPTURE");
         Self::with_capture(stream, path.as_deref().map(Path::new))
     }
 
     /// Use an explicit duplex path in place of `D2R_D2GS_CAPTURE`. The receive-only setting still applies.
-    pub fn with_capture(stream: TcpStream, path: Option<&Path>) -> Self {
+    pub fn with_capture(stream: impl Into<PeerStream>, path: Option<&Path>) -> Self {
         let receive = std::env::var_os("D2R_D2GS_CAPTURE_S2C");
         Self::from_paths(stream, path, receive.as_deref().map(Path::new))
     }
 
-    fn from_paths(stream: TcpStream, duplex: Option<&Path>, receive: Option<&Path>) -> Self {
+    fn from_paths(stream: impl Into<PeerStream>, duplex: Option<&Path>, receive: Option<&Path>) -> Self {
+        let stream = stream.into();
         let (path, mode, opened) = match (duplex, receive) {
             (None, None) => return Self { stream, capture: None },
             (Some(_), Some(_)) => {
@@ -109,14 +111,14 @@ impl Wire {
 }
 
 impl Deref for Wire {
-    type Target = TcpStream;
-    fn deref(&self) -> &TcpStream {
+    type Target = PeerStream;
+    fn deref(&self) -> &PeerStream {
         &self.stream
     }
 }
 
 impl DerefMut for Wire {
-    fn deref_mut(&mut self) -> &mut TcpStream {
+    fn deref_mut(&mut self) -> &mut PeerStream {
         &mut self.stream
     }
 }
@@ -240,6 +242,30 @@ mod tests {
         assert_eq!(hex, "af01");
         assert_eq!(rows.iter().filter(|r| r[1] == "c2s").map(|r| r[2]).collect::<Vec<_>>(), ["6b"]);
         assert!(rows.iter().all(|r| r.len() == 3 && r[0].parse::<u128>().is_ok()));
+        assert_eq!(echo, [0x6b]);
+    }
+
+    #[test]
+    fn a_peer_stream_wire_tees_like_tcp_and_derefs_to_the_stream() {
+        let (client, mut server) = d2_transport::PeerStream::test_pair().unwrap();
+        let path = std::env::temp_dir().join(format!("d2gs-peer-capture-{}.txt", std::process::id()));
+        let mut wire = Wire::with_capture(client, Some(&path));
+        assert!(!wire.is_quic());
+        assert!(wire.peer_addr().is_ok());
+        server.write_all(&[0xaf, 0x01]).unwrap();
+        let mut got = [0u8; 2];
+        wire.read_exact(&mut got).unwrap();
+        wire.write_all(&[0x6b]).unwrap();
+        let mut echo = [0u8; 1];
+        server.read_exact(&mut echo).unwrap();
+        let clone = wire.try_clone().unwrap();
+        assert_eq!(clone.peer_addr().unwrap(), wire.peer_addr().unwrap());
+        drop(wire);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split(' ').collect()).collect();
+        assert_eq!(rows.iter().filter(|r| r[1] == "s2c").map(|r| r[2]).collect::<String>(), "af01");
+        assert_eq!(rows.iter().filter(|r| r[1] == "c2s").map(|r| r[2]).collect::<Vec<_>>(), ["6b"]);
         assert_eq!(echo, [0x6b]);
     }
 }

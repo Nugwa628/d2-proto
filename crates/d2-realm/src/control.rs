@@ -14,6 +14,7 @@
 //! packet.
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::layout::d2cs_bnetd::{self as bnetd_wire, D2csBnetd, D2csBnetdBody as BnetdBody};
 use crate::layout::d2cs_d2gs::{self as gs_wire, D2csD2gs, D2csD2gsBody as GsBody};
@@ -604,4 +605,325 @@ pub fn encode_token_route(route: &TokenRoute) -> Vec<u8> {
     out.extend_from_slice(&route.port.to_le_bytes());
     out.extend_from_slice(&route.gameid.to_le_bytes());
     out
+}
+
+/// The record version this codec reads and writes.
+pub const GS_ENDPOINT_VERSION: u8 = 1;
+/// The hard bound of an endpoint record; the largest version 1 record is 111 bytes.
+pub const GS_ENDPOINT_MAX_BYTES: usize = 256;
+pub const GS_ENDPOINT_MAX_CANDIDATES: usize = 4;
+/// Flag bit 0: the game server runs on a player's machine.
+pub const GS_ENDPOINT_FLAG_PLAYER_HOSTED: u8 = 0x01;
+
+const GS_ENDPOINT_HEADER_LEN: usize = 3;
+const GS_ENDPOINT_ENTRY_LEN: usize = 19;
+const GS_ENDPOINT_FINGERPRINT_LEN: usize = 32;
+
+/// The store key of a game server's endpoint record, beside its `realmd:gs:<gsid>` heartbeat.
+pub fn gs_endpoint_key(gsid: u32) -> String {
+    format!("gs-endpoint:{gsid}")
+}
+
+/// `gs-endpoint:<gsid>`: where clients dial a game server over QUIC. Separate from the heartbeat, which is unchanged.
+///
+/// `version u8 · flags u8 · count u8 (1..=4) · count × { family u8 (4|6) · addr [u8;16] · port u16 big-endian } ·
+/// node_cert_sha256 [u8;32]`. An IPv4 address fills the first 4 bytes of `addr` and zeroes the rest; an IPv6 address
+/// is never an IPv4-mapped one (that is the family 4 form).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GsEndpoint {
+    pub player_hosted: bool,
+    pub candidates: Vec<SocketAddr>,
+    pub node_cert_sha256: [u8; 32],
+}
+
+fn endpoint_error(kind: io::ErrorKind, message: &str) -> io::Error {
+    io::Error::new(kind, format!("gs endpoint: {message}"))
+}
+
+fn check_endpoint_candidates(candidates: &[SocketAddr], kind: io::ErrorKind) -> io::Result<()> {
+    if !(1..=GS_ENDPOINT_MAX_CANDIDATES).contains(&candidates.len()) {
+        return Err(endpoint_error(kind, "candidate count outside 1..=4"));
+    }
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.port() == 0 {
+            return Err(endpoint_error(kind, "port 0"));
+        }
+        if let SocketAddr::V6(v6) = candidate {
+            if v6.ip().to_ipv4_mapped().is_some() {
+                return Err(endpoint_error(kind, "non-canonical IPv4-mapped IPv6 address"));
+            }
+            if v6.flowinfo() != 0 || v6.scope_id() != 0 {
+                return Err(endpoint_error(kind, "flow info or scope id is not representable"));
+            }
+        }
+        if candidates[..index].iter().any(|earlier| earlier.ip() == candidate.ip() && earlier.port() == candidate.port()) {
+            return Err(endpoint_error(kind, "duplicate candidate"));
+        }
+    }
+    Ok(())
+}
+
+/// Encode an endpoint record; rejects exactly what [`decode_gs_endpoint`] rejects.
+pub fn encode_gs_endpoint(endpoint: &GsEndpoint) -> io::Result<Vec<u8>> {
+    check_endpoint_candidates(&endpoint.candidates, io::ErrorKind::InvalidInput)?;
+    let mut out = Vec::with_capacity(
+        GS_ENDPOINT_HEADER_LEN + endpoint.candidates.len() * GS_ENDPOINT_ENTRY_LEN + GS_ENDPOINT_FINGERPRINT_LEN,
+    );
+    out.push(GS_ENDPOINT_VERSION);
+    out.push(if endpoint.player_hosted { GS_ENDPOINT_FLAG_PLAYER_HOSTED } else { 0 });
+    out.push(endpoint.candidates.len() as u8);
+    for candidate in &endpoint.candidates {
+        let mut addr = [0u8; 16];
+        match candidate.ip() {
+            IpAddr::V4(ip) => {
+                out.push(4);
+                addr[..4].copy_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                out.push(6);
+                addr = ip.octets();
+            }
+        }
+        out.extend_from_slice(&addr);
+        out.extend_from_slice(&candidate.port().to_be_bytes());
+    }
+    out.extend_from_slice(&endpoint.node_cert_sha256);
+    Ok(out)
+}
+
+/// Decode an endpoint record strictly: an unknown version, reserved flag, bad count, duplicate or non-canonical
+/// address, zero port, truncation or trailing byte is an error.
+pub fn decode_gs_endpoint(value: &[u8]) -> io::Result<GsEndpoint> {
+    const INVALID: io::ErrorKind = io::ErrorKind::InvalidData;
+    if value.len() > GS_ENDPOINT_MAX_BYTES {
+        return Err(endpoint_error(INVALID, "longer than 256 bytes"));
+    }
+    let [version, flags, count, rest @ ..] = value else {
+        return Err(endpoint_error(INVALID, "truncated header"));
+    };
+    if *version != GS_ENDPOINT_VERSION {
+        return Err(endpoint_error(INVALID, "unknown version"));
+    }
+    if flags & !GS_ENDPOINT_FLAG_PLAYER_HOSTED != 0 {
+        return Err(endpoint_error(INVALID, "reserved flag set"));
+    }
+    let count = usize::from(*count);
+    if !(1..=GS_ENDPOINT_MAX_CANDIDATES).contains(&count) {
+        return Err(endpoint_error(INVALID, "candidate count outside 1..=4"));
+    }
+    let expected = count * GS_ENDPOINT_ENTRY_LEN + GS_ENDPOINT_FINGERPRINT_LEN;
+    if rest.len() < expected {
+        return Err(endpoint_error(INVALID, "truncated"));
+    }
+    if rest.len() > expected {
+        return Err(endpoint_error(INVALID, "trailing bytes"));
+    }
+    let (entries, fingerprint) = rest.split_at(count * GS_ENDPOINT_ENTRY_LEN);
+    let mut candidates = Vec::with_capacity(count);
+    for entry in entries.chunks_exact(GS_ENDPOINT_ENTRY_LEN) {
+        let addr: [u8; 16] = entry[1..17].try_into().expect("16-byte slice");
+        let ip = match entry[0] {
+            4 => {
+                if addr[4..].iter().any(|&b| b != 0) {
+                    return Err(endpoint_error(INVALID, "IPv4 address with non-zero tail"));
+                }
+                IpAddr::V4(Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]))
+            }
+            6 => IpAddr::V6(Ipv6Addr::from(addr)),
+            _ => return Err(endpoint_error(INVALID, "unknown address family")),
+        };
+        candidates.push(SocketAddr::new(ip, u16::from_be_bytes([entry[17], entry[18]])));
+    }
+    check_endpoint_candidates(&candidates, INVALID)?;
+    Ok(GsEndpoint {
+        player_hosted: flags & GS_ENDPOINT_FLAG_PLAYER_HOSTED != 0,
+        candidates,
+        node_cert_sha256: fingerprint.try_into().expect("32-byte slice"),
+    })
+}
+
+#[cfg(test)]
+mod gs_endpoint_tests {
+    use super::*;
+
+    fn fingerprint() -> [u8; 32] {
+        std::array::from_fn(|i| i as u8 ^ 0xA5)
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), port)
+    }
+
+    fn v6(text: &str, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V6(text.parse().unwrap()), port)
+    }
+
+    fn sample() -> Vec<u8> {
+        encode_gs_endpoint(&GsEndpoint {
+            player_hosted: false,
+            candidates: vec![v4(192, 0, 2, 1, 4000), v6("2001:db8::1", 4001)],
+            node_cert_sha256: fingerprint(),
+        })
+        .unwrap()
+    }
+
+    fn assert_rejected(bytes: &[u8]) {
+        let error = decode_gs_endpoint(bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    }
+
+    #[test]
+    fn key_and_constants() {
+        assert_eq!(gs_endpoint_key(7), "gs-endpoint:7");
+        assert_eq!((GS_ENDPOINT_VERSION, GS_ENDPOINT_MAX_BYTES, GS_ENDPOINT_MAX_CANDIDATES), (1, 256, 4));
+    }
+
+    #[test]
+    fn the_maximal_record_round_trips_in_111_bytes() {
+        let endpoint = GsEndpoint {
+            player_hosted: true,
+            candidates: vec![
+                v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 65535),
+                v6("2001:db8:ffff:ffff:ffff:ffff:ffff:fffe", 65534),
+                v6("fe80::1", 1),
+                v6("::1", 2),
+            ],
+            node_cert_sha256: [0xFF; 32],
+        };
+        let bytes = encode_gs_endpoint(&endpoint).unwrap();
+        assert_eq!(bytes.len(), 3 + 4 * 19 + 32);
+        assert_eq!(bytes.len(), 111);
+        assert!(bytes.len() <= GS_ENDPOINT_MAX_BYTES);
+        assert_eq!(decode_gs_endpoint(&bytes).unwrap(), endpoint);
+    }
+
+    #[test]
+    fn mixed_families_and_the_player_hosted_flag_round_trip() {
+        let endpoint = GsEndpoint {
+            player_hosted: true,
+            candidates: vec![v4(203, 0, 113, 9, 6112), v6("2001:db8::7", 6112), v4(10, 0, 0, 1, 1)],
+            node_cert_sha256: fingerprint(),
+        };
+        let bytes = encode_gs_endpoint(&endpoint).unwrap();
+        assert_eq!(&bytes[..3], &[1, GS_ENDPOINT_FLAG_PLAYER_HOSTED, 3]);
+        assert_eq!(bytes[3], 4);
+        assert_eq!(&bytes[4..8], &[203, 0, 113, 9]);
+        assert!(bytes[8..20].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[20..22], &6112u16.to_be_bytes());
+        assert_eq!(decode_gs_endpoint(&bytes).unwrap(), endpoint);
+        let single = GsEndpoint { player_hosted: false, candidates: vec![v4(1, 2, 3, 4, 5)], node_cert_sha256: [0; 32] };
+        assert_eq!(decode_gs_endpoint(&encode_gs_endpoint(&single).unwrap()).unwrap(), single);
+    }
+
+    #[test]
+    fn malformed_records_are_rejected() {
+        let good = sample();
+        assert!(decode_gs_endpoint(&good).is_ok());
+        assert_rejected(&[]);
+        assert_rejected(&good[..2]);
+
+        let mut bad = good.clone();
+        bad[0] = 2;
+        assert_rejected(&bad);
+        bad[0] = 0;
+        assert_rejected(&bad);
+
+        for flag in 1..8 {
+            let mut bad = good.clone();
+            bad[1] |= 1 << flag;
+            assert_rejected(&bad);
+        }
+
+        let mut bad = good.clone();
+        bad[2] = 0;
+        assert_rejected(&bad);
+        bad[2] = 5;
+        assert_rejected(&bad);
+        bad[2] = 3;
+        assert_rejected(&bad);
+
+        let mut duplicate = good.clone();
+        let first: Vec<u8> = duplicate[3..22].to_vec();
+        duplicate[22..41].copy_from_slice(&first);
+        assert_rejected(&duplicate);
+
+        for family in [0, 1, 5, 7, 255] {
+            let mut bad = good.clone();
+            bad[3] = family;
+            assert_rejected(&bad);
+        }
+
+        let mut tail = good.clone();
+        tail[3 + 5] = 1;
+        assert_rejected(&tail);
+        let mut tail = good.clone();
+        tail[3 + 16] = 1;
+        assert_rejected(&tail);
+
+        let mut mapped = good.clone();
+        mapped[22] = 6;
+        mapped[23..39].copy_from_slice(&Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201).octets());
+        assert_rejected(&mapped);
+
+        let mut zero_port = good.clone();
+        zero_port[20..22].copy_from_slice(&[0, 0]);
+        assert_rejected(&zero_port);
+        let mut zero_port = good.clone();
+        zero_port[39..41].copy_from_slice(&[0, 0]);
+        assert_rejected(&zero_port);
+
+        assert_rejected(&good[..good.len() - 1]);
+        assert_rejected(&good[..good.len() - 32]);
+
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_rejected(&trailing);
+
+        let mut oversize = good.clone();
+        oversize.resize(GS_ENDPOINT_MAX_BYTES + 1, 0);
+        assert_rejected(&oversize);
+    }
+
+    #[test]
+    fn ipv6_outside_the_v4_mapped_range_is_kept() {
+        let endpoint = GsEndpoint {
+            player_hosted: false,
+            candidates: vec![v6("64:ff9b::c000:201", 9), v6("::c000:201", 10)],
+            node_cert_sha256: [1; 32],
+        };
+        assert_eq!(decode_gs_endpoint(&encode_gs_endpoint(&endpoint).unwrap()).unwrap(), endpoint);
+    }
+
+    #[test]
+    fn encoding_rejects_what_decoding_rejects() {
+        let fp = [3; 32];
+        let make = |candidates: Vec<SocketAddr>| GsEndpoint { player_hosted: false, candidates, node_cert_sha256: fp };
+        let five: Vec<_> = (1..=5).map(|n| v4(10, 0, 0, n, 100)).collect();
+        for candidates in [
+            vec![],
+            five,
+            vec![v4(1, 1, 1, 1, 9), v4(1, 1, 1, 1, 9)],
+            vec![v4(1, 1, 1, 1, 0)],
+            vec![v6("2001:db8::1", 0)],
+            vec![SocketAddr::new(IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()), 80)],
+            vec![SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 0, 3))],
+        ] {
+            let error = encode_gs_endpoint(&make(candidates)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        }
+        assert!(encode_gs_endpoint(&make(vec![v4(1, 1, 1, 1, 9), v4(1, 1, 1, 1, 10)])).is_ok());
+    }
+
+    #[test]
+    fn the_heartbeat_record_is_unchanged() {
+        let mut labels = b"v=test".to_vec();
+        labels.resize(96, b'x');
+        let record = GsRecord { ip: [10, 0, 0, 5], game_port: 4000, maxgame: 20, live: 3, full: 0, labels };
+        let bytes = encode_gs_record(&record);
+        assert_eq!(bytes.len(), 15 + 96);
+        assert!(bytes.len() <= 111);
+        assert_eq!(&bytes[..4], &[10, 0, 0, 5]);
+        assert_eq!(&bytes[4..6], &4000u16.to_le_bytes());
+        assert_eq!(decode_gs_record(&bytes).unwrap(), record);
+    }
 }

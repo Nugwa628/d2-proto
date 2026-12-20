@@ -502,13 +502,20 @@ pub fn negotiate_client_profile_and_proof<S: Read + Write>(
         )));
     }
     negotiate_client_profile_blocks(stream, profile)?;
+    negotiate_client_proof_blocks(stream, build_presentation).map(|(challenge, _)| challenge)
+}
+
+fn negotiate_client_proof_blocks<S: Read + Write>(
+    stream: &mut S,
+    build_presentation: impl FnOnce(&ProofChallenge) -> Result<ProofPresentation, ProofNegotiationError>,
+) -> Result<(ProofChallenge, ProofPresentation), ProofNegotiationError> {
     let challenge = ProofChallenge::read_from(stream)?;
     let presentation = build_presentation(&challenge)?;
     stream.write_all(&presentation.encode()?)?;
     stream.flush()?;
     let result = ProofResult::read_from(stream)?;
     if result.is_accepted() {
-        Ok(challenge)
+        Ok((challenge, presentation))
     } else {
         Err(ProofNegotiationError::Rejected(result))
     }
@@ -530,6 +537,184 @@ pub fn negotiate_client_with_proof<S: Read + Write>(
     negotiate_client_profile_and_proof(stream, profile, build_presentation)
 }
 
+/// The client side of a combined realm-proof and mod negotiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofOutcome {
+    /// The negotiated profile without [`CAP_REALM_PROOF`]: the contract for every table-dependent field that follows.
+    pub base_profile: Profile,
+    /// The server's mod manifest, present when [`CAP_MOD_PROTOCOL`] was negotiated and the server accepted this client's mods.
+    pub manifest_accepted: Option<ModManifest>,
+    pub challenge: ProofChallenge,
+    pub presentation: ProofPresentation,
+}
+
+/// Failure of [`negotiate_client_proof_and_mods`]: the proof stage or the mod stage.
+#[derive(Debug)]
+pub enum ProofAndModsError {
+    Proof(ProofNegotiationError),
+    Mods(ModNegotiationError),
+}
+
+impl std::fmt::Display for ProofAndModsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Proof(err) => err.fmt(f),
+            Self::Mods(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ProofAndModsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Proof(err) => Some(err),
+            Self::Mods(err) => Some(err),
+        }
+    }
+}
+
+impl From<ProofNegotiationError> for ProofAndModsError {
+    fn from(err: ProofNegotiationError) -> Self {
+        Self::Proof(err)
+    }
+}
+
+impl From<ModNegotiationError> for ProofAndModsError {
+    fn from(err: ModNegotiationError) -> Self {
+        Self::Mods(err)
+    }
+}
+
+impl From<io::Error> for ProofAndModsError {
+    fn from(err: io::Error) -> Self {
+        Self::Proof(ProofNegotiationError::Io(err))
+    }
+}
+
+/// Client side of [`negotiate_server_with_proof_and_mods`] on one stream: `D2RX`, the `0xED` proof exchange, then
+/// (when [`CAP_MOD_PROTOCOL`] is also set) the `0xE9`–`0xEB` handshake advertising the `installed_mods` the server lists.
+/// The stream is left before the `0xAF` greeting; continue with `Session::resume_after_proof`.
+pub fn negotiate_client_proof_and_mods<S: Read + Write>(
+    stream: &mut S,
+    profile: Profile,
+    installed_mods: &[ClientModEntry],
+    build_presentation: impl FnOnce(&ProofChallenge) -> Result<ProofPresentation, ProofNegotiationError>,
+) -> Result<ProofOutcome, ProofAndModsError> {
+    if !profile.supports(CAP_REALM_PROOF) {
+        return Err(ProofNegotiationError::Io(Error::new(
+            ErrorKind::InvalidInput,
+            "negotiate_client_proof_and_mods requires CAP_REALM_PROOF",
+        ))
+        .into());
+    }
+    negotiate_client_profile_blocks(stream, profile).map_err(ProofNegotiationError::Io)?;
+    let (challenge, presentation) = negotiate_client_proof_blocks(stream, build_presentation)?;
+    let manifest_accepted = if profile.supports(CAP_MOD_PROTOCOL) {
+        Some(negotiate_client_mod_blocks(stream, |manifest| ModHandshake {
+            mods: installed_mods
+                .iter()
+                .filter(|m| manifest.mods.iter().any(|s| s.mod_id == m.mod_id))
+                .cloned()
+                .collect(),
+            refusal_reason: None,
+        })?)
+    } else {
+        None
+    };
+    let base_profile = Profile { capabilities: profile.capabilities & !CAP_REALM_PROOF, ..profile };
+    Ok(ProofOutcome { base_profile, manifest_accepted, challenge, presentation })
+}
+
 #[cfg(test)]
 #[path = "d2r_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod proof_and_mods_tests {
+    use super::*;
+    use d2_transport::PeerStream;
+    use std::thread;
+
+    fn proof_profile(mods: bool) -> Profile {
+        let caps = if mods { ALL_CAPABILITIES } else { REQUIRED_CAPABILITIES };
+        Profile::new(95032, caps).with_realm_proof()
+    }
+
+    fn presentation(_challenge: &ProofChallenge) -> ProofPresentation {
+        ProofPresentation::new(vec![0xAB; PROOF_SIZE], vec![0xCD; 64], [7; MACHINE_HASH_SIZE])
+    }
+
+    #[test]
+    fn combined_negotiation_matches_the_server_over_a_peer_stream() {
+        let profile = proof_profile(true);
+        let challenge = ProofChallenge::new(30, [9; 32]);
+        let manifest = ModManifest { mods: vec![] };
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = {
+            let challenge = challenge.clone();
+            thread::spawn(move || {
+                negotiate_server_with_proof_and_mods(
+                    &mut server,
+                    profile,
+                    &challenge,
+                    |_| ProofResult::accepted(),
+                    &manifest,
+                )
+                .unwrap()
+            })
+        };
+        let outcome = negotiate_client_proof_and_mods(&mut client, profile, &[], |c| Ok(presentation(c))).unwrap();
+        let (seen, handshake) = served.join().unwrap();
+        assert_eq!(outcome.challenge, challenge);
+        assert_eq!(outcome.presentation, seen);
+        assert_eq!(outcome.base_profile, Profile::new(95032, ALL_CAPABILITIES));
+        assert_eq!(outcome.manifest_accepted, Some(ModManifest::default()));
+        assert!(handshake.mods.is_empty());
+    }
+
+    #[test]
+    fn without_the_mod_capability_no_mod_blocks_are_exchanged() {
+        let profile = proof_profile(false);
+        let challenge = ProofChallenge::new(30, [1; 32]);
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = {
+            let challenge = challenge.clone();
+            thread::spawn(move || {
+                negotiate_server_with_proof(&mut server, profile, &challenge, |_| ProofResult::accepted()).unwrap()
+            })
+        };
+        let outcome = negotiate_client_proof_and_mods(&mut client, profile, &[], |c| Ok(presentation(c))).unwrap();
+        served.join().unwrap();
+        assert_eq!(outcome.manifest_accepted, None);
+        assert_eq!(outcome.base_profile, Profile::new(95032, REQUIRED_CAPABILITIES));
+    }
+
+    #[test]
+    fn a_proof_rejection_is_reported_as_a_proof_error() {
+        let profile = proof_profile(true);
+        let challenge = ProofChallenge::new(30, [2; 32]);
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = thread::spawn(move || {
+            negotiate_server_with_proof_and_mods(
+                &mut server,
+                profile,
+                &challenge,
+                |_| ProofResult::rejected(ProofStatus::Malformed, "no"),
+                &ModManifest::default(),
+            )
+        });
+        let error = negotiate_client_proof_and_mods(&mut client, profile, &[], |c| Ok(presentation(c))).unwrap_err();
+        assert!(matches!(error, ProofAndModsError::Proof(ProofNegotiationError::Rejected(_))), "{error}");
+        assert!(served.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_profile_without_the_proof_capability_is_refused_before_any_io() {
+        let (mut client, _server) = PeerStream::test_pair().unwrap();
+        let error = negotiate_client_proof_and_mods(&mut client, Profile::new(95032, ALL_CAPABILITIES), &[], |c| {
+            Ok(presentation(c))
+        })
+        .unwrap_err();
+        assert!(matches!(error, ProofAndModsError::Proof(ProofNegotiationError::Io(_))));
+    }
+}
