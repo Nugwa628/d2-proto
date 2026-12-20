@@ -509,6 +509,32 @@ fn single_stream_roles_reject_second_bidi_stream() {
         }
         other => panic!("unexpected close after listener.accept(): {other}"),
     }
+
+    // Dropping the accepted single-stream handle closes the connection even while the peer stays active.
+    let (_ep2, raw2, _first2) = runtime.block_on(async {
+        let tls = build_client_tls_config(&trust, ALPN_GS).unwrap();
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(Duration::from_millis(50)));
+        let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        config.transport_config(Arc::new(transport));
+        let endpoint = quinn::Endpoint::client(addr("127.0.0.1:0")).unwrap();
+        let raw = endpoint.connect_with(config, server_addr, &trust.server_name()).unwrap().await.unwrap();
+        let mut first = raw.open_bi().await.unwrap();
+        first.0.write_all(b"alive").await.unwrap();
+        (endpoint, raw, first)
+    });
+    let (mut accepted_stream2, _) = listener.accept().unwrap();
+    accepted_stream2.read_exact(&mut [0; 5]).unwrap();
+    drop(accepted_stream2);
+    let closed2 = runtime.block_on(async {
+        tokio::time::timeout(WAIT, raw2.closed())
+            .await
+            .expect("dropping the accepted GS stream must close the connection even while peer sends keepalives")
+    });
+    assert!(
+        matches!(closed2, quinn::ConnectionError::ApplicationClosed(_)),
+        "expected clean application close after GS stream drop, got: {closed2}"
+    );
 }
 
 #[test]

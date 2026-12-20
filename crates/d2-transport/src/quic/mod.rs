@@ -836,7 +836,7 @@ async fn handshake(
     let roles = match role {
         AlpnRole::Gateway if parts.enforce_gateway_roles => StreamRoles::Gateway(parts.primary_close_timeout),
         AlpnRole::Gateway => StreamRoles::Open,
-        _ => StreamRoles::Single,
+        _ => StreamRoles::Single(parts.primary_close_timeout),
     };
     shared.runtime.spawn(accept_streams(Arc::clone(&info), sender, roles));
     let first = match tokio::time::timeout(FIRST_STREAM_DEADLINE, receiver.recv()).await {
@@ -862,8 +862,9 @@ enum StreamRoles {
     Open,
     /// Bidi 0 is BNCS and ends the connection (flushing at most this long), then one MCP stream at a time; no uni.
     Gateway(Duration),
-    /// `d2-gs/1` and `d2-node/1`: bidi 0 only; uni streams only on a promoted node.
-    Single,
+    /// `d2-gs/1` and `d2-node/1`: bidi 0 only; dropping the final stream 0 handle closes the connection
+    /// (flushing at most this long); uni streams only on a promoted node.
+    Single(Duration),
 }
 
 enum UniGuard {
@@ -879,7 +880,7 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
         let guard_uni = match roles {
             StreamRoles::Open => false,
             StreamRoles::Gateway(_) => true,
-            StreamRoles::Single => !info.uni_allowed.load(Ordering::Acquire),
+            StreamRoles::Single(_) => !info.uni_allowed.load(Ordering::Acquire),
         };
         let uni = async {
             if !guard_uni {
@@ -891,10 +892,10 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
                 Either::Right(()) => UniGuard::Allowed,
             }
         };
-        // Single-stream connections (d2-gs/1, d2-node/1) keep the guard alive for the connection's lifetime even
-        // after `QuicListener::accept()` drops its temporary `QuicConn` handle.
+        // Single-stream connections (d2-gs/1, d2-node/1) keep the guard alive after `QuicListener::accept()` drops
+        // its temporary `QuicConn` handle; dropping the final stream 0 handle closes the connection and stops this task.
         let released = async {
-            if roles == StreamRoles::Single {
+            if matches!(roles, StreamRoles::Single(_)) {
                 std::future::pending().await
             } else {
                 info.released.notified().await
@@ -911,7 +912,7 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
             }
             Either::Right(Either::Right(UniGuard::Allowed)) => continue,
         };
-        if roles == StreamRoles::Single && u64::from(send.id()) != 0 {
+        if matches!(roles, StreamRoles::Single(_)) && u64::from(send.id()) != 0 {
             let _ = recv.stop(STREAM_ROLE_ERROR_CODE.into());
             let _ = send.reset(STREAM_ROLE_ERROR_CODE.into());
             info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"second stream on a single-stream connection");
@@ -924,10 +925,10 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
             continue;
         }
         let stream = QuicStream::spawn(Arc::clone(&info), send, recv);
-        if let StreamRoles::Gateway(timeout) = roles
-            && !is_mcp
-        {
-            stream.close_connection_on_end(timeout);
+        match roles {
+            StreamRoles::Gateway(timeout) if !is_mcp => stream.close_connection_on_end(timeout),
+            StreamRoles::Single(timeout) => stream.close_connection_on_drop(timeout),
+            _ => {}
         }
         if is_mcp {
             let active = Arc::clone(&mcp_active);

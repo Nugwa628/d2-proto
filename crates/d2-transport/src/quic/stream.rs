@@ -350,6 +350,22 @@ impl QuicStream {
         let _ = self.shared().primary_close.set(timeout);
     }
 
+    /// Closes the whole connection once the final handle to this stream is dropped (with a bounded flush timeout).
+    /// Unlike [`Self::close_connection_on_end`], half-closing via `finish_and_drain` does not tear down the
+    /// connection before the caller finishes draining and drops the stream.
+    pub(crate) fn close_connection_on_drop(&self, timeout: Duration) {
+        let weak = Arc::downgrade(&self.handle.shared);
+        self.set_release_hook(Box::new(move || {
+            let Some(shared) = weak.upgrade() else { return };
+            let _ = shared.primary_close.set(timeout);
+            if lock(&shared.tx).done {
+                shared.info.conn.close(0u32.into(), b"primary stream closed");
+            } else {
+                shared.arm_primary_teardown();
+            }
+        }));
+    }
+
     pub fn try_clone(&self) -> io::Result<QuicStream> {
         Ok(Self { handle: Arc::clone(&self.handle) })
     }
