@@ -164,6 +164,10 @@ pub struct ServerEndpointConfig {
     pub max_handshakes_per_v4: usize,
     /// In-flight handshakes per IPv6 /64.
     pub max_handshakes_per_v6_64: usize,
+    /// In-flight handshakes per IPv6 /56 (bounds a home delegation across multiple /64s).
+    pub max_handshakes_per_v6_56: usize,
+    /// In-flight handshakes per IPv6 /48 (bounds a site allocation across multiple /56s).
+    pub max_handshakes_per_v6_48: usize,
     /// A handshake still running after this long is dropped.
     pub handshake_timeout: Duration,
     /// Global Retry budget; unvalidated packets over it are ignored.
@@ -183,6 +187,8 @@ impl ServerEndpointConfig {
     pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 64;
     pub const DEFAULT_MAX_HANDSHAKES_PER_V4: usize = 4;
     pub const DEFAULT_MAX_HANDSHAKES_PER_V6_64: usize = 2;
+    pub const DEFAULT_MAX_HANDSHAKES_PER_V6_56: usize = 4;
+    pub const DEFAULT_MAX_HANDSHAKES_PER_V6_48: usize = 8;
     pub const DEFAULT_RETRY_PER_SEC: u32 = 20_000;
 
     /// The defaults for everything but the address, identity and ALPNs.
@@ -198,6 +204,8 @@ impl ServerEndpointConfig {
             max_concurrent_handshakes: Self::DEFAULT_MAX_CONCURRENT_HANDSHAKES,
             max_handshakes_per_v4: Self::DEFAULT_MAX_HANDSHAKES_PER_V4,
             max_handshakes_per_v6_64: Self::DEFAULT_MAX_HANDSHAKES_PER_V6_64,
+            max_handshakes_per_v6_56: Self::DEFAULT_MAX_HANDSHAKES_PER_V6_56,
+            max_handshakes_per_v6_48: Self::DEFAULT_MAX_HANDSHAKES_PER_V6_48,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             retry_per_sec: Self::DEFAULT_RETRY_PER_SEC,
             enforce_gateway_stream_roles: true,

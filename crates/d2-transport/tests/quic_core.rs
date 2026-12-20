@@ -1184,3 +1184,131 @@ fn gateway_rejected_mcp_streams_are_capped() {
     assert!(closed.to_string().contains(&format!("(code {STREAM_ROLE_ERROR_CODE})")), "{closed}");
     drop(held);
 }
+
+#[test]
+fn ipv4_bound_client_migrates_across_wildcard_rebinds() {
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);
+    let client = client_with(|config| config.bind_addr = Some(addr("127.0.0.1:0")));
+    assert!(client.local_addr().unwrap().is_ipv4(), "explicit IPv4 client starts native IPv4");
+    let conn = client.connect(server_addr, ALPN_GS, &pinned(&identity), None).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    stream.write_all(b"init").unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_stream = server_conn.accept_bi().unwrap();
+    server_stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    server_stream.read_exact(&mut [0; 4]).unwrap();
+    let (client_id, server_id) = (stream.conn_id(), server_stream.conn_id());
+
+    let mut check_rebind = |target: Option<SocketAddr>, tag: &[u8; 4]| {
+        let local = client.rebind(target).unwrap();
+        assert!(local.is_ipv4(), "native IPv4 client stays IPv4 on {target:?}, got {local}");
+        stream.write_all(tag).unwrap();
+        let mut got = [0; 4];
+        server_stream.read_exact(&mut got).unwrap();
+        assert_eq!(&got, tag);
+        server_stream.write_all(b"pong").unwrap();
+        let mut back = [0; 4];
+        stream.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"pong");
+        assert_eq!((stream.conn_id(), server_stream.conn_id()), (client_id, server_id));
+        assert_eq!(client.socket().send_error_count(), 0);
+    };
+
+    check_rebind(None, b"none");
+    check_rebind(Some(addr("0.0.0.0:0")), b"zero");
+    if UdpSocket::bind("127.0.0.2:0").is_ok() {
+        check_rebind(Some(addr("127.0.0.2:0")), b"ipv4");
+    }
+    assert!(!conn.is_closed() && !server_conn.is_closed());
+}
+
+#[test]
+fn fatal_driver_failure_survives_concurrent_rebind_and_ignores_retired_socket() {
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);
+    let trust = pinned(&identity);
+
+    // Part A: a fatal receive error immediately followed by manual rebind must still mark the endpoint unhealthy.
+    let client = client();
+    // Slow watchdog tick so manual rebind swaps sockets before a watchdog pass samples socket A.
+    client.set_watchdog_timing_for_test(Duration::from_secs(60), None, false, Duration::ZERO);
+    let conn = client.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    stream.write_all(b"a").unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.read_exact(&mut [0; 1]).unwrap();
+
+    let socket_a = client.socket();
+    client.inject_fatal_driver_exit_for_test().unwrap();
+    // Wait until quinn's driver actually observes socket A's fatal recv error (so A is still active, not prev_socket),
+    // then immediately rebind to socket B before any slow watchdog tick fires.
+    let deadline = Instant::now() + WAIT;
+    while !socket_a.has_recv_failure() && client.is_healthy() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = client.rebind(Some(addr("127.0.0.1:0")));
+    let stats = client.wait_watchdog(WAIT, |stats| stats.fatal_error.is_some());
+    assert!(stats.fatal_error.as_deref().is_some_and(|e| e.contains("driver stopped")), "{stats:?}");
+    assert!(!client.is_healthy());
+    let fresh = client.recreate().unwrap();
+    assert!(fresh.is_healthy());
+    let conn2 = fresh.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+    conn2.open_bi().unwrap().write_all(b"b").unwrap();
+    listener.accept().unwrap().0.read_exact(&mut [0; 1]).unwrap();
+
+    // Part B: a receive failure on an already-retired prev_socket is ignored by quinn and must NOT mark unhealthy.
+    let client = self::client();
+    let conn = client.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    stream.write_all(b"1").unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_stream = server_conn.accept_bi().unwrap();
+    server_stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    server_stream.read_exact(&mut [0; 1]).unwrap();
+
+    let retired = client.socket();
+    client.rebind(Some(addr("127.0.0.1:0"))).unwrap();
+    retired.inject_recv_failure_for_test().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !retired.has_recv_failure() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(retired.has_recv_failure(), "quinn polled the retired prev_socket and hit the injected error");
+    client.set_watchdog_timing_for_test(Duration::from_millis(20), None, false, Duration::ZERO);
+    let ticks = client.watchdog_stats().ticks;
+    client.wait_watchdog(WAIT, |stats| stats.ticks >= ticks + 5);
+    assert!(client.is_healthy(), "retired socket error must not kill endpoint: {:?}", client.fatal_error());
+    stream.write_all(b"2").unwrap();
+    let mut got = [0; 1];
+    server_stream.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"2");
+    server_stream.write_all(b"3").unwrap();
+    stream.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"3");
+}
+
+#[test]
+fn wait_predicates_can_call_endpoint_methods_without_deadlocking() {
+    let identity = node_identity();
+    let (server, _listener, _server_addr) = server(&identity, &[ALPN_GS]);
+    let client = client();
+    client.set_watchdog_timing_for_test(Duration::from_millis(20), None, false, Duration::ZERO);
+
+    let wstats = within(WAIT, {
+        let client = Arc::clone(&client);
+        move || {
+            let start = client.watchdog_stats().ticks;
+            client.wait_watchdog(WAIT, |stats| client.is_healthy() && stats.ticks > start)
+        }
+    });
+    assert!(wstats.ticks > 0 && client.is_healthy());
+
+    let sstats = within(WAIT, {
+        let server = Arc::clone(&server);
+        move || server.wait_server_stats(Duration::from_millis(100), |_| server.is_healthy())
+    });
+    assert_eq!(sstats.pings, 0);
+}

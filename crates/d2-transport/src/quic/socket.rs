@@ -101,6 +101,11 @@ impl WatchedUdpSocket {
         self.recv_failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
     }
 
+    /// Whether a fatal receive error has been recorded on this socket without clearing it.
+    pub fn has_recv_failure(&self) -> bool {
+        self.recv_failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
+    }
+
     /// Woken on every recorded send error and on a receive failure.
     pub fn send_error_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)

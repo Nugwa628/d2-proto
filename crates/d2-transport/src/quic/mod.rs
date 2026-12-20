@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
@@ -244,8 +244,11 @@ pub(crate) struct EndpointShared {
     rebind: Mutex<RebindState>,
     wake: Notify,
     timing: Mutex<WatchdogTiming>,
-    stats: Mutex<WatchdogStats>,
+    /// Monotonic generation + watchdog counters; predicates wait on the generation outside the lock.
+    stats: Mutex<(u64, WatchdogStats)>,
     stats_changed: Condvar,
+    /// Diagnostic detail from a retiring socket so driver loss keeps the OS error even across rebind.
+    last_recv_failure: Mutex<Option<String>>,
     tracked: Mutex<Vec<Tracked>>,
     server: ServerCounters,
 }
@@ -259,14 +262,20 @@ impl EndpointShared {
         self.current_socket().local_addr()
     }
 
-    /// A v4 address binds v4-mapped on a dual-stack v6 socket, since quinn keeps addressing peers as v6 there.
+    /// Preserves a native IPv4 socket on wildcard rebind, and maps specific IPv4 binds onto dual-stack IPv6.
     fn rebind_addr(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
-        let addr = dual_stack_bind_addr(addr);
-        Ok(match (addr, self.local_addr()?) {
+        let current = self.local_addr()?;
+        Ok(match (addr, current) {
+            (addr, SocketAddr::V4(_)) if addr.ip().is_unspecified() => {
+                SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port())
+            }
+            (SocketAddr::V4(v4), SocketAddr::V6(_)) if v4.ip().is_unspecified() => {
+                SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), v4.port())
+            }
             (SocketAddr::V4(v4), SocketAddr::V6(_)) => {
                 SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0).into()
             }
-            _ => addr,
+            _ => dual_stack_bind_addr(addr),
         })
     }
 
@@ -289,7 +298,10 @@ impl EndpointShared {
         };
         let local = socket.local_addr()?;
         self.endpoint.rebind_abstract(Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>)?;
-        *lock(&self.socket) = socket;
+        let prev = std::mem::replace(&mut *lock(&self.socket), socket);
+        if let Some(error) = prev.take_recv_failure() {
+            lock(&self.last_recv_failure).get_or_insert(error);
+        }
         let now = Instant::now();
         *state = RebindState { last: Some(now), pending: false };
         for tracked in lock(&self.tracked).iter_mut() {
@@ -297,6 +309,23 @@ impl EndpointShared {
         }
         self.wake.notify_one();
         Ok(local)
+    }
+
+    fn record_driver_stopped(&self) {
+        let detail = self
+            .current_socket()
+            .take_recv_failure()
+            .or_else(|| lock(&self.last_recv_failure).take());
+        let message = match detail {
+            Some(error) => format!("QUIC endpoint driver stopped: {error}"),
+            None => "QUIC endpoint driver stopped".to_string(),
+        };
+        let mut state = lock(&self.stats);
+        state.0 += 1;
+        state.1.fatal_error.get_or_insert(message);
+        drop(state);
+        self.stats_changed.notify_all();
+        self.wake.notify_one();
     }
 
     fn watchdog_target(&self) -> io::Result<SocketAddr> {
@@ -348,7 +377,9 @@ impl EndpointShared {
         let mut rebind_state = lock(&self.rebind);
         let socket = self.current_socket();
         let send_error = socket.take_send_error();
-        let driver_stopped = socket.take_recv_failure();
+        if let Some(error) = socket.take_recv_failure() {
+            lock(&self.last_recv_failure).get_or_insert(error);
+        }
         drop(socket);
         let (tracked, stalled) = if self.is_server { (0, 0) } else { self.scan_stalls(timing) };
         let all_stalled = tracked > 0 && stalled == tracked;
@@ -359,32 +390,38 @@ impl EndpointShared {
             rebind_state.pending = false;
             self.watchdog_target().and_then(|target| self.rebind_locked(&mut rebind_state, target))
         });
-        let mut stats = lock(&self.stats);
-        stats.ticks += 1;
-        stats.send_errors += u64::from(send_error);
-        stats.tracked = tracked;
-        stats.stalled = stalled;
-        if let Some(error) = driver_stopped {
-            stats.fatal_error.get_or_insert(format!("QUIC endpoint driver stopped: {error}"));
-        }
+        let mut state = lock(&self.stats);
+        state.0 += 1;
+        state.1.ticks += 1;
+        state.1.send_errors += u64::from(send_error);
+        state.1.tracked = tracked;
+        state.1.stalled = stalled;
         match rebind {
-            Some(Ok(_)) => stats.rebinds += 1,
+            Some(Ok(_)) => state.1.rebinds += 1,
             Some(Err(error)) => {
-                stats.rebind_failures += 1;
-                stats.fatal_error.get_or_insert(format!("QUIC watchdog rebind failed: {error}"));
+                state.1.rebind_failures += 1;
+                state.1.fatal_error.get_or_insert(format!("QUIC watchdog rebind failed: {error}"));
             }
             None => {}
         }
-        drop(stats);
+        drop(state);
         drop(rebind_state);
         self.stats_changed.notify_all();
     }
 
     /// Bumps a server counter and wakes [`QuicEndpoint::wait_server_stats`] callers.
     fn count(&self, counter: impl Fn(&ServerCounters) -> &AtomicU64) {
-        counter(&self.server).fetch_add(1, Ordering::Relaxed);
-        drop(lock(&self.stats));
+        counter(&self.server).fetch_add(1, Ordering::Release);
+        lock(&self.stats).0 += 1;
         self.stats_changed.notify_all();
+    }
+}
+
+async fn watch_client_driver(shared: Arc<EndpointShared>) {
+    // Client endpoints have no server config, so `accept()` resolves to `None` only on `close()` or `driver_lost`.
+    let _ = shared.endpoint.accept().await;
+    if !shared.closed.load(Ordering::Acquire) {
+        shared.record_driver_stopped();
     }
 }
 
@@ -506,43 +543,91 @@ struct ServerParts {
     listener: mpsc::SyncSender<QuicConn>,
 }
 
-/// In-flight handshakes per address key, so one address cannot hold every global handshake slot.
+#[derive(Default)]
+struct HandshakeActive {
+    v4: HashMap<Ipv4Addr, usize>,
+    v6_64: HashMap<u64, usize>,
+    v6_56: HashMap<u64, usize>,
+    v6_48: HashMap<u64, usize>,
+}
+
+/// In-flight handshakes per IPv4 /32 or IPv6 /64, /56 and /48, taken all-or-nothing.
 struct HandshakeSlots {
     per_v4: usize,
     per_v6_64: usize,
-    active: Mutex<HashMap<AddrKey, usize>>,
+    per_v6_56: usize,
+    per_v6_48: usize,
+    active: Mutex<HandshakeActive>,
 }
 
 impl HandshakeSlots {
-    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HandshakeSlot> {
-        let key = AddrKey::of(ip);
-        let cap = match key {
-            AddrKey::V4(_) => self.per_v4,
-            AddrKey::V6Prefix64(_) => self.per_v6_64,
-        };
-        let mut active = lock(&self.active);
-        let count = active.entry(key).or_default();
-        if *count >= cap.max(1) {
-            return None;
+    fn new(per_v4: usize, per_v6_64: usize, per_v6_56: usize, per_v6_48: usize) -> Self {
+        Self {
+            per_v4: per_v4.max(1),
+            per_v6_64: per_v6_64.max(1),
+            per_v6_56: per_v6_56.max(1),
+            per_v6_48: per_v6_48.max(1),
+            active: Mutex::new(HandshakeActive::default()),
         }
-        *count += 1;
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HandshakeSlot> {
+        let mut active = lock(&self.active);
+        let key = match AddrKey::of(ip) {
+            AddrKey::V4(v4) => {
+                if active.v4.get(&v4).copied().unwrap_or(0) >= self.per_v4 {
+                    return None;
+                }
+                *active.v4.entry(v4).or_default() += 1;
+                HandshakeSlotKey::V4(v4)
+            }
+            AddrKey::V6Prefix64(p64) => {
+                let (p56, p48) = (p64 & !0xFF, p64 & !0xFFFF);
+                if active.v6_64.get(&p64).copied().unwrap_or(0) >= self.per_v6_64
+                    || active.v6_56.get(&p56).copied().unwrap_or(0) >= self.per_v6_56
+                    || active.v6_48.get(&p48).copied().unwrap_or(0) >= self.per_v6_48
+                {
+                    return None;
+                }
+                *active.v6_64.entry(p64).or_default() += 1;
+                *active.v6_56.entry(p56).or_default() += 1;
+                *active.v6_48.entry(p48).or_default() += 1;
+                HandshakeSlotKey::V6 { p64, p56, p48 }
+            }
+        };
         Some(HandshakeSlot { slots: Arc::clone(self), key })
+    }
+}
+
+enum HandshakeSlotKey {
+    V4(Ipv4Addr),
+    V6 { p64: u64, p56: u64, p48: u64 },
+}
+
+fn release_count<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: &K) {
+    if let Some(count) = map.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            map.remove(key);
+        }
     }
 }
 
 /// Releases its handshake slot on every exit: success, failure, timeout or a dropped task.
 struct HandshakeSlot {
     slots: Arc<HandshakeSlots>,
-    key: AddrKey,
+    key: HandshakeSlotKey,
 }
 
 impl Drop for HandshakeSlot {
     fn drop(&mut self) {
         let mut active = lock(&self.slots.active);
-        if let Some(count) = active.get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                active.remove(&self.key);
+        match self.key {
+            HandshakeSlotKey::V4(v4) => release_count(&mut active.v4, &v4),
+            HandshakeSlotKey::V6 { p64, p56, p48 } => {
+                release_count(&mut active.v6_64, &p64);
+                release_count(&mut active.v6_56, &p56);
+                release_count(&mut active.v6_48, &p48);
             }
         }
     }
@@ -587,12 +672,16 @@ impl QuicEndpoint {
                 rebind,
                 cooldown: DEFAULT_REBIND_COOLDOWN,
             }),
-            stats: Mutex::new(WatchdogStats::default()),
+            stats: Mutex::new((0, WatchdogStats::default())),
             stats_changed: Condvar::new(),
+            last_recv_failure: Mutex::new(None),
             tracked: Mutex::new(Vec::new()),
             server: ServerCounters::default(),
         });
         handle.spawn(watchdog(Arc::clone(&shared)));
+        if !is_server {
+            handle.spawn(watch_client_driver(Arc::clone(&shared)));
+        }
         Ok(Self {
             shared,
             runtime: Arc::new(RuntimeHolder(Some(runtime))),
@@ -661,11 +750,12 @@ impl QuicEndpoint {
             addr_gate: Arc::clone(&config.addr_gate),
             retry_budget: Mutex::new(Limiter::new(Rate::per_window(per_sec, per_sec, Duration::from_secs(1)), 1)),
             handshakes: Arc::new(Semaphore::new(config.max_concurrent_handshakes.max(1))),
-            handshake_slots: Arc::new(HandshakeSlots {
-                per_v4: config.max_handshakes_per_v4,
-                per_v6_64: config.max_handshakes_per_v6_64,
-                active: Mutex::new(HashMap::new()),
-            }),
+            handshake_slots: Arc::new(HandshakeSlots::new(
+                config.max_handshakes_per_v4,
+                config.max_handshakes_per_v6_64,
+                config.max_handshakes_per_v6_56,
+                config.max_handshakes_per_v6_48,
+            )),
             handshake_timeout: config.handshake_timeout,
             enforce_gateway_roles: config.enforce_gateway_stream_roles,
             primary_close_timeout: config.primary_close_timeout,
@@ -832,7 +922,7 @@ impl QuicEndpoint {
         self.shared.local_addr()
     }
 
-    /// Moves the endpoint to a fresh socket (`None`: `[::]:0`); clients migrate their connections.
+    /// Moves the endpoint to a fresh socket (`None`: wildcard preserving the current family); clients migrate.
     pub fn rebind(&self, addr: Option<SocketAddr>) -> io::Result<SocketAddr> {
         self.shared.rebind_to(addr.unwrap_or_else(unspecified_v6))
     }
@@ -853,27 +943,45 @@ impl QuicEndpoint {
     }
 
     pub fn watchdog_stats(&self) -> WatchdogStats {
-        lock(&self.shared.stats).clone()
+        lock(&self.shared.stats).1.clone()
     }
 
     /// False once a fatal error was recorded; callers then [`recreate`](Self::recreate) the endpoint.
     pub fn is_healthy(&self) -> bool {
-        lock(&self.shared.stats).fatal_error.is_none()
+        lock(&self.shared.stats).1.fatal_error.is_none()
     }
 
     pub fn fatal_error(&self) -> Option<String> {
-        lock(&self.shared.stats).fatal_error.clone()
+        lock(&self.shared.stats).1.fatal_error.clone()
     }
 
     /// Blocks until `done` holds for the watchdog counters or `timeout` passes; returns the last counters.
     pub fn wait_watchdog(&self, timeout: Duration, mut done: impl FnMut(&WatchdogStats) -> bool) -> WatchdogStats {
-        let stats = lock(&self.shared.stats);
-        let (stats, _) = self
-            .shared
-            .stats_changed
-            .wait_timeout_while(stats, timeout, |stats| !done(stats))
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        stats.clone()
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (generation, snapshot) = {
+                let state = lock(&self.shared.stats);
+                (state.0, state.1.clone())
+            };
+            if done(&snapshot) {
+                return snapshot;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return snapshot;
+            };
+            let state = lock(&self.shared.stats);
+            if state.0 != generation {
+                continue;
+            }
+            let (state, waited) = self
+                .shared
+                .stats_changed
+                .wait_timeout_while(state, remaining, |state| state.0 == generation)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waited.timed_out() && state.0 == generation {
+                return state.1.clone();
+            }
+        }
     }
 
     /// Full server-certificate verifications this endpoint's client configs ran.
@@ -883,7 +991,7 @@ impl QuicEndpoint {
 
     pub fn server_stats(&self) -> ServerStats {
         let counters = &self.shared.server;
-        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let get = |counter: &AtomicU64| counter.load(Ordering::Acquire);
         ServerStats {
             retries: get(&counters.retries),
             retries_ignored: get(&counters.retries_ignored),
@@ -898,14 +1006,29 @@ impl QuicEndpoint {
 
     /// Blocks until `done` holds for the server counters or `timeout` passes; returns the last counters.
     pub fn wait_server_stats(&self, timeout: Duration, mut done: impl FnMut(&ServerStats) -> bool) -> ServerStats {
-        let stats = lock(&self.shared.stats);
-        let stats = self
-            .shared
-            .stats_changed
-            .wait_timeout_while(stats, timeout, |_| !done(&self.server_stats()))
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        drop(stats);
-        self.server_stats()
+        let deadline = Instant::now() + timeout;
+        loop {
+            let generation = lock(&self.shared.stats).0;
+            let snapshot = self.server_stats();
+            if done(&snapshot) {
+                return snapshot;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return snapshot;
+            };
+            let state = lock(&self.shared.stats);
+            if state.0 != generation {
+                continue;
+            }
+            let (state, waited) = self
+                .shared
+                .stats_changed
+                .wait_timeout_while(state, remaining, |state| state.0 == generation)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waited.timed_out() && state.0 == generation {
+                return self.server_stats();
+            }
+        }
     }
 
     /// Overrides the watchdog tick, stall window (`None`: twice the keepalive), rebinding and rebind cooldown.
@@ -967,6 +1090,9 @@ async fn accept_loop(shared: Arc<EndpointShared>, parts: Arc<ServerParts>) {
             continue;
         };
         shared.runtime.spawn(handshake(Arc::clone(&shared), Arc::clone(&parts), incoming, (slot, permit)));
+    }
+    if !shared.closed.load(Ordering::Acquire) {
+        shared.record_driver_stopped();
     }
 }
 
@@ -1289,5 +1415,61 @@ impl QuicListener {
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.shared.nonblocking.store(nonblocking, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_slots_enforce_ipv6_64_56_and_48_caps_atomically() {
+        let slots = Arc::new(HandshakeSlots::new(4, 2, 4, 8));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        // /64 cap is 2; a third from the same /64 fails without inflating /56 or /48.
+        let g1 = slots.try_acquire(ip("2001:db8:aaaa:0101::1")).unwrap();
+        let g2 = slots.try_acquire(ip("2001:db8:aaaa:0101::2")).unwrap();
+        assert!(slots.try_acquire(ip("2001:db8:aaaa:0101::3")).is_none());
+
+        // Second /64 inside the same /56 (01xx) fills the /56 cap of 4; a third /64 in 01xx is refused.
+        let g3 = slots.try_acquire(ip("2001:db8:aaaa:0102::1")).unwrap();
+        let g4 = slots.try_acquire(ip("2001:db8:aaaa:0102::2")).unwrap();
+        assert!(slots.try_acquire(ip("2001:db8:aaaa:0103::1")).is_none(), "/56 cap blocks a third /64");
+
+        // Another /56 (02xx) inside the same /48 (2001:db8:aaaa::/48) can still take 4 more up to the /48 cap of 8.
+        let g5 = slots.try_acquire(ip("2001:db8:aaaa:0201::1")).unwrap();
+        let g6 = slots.try_acquire(ip("2001:db8:aaaa:0201::2")).unwrap();
+        let g7 = slots.try_acquire(ip("2001:db8:aaaa:0202::1")).unwrap();
+        let g8 = slots.try_acquire(ip("2001:db8:aaaa:0202::2")).unwrap();
+        assert!(slots.try_acquire(ip("2001:db8:aaaa:0301::1")).is_none(), "/48 cap blocks a third /56");
+
+        // Verify refusal left /64 and /56 maps untouched (all-or-nothing) and another /48 still succeeds.
+        let other = slots.try_acquire(ip("2001:db8:bbbb:0101::1")).unwrap();
+        {
+            let active = lock(&slots.active);
+            assert_eq!(active.v6_64.len(), 5);
+            assert_eq!(active.v6_56.len(), 3);
+            assert_eq!(active.v6_48.len(), 2);
+        }
+
+        // Dropping every guard prunes all zero entries from every map.
+        drop((g1, g2, g3, g4, g5, g6, g7, g8, other));
+        {
+            let active = lock(&slots.active);
+            assert!(active.v4.is_empty() && active.v6_64.is_empty() && active.v6_56.is_empty() && active.v6_48.is_empty());
+        }
+
+        // IPv4-mapped IPv6 folds onto the IPv4 /32 cap.
+        let v4_guards: Vec<_> = (0..4)
+            .map(|i| {
+                let addr = if i % 2 == 0 { ip("203.0.113.10") } else { ip("::ffff:203.0.113.10") };
+                slots.try_acquire(addr).unwrap()
+            })
+            .collect();
+        assert!(slots.try_acquire(ip("203.0.113.10")).is_none());
+        assert!(slots.try_acquire(ip("::ffff:203.0.113.10")).is_none());
+        drop(v4_guards);
+        assert!(lock(&slots.active).v4.is_empty());
     }
 }
