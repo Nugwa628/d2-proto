@@ -276,6 +276,7 @@ impl EndpointShared {
     }
 
     fn rebind_locked(&self, state: &mut RebindState, addr: SocketAddr) -> io::Result<SocketAddr> {
+        state.last = Some(Instant::now());
         if self.fail_next_rebind.swap(false, Ordering::AcqRel) {
             return Err(io::Error::other("injected rebind failure"));
         }
