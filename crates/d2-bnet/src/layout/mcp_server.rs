@@ -78,6 +78,20 @@ pub mod mcp {
     }
 }
 
+/// Enum `address_family`: the named values.
+pub mod address_family {
+    pub const IPV4: i64 = 0x4;
+    pub const IPV6: i64 = 0x6;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x4 => "ipv4",
+            0x6 => "ipv6",
+            _ => return None,
+        })
+    }
+}
+
 /// Enum `saved_act`: the named values.
 pub mod saved_act {
     pub const ACT_I: i64 = 0x0;
@@ -1369,6 +1383,7 @@ impl JoinGameEndpoint {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointCandidate {
     /// 4 or 6.
+    /// Values: [`address_family`].
     pub family: u8,
     pub address: Vec<u8>,
     pub port: u16,
@@ -1381,8 +1396,7 @@ impl EndpointCandidate {
         let mut v_family: u8 = Default::default();
         {
             let e = r.int(1)? as u8;
-            if !((e as i64) >= 4i64) { return Err(Error::new(ErrorKind::Invalid, "family: not valid (min)")); }
-            if !((e as i64) <= 6i64) { return Err(Error::new(ErrorKind::Invalid, "family: not valid (max)")); }
+            if !(address_family::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "family: not valid (in-enum)")); }
             v_family = e;
         }
         let mut v_address: Vec<u8> = Default::default();

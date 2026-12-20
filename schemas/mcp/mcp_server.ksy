@@ -353,10 +353,10 @@ types:
     seq:
       - id: family
         type: u1
+        enum: address_family
         doc: 4 or 6.
         valid:
-          min: 4
-          max: 6
+          in-enum: true
       - id: address
         size: 16
       - id: port
@@ -389,6 +389,9 @@ enums:
     0xe2: character_acts
     0xe3: terror_zones
     0xe4: join_game_endpoint
+  address_family:
+    '4': ipv4
+    '6': ipv6
   saved_act:
     '0': act_i
     '1': act_ii

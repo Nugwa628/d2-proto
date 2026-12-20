@@ -475,7 +475,7 @@ impl BncsSession {
             None => QuicEndpoint::client_default()?,
         };
         let conn = endpoint.connect_candidates(config.candidates(), ALPN_GATEWAY, trust)?;
-        let link = Link::start(conn.open_bi()?, config.timeout, PROTOCOL_BNCS, Protocol::Bncs)?;
+        let link = Link::start(conn.open_bi_timeout(config.timeout)?, config.timeout, PROTOCOL_BNCS, Protocol::Bncs)?;
         Ok((link, QuicCarrier { endpoint, conn }))
     }
 
@@ -1633,9 +1633,13 @@ impl McpSession {
         Self::new(link, config).startup(ticket)
     }
 
-    /// Runs the realm session on an already open stream (a QUIC stream, or a TCP stream a test scripts). The
-    /// policy only governs how joins are read.
+    /// Runs the realm session on an already open stream (a QUIC stream, or a TCP stream a test scripts). A
+    /// quic-only policy refuses a TCP stream before any byte is written.
     pub fn connect_stream(stream: impl Into<PeerStream>, ticket: &RealmTicket, config: &Config) -> RealmResult<Self> {
+        let stream = stream.into();
+        if config.policy.require_quic() && !stream.is_quic() {
+            return Err(Config::quic_only_error("connect_stream over TCP"));
+        }
         let link = Link::start(stream, config.timeout, PROTOCOL_BNCS, Protocol::Mcp)?;
         Self::new(link, config).startup(ticket)
     }
@@ -1645,7 +1649,7 @@ impl McpSession {
     pub fn connect_via(bncs: &BncsSession, ticket: &RealmTicket) -> RealmResult<Self> {
         #[cfg(feature = "quic")]
         if let Some(carrier) = &bncs.quic {
-            let link = Link::start(carrier.conn.open_bi()?, bncs.config.timeout, PROTOCOL_BNCS, Protocol::Mcp)?;
+            let link = Link::start(carrier.conn.open_bi_timeout(bncs.config.timeout)?, bncs.config.timeout, PROTOCOL_BNCS, Protocol::Mcp)?;
             let mut session = Self::new(link, &bncs.config);
             session.quic_endpoint = Some(Arc::clone(&carrier.endpoint));
             return session.startup(ticket);
@@ -2012,19 +2016,13 @@ impl McpSession {
     /// [`Self::join_game_with_endpoint`] with the shared client endpoint attached to the target.
     #[cfg(feature = "quic")]
     pub fn join_game_ex(&mut self, game: &str, password: &str) -> RealmResult<(GameTicket, Option<QuicJoinTarget>)> {
-        let endpoint = if self.policy.allows_quic() { Some(self.shared_quic_endpoint()?) } else { None };
+        if !self.policy.allows_quic() {
+            let (ticket, _) = self.join_game_with_endpoint(game, password)?;
+            return Ok((ticket, None));
+        }
+        let endpoint = self.shared_quic_endpoint()?;
         let (ticket, join) = self.join_game_with_endpoint(game, password)?;
-        let target = match join {
-            Some(join) => {
-                let endpoint = match endpoint {
-                    Some(endpoint) => endpoint,
-                    None => self.shared_quic_endpoint()?,
-                };
-                Some(QuicJoinTarget::new(endpoint, join))
-            }
-            None => None,
-        };
-        Ok((ticket, target))
+        Ok((ticket, join.map(|join| QuicJoinTarget::new(endpoint, join))))
     }
 
     /// After leaving a game the classic client stays on the MCP connection and may create

@@ -247,7 +247,7 @@ pub struct PortBe(pub u16);
 /// An endpoint candidate: `{ u8 family (4|6), [u8; 16] address, u16 port (big endian) }`, 19 bytes.
 ///
 /// IPv4 fills the first four address bytes and zeroes the rest; IPv6 never holds an IPv4-mapped address
-/// (`::ffff:0:0/96`), which has one canonical form, IPv4. A zero port is refused.
+/// (`::ffff:0:0/96`), which has one canonical form, IPv4. A zero port, an IPv6 flow label or a scope id is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockAddr(pub SocketAddr);
 
@@ -271,6 +271,9 @@ impl SockAddr {
                 4
             }
             IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => return Err(WireError::InvalidValue { field: FIELD }),
+            IpAddr::V6(_) if matches!(self.0, SocketAddr::V6(v6) if v6.flowinfo() != 0 || v6.scope_id() != 0) => {
+                return Err(WireError::InvalidValue { field: FIELD });
+            }
             IpAddr::V6(ip) => {
                 address = ip.octets();
                 6

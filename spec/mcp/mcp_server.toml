@@ -88,6 +88,10 @@ switch-on = "opcode"
 0xe3 = "terror_zones"
 0xe4 = "join_game_endpoint"
 
+[enums.address_family]
+4 = "ipv4"
+6 = "ipv6"
+
 [enums.saved_act]
 0 = "act_i"
 1 = "act_ii"
@@ -556,11 +560,11 @@ size = "ticket_len"
 [[types.endpoint_candidate.seq]]
 id = "family"
 type = "u1"
+enum = "address_family"
 doc = "4 or 6."
 
 [types.endpoint_candidate.seq.valid]
-min = 4
-max = 6
+in-enum = true
 
 [[types.endpoint_candidate.seq]]
 id = "address"
