@@ -14,9 +14,15 @@
 //!   .create_account_historic / .logon_historic   SID_CREATEACCOUNT, SID_LOGONRESPONSE
 //!   .change_password_nls        SID_AUTH_ACCOUNTCHANGE + SID_AUTH_ACCOUNTCHANGEPROOF
 //! McpSession::connect(ticket)   protocol byte 0x01, MCP_STARTUP
+//! McpSession::connect_via(bncs, ticket)   the same on the Battle.net session's transport
 //!   .char_list2 / .char_create / .char_delete / .char_logon
 //!   .game_list / .game_info / .create_game / .join_game -> GameTicket (D2GS hand-off)
+//!   .join_game_with_endpoint -> GameTicket + JoinEndpoint (the 0xE4 QUIC hand-off)
 //! ```
+//!
+//! [`Config::policy`] picks the transport: TCP, or QUIC (feature `quic`, with [`Config::trust`]) where the
+//! Battle.net session is the first stream of a gateway connection and each realm session the next. Under
+//! [`TransportPolicy::QuicOnly`] opening a realm TCP socket is an error, never a fallback.
 //!
 //! The session answers SID_PING by itself and queues chat events and other unsolicited
 //! messages; nothing here stores or logs a password. The trace records direction, protocol,
@@ -25,9 +31,17 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
+#[cfg(feature = "quic")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use d2_transport::udp::{parse_host_port, resolve_host_port};
+#[cfg(feature = "quic")]
+use d2_transport::quic::{ALPN_GATEWAY, QuicConn, QuicEndpoint};
+pub use d2_transport::{JoinReach, ServerTrust, TransportPolicy};
+use d2_transport::PeerStream;
 
 use super::auth::{self, cdkey, lockdown, nls, revision};
 use super::bncs_client as bc;
@@ -123,7 +137,10 @@ pub struct TraceEntry {
 /// Connection settings.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// The first Battle.net address; the one TCP dials when [`Self::candidates`] is empty.
     pub server: SocketAddr,
+    /// Every resolved Battle.net address in dial order, `server` first; empty means `server` alone.
+    pub server_candidates: Vec<SocketAddr>,
     pub timeout: Duration,
     /// The version string the modern check revision hashes.
     pub version: String,
@@ -137,6 +154,13 @@ pub struct Config {
     pub auth_info: bc::AuthInfo,
     /// What the classic version check and the CD-key block need.
     pub classic: ClassicAuth,
+    /// Which transports the realm connections may use.
+    pub policy: TransportPolicy,
+    /// How a QUIC gateway is authenticated; required to dial QUIC.
+    pub trust: Option<ServerTrust>,
+    /// The client endpoint to dial from and to share with game joins; a fresh one when `None`.
+    #[cfg(feature = "quic")]
+    pub quic_endpoint: Option<Arc<QuicEndpoint>>,
 }
 
 /// The inputs of a classic SID_AUTH_CHECK. The local realmd needs none of them.
@@ -162,6 +186,7 @@ impl Config {
     pub fn new(server: SocketAddr) -> Self {
         Self {
             server,
+            server_candidates: Vec::new(),
             timeout: Duration::from_secs(10),
             version: hash::CLASSIC_VERSION.into(),
             key_owner: "D2ResTest".into(),
@@ -169,36 +194,90 @@ impl Config {
             game_port: DEFAULT_GAME_PORT,
             auth_info: bc::AuthInfo::classic_lod(),
             classic: ClassicAuth::default(),
+            policy: TransportPolicy::Tcp,
+            trust: None,
+            #[cfg(feature = "quic")]
+            quic_endpoint: None,
         }
     }
 
-    /// Resolves `host` (a name or an address, with or without a port) to its first IPv4.
+    /// Resolves `host` to its addresses in Happy Eyeballs order (IPv6 first, families alternating). `host` is a
+    /// name, an IPv4 or bare IPv6 literal or a bracketed `[v6]`, each with an optional port (`name:port`,
+    /// `a.b.c.d:port`, `[v6]:port`; the default is [`DEFAULT_BNCS_PORT`]).
     pub fn resolve(host: &str) -> RealmResult<Self> {
-        let with_port = if host.contains(':') { host.to_string() } else { format!("{host}:{DEFAULT_BNCS_PORT}") };
-        let server = with_port
-            .to_socket_addrs()?
-            .find(SocketAddr::is_ipv4)
-            .ok_or_else(|| RealmError::Protocol(format!("{host} has no IPv4 address")))?;
-        Ok(Self::new(server))
+        let (name, port) = parse_host_port(host, DEFAULT_BNCS_PORT)?;
+        let addrs = resolve_host_port(&name, port)?;
+        let mut config = Self::new(addrs[0]);
+        config.server_candidates = addrs;
+        Ok(config)
+    }
+
+    /// The addresses TCP and QUIC dial, in order.
+    pub fn candidates(&self) -> &[SocketAddr] {
+        if self.server_candidates.is_empty() { std::slice::from_ref(&self.server) } else { &self.server_candidates }
+    }
+
+    pub fn with_policy(mut self, policy: TransportPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_trust(mut self, trust: ServerTrust) -> Self {
+        self.trust = Some(trust);
+        self
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn with_quic_endpoint(mut self, endpoint: Arc<QuicEndpoint>) -> Self {
+        self.quic_endpoint = Some(endpoint);
+        self
+    }
+
+    fn quic_only_error(step: &'static str) -> RealmError {
+        RealmError::Protocol(format!("transport policy quic-only forbids a realm TCP connection ({step})"))
+    }
+
+    fn require_tcp(&self, step: &'static str) -> RealmResult<()> {
+        if self.policy.allows_tcp() { Ok(()) } else { Err(Self::quic_only_error(step)) }
     }
 }
 
-/// A framed TCP connection.
+/// A framed connection over one peer stream: a TCP socket or a QUIC bidirectional stream.
 struct Link {
-    stream: TcpStream,
+    stream: PeerStream,
     buffer: Vec<u8>,
     protocol: Protocol,
     trace: Vec<TraceEntry>,
 }
 
 impl Link {
-    fn open(addr: SocketAddr, timeout: Duration, protocol_byte: u8, protocol: Protocol) -> RealmResult<Self> {
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
+    /// Takes an open stream and sends the protocol selector byte.
+    fn start(stream: impl Into<PeerStream>, timeout: Duration, protocol_byte: u8, protocol: Protocol) -> RealmResult<Self> {
+        let stream = stream.into();
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(timeout))?;
         let mut link = Self { stream, buffer: Vec::new(), protocol, trace: Vec::new() };
         link.stream.write_all(&[protocol_byte])?;
         Ok(link)
+    }
+
+    /// Dials `addrs` in order over TCP; refused by a policy that forbids realm TCP.
+    fn connect_tcp(
+        addrs: &[SocketAddr],
+        config: &Config,
+        step: &'static str,
+        protocol_byte: u8,
+        protocol: Protocol,
+    ) -> RealmResult<Self> {
+        config.require_tcp(step)?;
+        let mut last = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(addr, config.timeout) {
+                Ok(stream) => return Self::start(stream, config.timeout, protocol_byte, protocol),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to")).into())
     }
 
     fn send(&mut self, id: u8, body: &[u8]) -> RealmResult<()> {
@@ -305,6 +384,22 @@ pub struct BncsSession {
     /// echoes every SID_PING, so a ping carrying this cookie is the answer, not a new ping:
     /// echoing it again would bounce one cookie between client and server forever.
     sent_ping: Option<u32>,
+    /// The gateway connection when the session runs on QUIC; realm sessions open their streams on it.
+    #[cfg(feature = "quic")]
+    quic: Option<QuicCarrier>,
+}
+
+#[cfg(feature = "quic")]
+struct QuicCarrier {
+    endpoint: Arc<QuicEndpoint>,
+    conn: QuicConn,
+}
+
+/// The transport a connect picks from the policy.
+enum Route {
+    Tcp,
+    #[cfg(feature = "quic")]
+    Quic,
 }
 
 /// How [`BncsSession::connect_historic`] asks for the server token.
@@ -358,10 +453,46 @@ pub fn random_u32() -> u32 {
 }
 
 impl BncsSession {
-    /// Connects, sends SID_AUTH_INFO and answers the modern version challenge.
-    pub fn connect(config: Config) -> RealmResult<Self> {
-        let link = Link::open(config.server, config.timeout, PROTOCOL_BNCS, Protocol::Bncs)?;
-        let mut session = Self {
+    /// The transport the policy selects: QUIC when it allows QUIC and a trust is configured, else TCP. A
+    /// quic-only policy without QUIC support or trust is an error, never TCP.
+    fn transport_for(config: &Config) -> RealmResult<Route> {
+        #[cfg(feature = "quic")]
+        if config.policy.allows_quic() && config.trust.is_some() {
+            return Ok(Route::Quic);
+        }
+        if config.policy.require_quic() {
+            let why = if cfg!(feature = "quic") { "Config::trust is not set" } else { "the quic feature is not built" };
+            return Err(RealmError::Protocol(format!("transport policy quic-only cannot reach the gateway: {why}")));
+        }
+        Ok(Route::Tcp)
+    }
+
+    #[cfg(feature = "quic")]
+    fn dial_quic(config: &Config) -> RealmResult<(Link, QuicCarrier)> {
+        let trust = config.trust.as_ref().ok_or_else(|| RealmError::Protocol("Config::trust is not set".into()))?;
+        let endpoint = match &config.quic_endpoint {
+            Some(endpoint) => Arc::clone(endpoint),
+            None => QuicEndpoint::client_default()?,
+        };
+        let conn = endpoint.connect_candidates(config.candidates(), ALPN_GATEWAY, trust)?;
+        let link = Link::start(conn.open_bi()?, config.timeout, PROTOCOL_BNCS, Protocol::Bncs)?;
+        Ok((link, QuicCarrier { endpoint, conn }))
+    }
+
+    /// Opens the connection (stream 0 on QUIC) and sends the protocol byte.
+    fn open(config: Config) -> RealmResult<Self> {
+        #[cfg(feature = "quic")]
+        let mut quic = None;
+        let link = match Self::transport_for(&config)? {
+            Route::Tcp => Link::connect_tcp(config.candidates(), &config, "Battle.net connect", PROTOCOL_BNCS, Protocol::Bncs)?,
+            #[cfg(feature = "quic")]
+            Route::Quic => {
+                let (link, carrier) = Self::dial_quic(&config)?;
+                quic = Some(carrier);
+                link
+            }
+        };
+        Ok(Self {
             link,
             client_token: random_u32(),
             info: ServerInfo { logon_type: 0, server_token: 0, udp_value: 0, mpq_filetime: 0, mpq_filename: String::new() },
@@ -371,8 +502,32 @@ impl BncsSession {
             events: VecDeque::new(),
             unsolicited: VecDeque::new(),
             sent_ping: None,
+            #[cfg(feature = "quic")]
+            quic,
             config,
-        };
+        })
+    }
+
+    /// True when the session runs on a QUIC stream.
+    pub fn is_quic(&self) -> bool {
+        self.link.stream.is_quic()
+    }
+
+    /// The QUIC endpoint the session dialed from; realm sessions and game joins share it.
+    #[cfg(feature = "quic")]
+    pub fn quic_endpoint(&self) -> Option<&Arc<QuicEndpoint>> {
+        self.quic.as_ref().map(|q| &q.endpoint)
+    }
+
+    /// The QUIC gateway connection, when the session runs on QUIC.
+    #[cfg(feature = "quic")]
+    pub fn quic_conn(&self) -> Option<&QuicConn> {
+        self.quic.as_ref().map(|q| &q.conn)
+    }
+
+    /// Connects, sends SID_AUTH_INFO and answers the modern version challenge.
+    pub fn connect(config: Config) -> RealmResult<Self> {
+        let mut session = Self::open(config)?;
         let reply = session.request("version check", session.config.auth_info.clone().into(), 0x50)?;
         let bs::BncsServer::AuthInfo(auth) = reply else { unreachable!() };
         session.info = ServerInfo {
@@ -401,19 +556,7 @@ impl BncsSession {
     /// log on with SID_AUTH_INFO instead). realmd accepts these
     /// ids silently and answers none of them.
     pub fn connect_historic(config: Config, id: HistoricId) -> RealmResult<(Self, HistoricInfo)> {
-        let link = Link::open(config.server, config.timeout, PROTOCOL_BNCS, Protocol::Bncs)?;
-        let mut s = Self {
-            link,
-            client_token: random_u32(),
-            info: ServerInfo { logon_type: 0, server_token: 0, udp_value: 0, mpq_filetime: 0, mpq_filename: String::new() },
-            state: BncsState::VersionChecked,
-            account: None,
-            unique_name: None,
-            events: VecDeque::new(),
-            unsolicited: VecDeque::new(),
-            sent_ping: None,
-            config,
-        };
+        let mut s = Self::open(config)?;
         const STEP: &str = "historic connect";
         let (client_id, udp_token) = match id {
             HistoricId::ClientId2 => {
@@ -1231,13 +1374,20 @@ impl BncsSession {
 
     /// Downloads `filename` over a separate BNFTP connection to the same server.
     pub fn bnftp_fetch(&self, filename: &str) -> RealmResult<(bnftp::ReplyHeader, Vec<u8>)> {
-        bnftp_fetch(self.config.server, self.config.timeout, filename)
+        let mut link = Link::connect_tcp(self.config.candidates(), &self.config, "BNFTP connect", PROTOCOL_BNFTP, Protocol::Bnftp)?;
+        bnftp_fetch_on(&mut link, self.config.timeout, filename)
     }
 }
 
 /// Downloads one file over BNFTP version 1.
 pub fn bnftp_fetch(server: SocketAddr, timeout: Duration, filename: &str) -> RealmResult<(bnftp::ReplyHeader, Vec<u8>)> {
-    let mut link = Link::open(server, timeout, PROTOCOL_BNFTP, Protocol::Bnftp)?;
+    let mut config = Config::new(server);
+    config.timeout = timeout;
+    let mut link = Link::connect_tcp(config.candidates(), &config, "BNFTP connect", PROTOCOL_BNFTP, Protocol::Bnftp)?;
+    bnftp_fetch_on(&mut link, timeout, filename)
+}
+
+fn bnftp_fetch_on(link: &mut Link, timeout: Duration, filename: &str) -> RealmResult<(bnftp::ReplyHeader, Vec<u8>)> {
     let request = bnftp::Request::new(bc::PLATFORM_IX86, bc::PRODUCT_D2XP, filename).to_body()?;
     link.send(0, &request)?;
     let deadline = Instant::now() + timeout;
@@ -1311,6 +1461,51 @@ impl GameTicket {
             class.to_string(),
             name.clone(),
         ])
+    }
+}
+
+/// Where and how to dial the game node over QUIC, from the 0xE4 that precedes the matching MCP_JOINGAME. The
+/// classic MCP_JOINGAME address is ignored for target selection under [`TransportPolicy::QuicOnly`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinEndpoint {
+    /// One to four endpoints in preference order.
+    pub candidates: Vec<SocketAddr>,
+    /// SHA-256 of the node's leaf certificate, which pins the node.
+    pub node_fp: [u8; 32],
+    pub reach: JoinReach,
+    /// The join ticket for the game-server preface, when the gateway issued one.
+    pub ticket: Option<Vec<u8>>,
+    pub player_hosted: bool,
+}
+
+impl From<ms::JoinGameEndpoint> for JoinEndpoint {
+    fn from(endpoint: ms::JoinGameEndpoint) -> Self {
+        Self {
+            candidates: endpoint.candidates,
+            node_fp: endpoint.node_cert_sha256,
+            reach: endpoint.reach,
+            ticket: Some(endpoint.ticket).filter(|ticket| !ticket.is_empty()),
+            player_hosted: endpoint.player_hosted,
+        }
+    }
+}
+
+/// A [`JoinEndpoint`] with the shared client endpoint to dial from. It travels beside the unchanged
+/// [`GameTicket`].
+#[cfg(feature = "quic")]
+#[derive(Clone, Debug)]
+pub struct QuicJoinTarget {
+    pub endpoint: Arc<QuicEndpoint>,
+    pub candidates: Vec<SocketAddr>,
+    pub node_fp: [u8; 32],
+    pub reach: JoinReach,
+    pub ticket: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "quic")]
+impl QuicJoinTarget {
+    pub fn new(endpoint: Arc<QuicEndpoint>, join: JoinEndpoint) -> Self {
+        Self { endpoint, candidates: join.candidates, node_fp: join.node_fp, reach: join.reach, ticket: join.ticket }
     }
 }
 
@@ -1390,13 +1585,19 @@ pub struct McpSession {
     characters: Vec<Character>,
     queue_position: Option<u32>,
     unsolicited: VecDeque<ms::McpServer>,
+    policy: TransportPolicy,
+    /// 0xE4 messages waiting for their MCP_JOINGAME, oldest first.
+    endpoints: VecDeque<ms::JoinGameEndpoint>,
+    #[cfg(feature = "quic")]
+    quic_endpoint: Option<Arc<QuicEndpoint>>,
 }
 
+/// The most 0xE4 messages kept for a join that has not answered yet.
+const PENDING_ENDPOINTS_MAX: usize = 8;
+
 impl McpSession {
-    /// Connects to the ticket's MCP address and sends MCP_STARTUP.
-    pub fn connect(ticket: &RealmTicket, config: &Config) -> RealmResult<Self> {
-        let link = Link::open(ticket.address, config.timeout, PROTOCOL_BNCS, Protocol::Mcp)?;
-        let mut session = Self {
+    fn new(link: Link, config: &Config) -> Self {
+        Self {
             link,
             timeout: config.timeout,
             game_port: config.game_port,
@@ -1409,12 +1610,52 @@ impl McpSession {
             characters: Vec::new(),
             queue_position: None,
             unsolicited: VecDeque::new(),
-        };
-        let ms::McpServer::Startup(reply) = session.request("realm startup", ticket.startup.clone().into(), 0x01)? else { unreachable!() };
+            policy: config.policy,
+            endpoints: VecDeque::new(),
+            #[cfg(feature = "quic")]
+            quic_endpoint: config.quic_endpoint.clone(),
+        }
+    }
+
+    /// Sends MCP_STARTUP with the realm ticket.
+    fn startup(mut self, ticket: &RealmTicket) -> RealmResult<Self> {
+        let ms::McpServer::Startup(reply) = self.request("realm startup", ticket.startup.clone().into(), 0x01)? else { unreachable!() };
         if reply.result != 0 {
             return Err(RealmError::Refused { step: "realm startup", code: reply.result, info: None });
         }
-        Ok(session)
+        Ok(self)
+    }
+
+    /// Connects to the ticket's MCP address over TCP and sends MCP_STARTUP. A quic-only policy refuses; use
+    /// [`Self::connect_via`].
+    pub fn connect(ticket: &RealmTicket, config: &Config) -> RealmResult<Self> {
+        let link = Link::connect_tcp(&[ticket.address], config, "realm connect", PROTOCOL_BNCS, Protocol::Mcp)?;
+        Self::new(link, config).startup(ticket)
+    }
+
+    /// Runs the realm session on an already open stream (a QUIC stream, or a TCP stream a test scripts). The
+    /// policy only governs how joins are read.
+    pub fn connect_stream(stream: impl Into<PeerStream>, ticket: &RealmTicket, config: &Config) -> RealmResult<Self> {
+        let link = Link::start(stream, config.timeout, PROTOCOL_BNCS, Protocol::Mcp)?;
+        Self::new(link, config).startup(ticket)
+    }
+
+    /// Connects the realm session on `bncs`'s transport: the next client bidirectional stream of its QUIC
+    /// connection (4, 8, ...), or a TCP connection to the ticket's address.
+    pub fn connect_via(bncs: &BncsSession, ticket: &RealmTicket) -> RealmResult<Self> {
+        #[cfg(feature = "quic")]
+        if let Some(carrier) = &bncs.quic {
+            let link = Link::start(carrier.conn.open_bi()?, bncs.config.timeout, PROTOCOL_BNCS, Protocol::Mcp)?;
+            let mut session = Self::new(link, &bncs.config);
+            session.quic_endpoint = Some(Arc::clone(&carrier.endpoint));
+            return session.startup(ticket);
+        }
+        Self::connect(ticket, &bncs.config)
+    }
+
+    /// True when the session runs on a QUIC stream.
+    pub fn is_quic(&self) -> bool {
+        self.link.stream.is_quic()
     }
 
     pub fn state(&self) -> McpState {
@@ -1484,6 +1725,12 @@ impl McpSession {
     fn route(&mut self, message: ms::McpServer) {
         match message {
             ms::McpServer::CreateQueue(q) => self.queue_position = Some(q.position),
+            ms::McpServer::JoinGameEndpoint(endpoint) => {
+                if self.endpoints.len() == PENDING_ENDPOINTS_MAX {
+                    self.endpoints.pop_front();
+                }
+                self.endpoints.push_back(endpoint);
+            }
             other => self.unsolicited.push_back(other),
         }
     }
@@ -1704,22 +1951,70 @@ impl McpSession {
         Ok(Some(reply))
     }
 
-    /// MCP_JOINGAME: the D2GS ticket.
+    /// MCP_JOINGAME: the D2GS ticket, which names the TCP game server. A quic-only policy refuses (it would
+    /// hand a TCP address to the caller); use [`Self::join_game_with_endpoint`].
     pub fn join_game(&mut self, game: &str, password: &str) -> RealmResult<GameTicket> {
-        self.require("game join", &[McpState::CharacterChosen])?;
+        if self.policy.require_quic() {
+            return Err(Config::quic_only_error("join_game; use join_game_with_endpoint"));
+        }
+        Ok(self.join_game_with_endpoint(game, password)?.0)
+    }
+
+    /// MCP_JOINGAME: the D2GS ticket and the 0xE4 endpoint that preceded the answer for this request, if
+    /// any. Every other buffered 0xE4 is dropped, also when the join fails, so none carries over to a later
+    /// join. A quic-only policy requires the endpoint.
+    pub fn join_game_with_endpoint(&mut self, game: &str, password: &str) -> RealmResult<(GameTicket, Option<JoinEndpoint>)> {
+        const STEP: &str = "game join";
+        self.require(STEP, &[McpState::CharacterChosen])?;
         let request_id = self.request_id();
+        self.endpoints.clear();
         let message = mc::JoinGame { request_id, game_name: game.into(), password: password.into() };
-        let ms::McpServer::JoinGame(reply) = self.request_game("game join", message.into(), 0x04, request_id)? else { unreachable!() };
-        Self::check("game join", reply.result)?;
+        let reply = self.request_game(STEP, message.into(), 0x04, request_id);
+        let endpoint = self.endpoints.drain(..).rfind(|e| e.request_id == request_id);
+        let ms::McpServer::JoinGame(reply) = reply? else { unreachable!() };
+        Self::check(STEP, reply.result)?;
+        if endpoint.is_none() && self.policy.require_quic() {
+            return Err(RealmError::Protocol("the join answer has no QUIC endpoint (0xE4) under the quic-only policy".into()));
+        }
         self.state = McpState::Joined;
-        Ok(GameTicket {
+        let ticket = GameTicket {
             address: reply.game_server_ip.addr(),
             port: self.game_port,
             game_hash: reply.game_hash,
             game_token: reply.game_token,
             game_name: game.into(),
             character: self.character.clone(),
-        })
+        };
+        Ok((ticket, endpoint.map(JoinEndpoint::from)))
+    }
+
+    /// The client endpoint game joins dial from: the gateway's, or one made on first use.
+    #[cfg(feature = "quic")]
+    fn shared_quic_endpoint(&mut self) -> RealmResult<Arc<QuicEndpoint>> {
+        if let Some(endpoint) = &self.quic_endpoint {
+            return Ok(Arc::clone(endpoint));
+        }
+        let endpoint = QuicEndpoint::client_default()?;
+        self.quic_endpoint = Some(Arc::clone(&endpoint));
+        Ok(endpoint)
+    }
+
+    /// [`Self::join_game_with_endpoint`] with the shared client endpoint attached to the target.
+    #[cfg(feature = "quic")]
+    pub fn join_game_ex(&mut self, game: &str, password: &str) -> RealmResult<(GameTicket, Option<QuicJoinTarget>)> {
+        let endpoint = if self.policy.allows_quic() { Some(self.shared_quic_endpoint()?) } else { None };
+        let (ticket, join) = self.join_game_with_endpoint(game, password)?;
+        let target = match join {
+            Some(join) => {
+                let endpoint = match endpoint {
+                    Some(endpoint) => endpoint,
+                    None => self.shared_quic_endpoint()?,
+                };
+                Some(QuicJoinTarget::new(endpoint, join))
+            }
+            None => None,
+        };
+        Ok((ticket, target))
     }
 
     /// After leaving a game the classic client stays on the MCP connection and may create

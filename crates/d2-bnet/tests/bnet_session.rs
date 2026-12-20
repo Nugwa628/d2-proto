@@ -470,7 +470,8 @@ fn realm_session_runs_the_launcher_flow_chat_and_recovery() {
     assert_eq!(ticket.address, address);
     assert_eq!(bncs.unique_name(), Some("loopacc"));
 
-    let mut mcp = McpSession::connect(&ticket, &config).unwrap();
+    let mut mcp = McpSession::connect_via(&bncs, &ticket).unwrap();
+    assert!(!bncs.is_quic() && !mcp.is_quic());
     assert!(mcp.char_list2(8).unwrap().is_empty());
     assert!(matches!(mcp.create_game(&NewGame::normal("loopgame", "")), Err(RealmError::State { .. })));
     mcp.char_create(mc::class::SORCERESS, mc::char_flags::EXPANSION, "Wire").unwrap();

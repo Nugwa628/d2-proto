@@ -4,10 +4,14 @@
 //! Classic field layouts: BNETDocs MCP packet pages (public protocol documentation) and what realmd
 //! apps/realmd/d2cs.zig writes (open-source server implementation).
 
+use std::net::SocketAddr;
+
+use d2_transport::JoinReach;
+
 use super::mcp_client::{CharacterActs as CharacterActsRequest, TerrorOp};
 use super::wire::{
-    Body, CBytes, Field, Ipv4, Reader, Rest, WireError, WireResult, Writer, bytes_text, count_u16,
-    count_u32, count_u8, dispatch, get_count, message, put_all,
+    Body, CBytes, Field, Ipv4, Reader, Rest, SockAddr, WireError, WireResult, Writer, bytes_text,
+    count_u16, count_u32, count_u8, dispatch, get_count, message, put_all,
 };
 
 /// Result codes (BNETDocs; realmd uses the subset named in each message's doc).
@@ -410,6 +414,117 @@ impl Body for CharacterActs {
     }
 }
 
+pub const JOIN_GAME_ENDPOINT_ID: u8 = 0xe4;
+pub const JOIN_GAME_ENDPOINT_VERSION: u8 = 1;
+/// The game is hosted by a player, not by the realm's game servers.
+pub const JOIN_GAME_ENDPOINT_FLAG_PLAYER_HOSTED: u8 = 0x01;
+/// The endpoint replaces one sent earlier for the same game.
+pub const JOIN_GAME_ENDPOINT_FLAG_REISSUE: u8 = 0x02;
+const JOIN_GAME_ENDPOINT_FLAGS: u8 = JOIN_GAME_ENDPOINT_FLAG_PLAYER_HOSTED | JOIN_GAME_ENDPOINT_FLAG_REISSUE;
+pub const MAX_JOIN_ENDPOINT_CANDIDATES: usize = 4;
+
+/// 0xE4, version 1: where to dial the game node over QUIC. It precedes the successful MCP_JOINGAME
+/// (0x04) with the same `request_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinGameEndpoint {
+    pub version: u8,
+    pub player_hosted: bool,
+    pub reissue: bool,
+    pub request_id: u16,
+    /// One to four distinct endpoints in preference order.
+    pub candidates: Vec<SocketAddr>,
+    /// SHA-256 of the node's leaf certificate.
+    pub node_cert_sha256: [u8; 32],
+    pub reach: JoinReach,
+    pub ticket: Vec<u8>,
+}
+
+impl JoinGameEndpoint {
+    pub fn new(request_id: u16, candidates: Vec<SocketAddr>, node_cert_sha256: [u8; 32], reach: JoinReach) -> Self {
+        Self {
+            version: JOIN_GAME_ENDPOINT_VERSION,
+            player_hosted: false,
+            reissue: false,
+            request_id,
+            candidates,
+            node_cert_sha256,
+            reach,
+            ticket: Vec::new(),
+        }
+    }
+
+    pub fn flags(&self) -> u8 {
+        let hosted = if self.player_hosted { JOIN_GAME_ENDPOINT_FLAG_PLAYER_HOSTED } else { 0 };
+        let reissue = if self.reissue { JOIN_GAME_ENDPOINT_FLAG_REISSUE } else { 0 };
+        hosted | reissue
+    }
+
+    fn check_candidates(candidates: &[SocketAddr]) -> WireResult<()> {
+        let distinct = candidates.iter().enumerate().all(|(i, a)| !candidates[..i].contains(a));
+        if !(1..=MAX_JOIN_ENDPOINT_CANDIDATES).contains(&candidates.len()) || !distinct {
+            return Err(WireError::InvalidValue { field: "candidates" });
+        }
+        Ok(())
+    }
+}
+
+impl Body for JoinGameEndpoint {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        if self.version != JOIN_GAME_ENDPOINT_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        Self::check_candidates(&self.candidates)?;
+        let ticket_len = count_u16(self.ticket.len(), "ticket")?;
+        w.u8(self.version);
+        w.u8(self.flags());
+        w.u16(self.request_id);
+        w.u8(self.candidates.len() as u8);
+        for candidate in &self.candidates {
+            SockAddr(*candidate).encode(w)?;
+        }
+        w.bytes(&self.node_cert_sha256);
+        w.u8(self.reach.as_u8());
+        w.u16(ticket_len);
+        w.bytes(&self.ticket);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        let version = r.u8("version")?;
+        if version != JOIN_GAME_ENDPOINT_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        let flags = r.u8("flags")?;
+        if flags & !JOIN_GAME_ENDPOINT_FLAGS != 0 {
+            return Err(WireError::InvalidValue { field: "flags" });
+        }
+        let request_id = r.u16("request_id")?;
+        let count = usize::from(r.u8("num_candidates")?);
+        if !(1..=MAX_JOIN_ENDPOINT_CANDIDATES).contains(&count) {
+            return Err(WireError::InvalidValue { field: "num_candidates" });
+        }
+        let mut candidates = Vec::with_capacity(count);
+        for _ in 0..count {
+            candidates.push(SockAddr::decode(r)?.0);
+        }
+        Self::check_candidates(&candidates)?;
+        let node_cert_sha256 = r.array("node_cert_sha256")?;
+        let reach = JoinReach::from_u8(r.u8("reach")?).ok_or(WireError::InvalidValue { field: "reach" })?;
+        let ticket_len = usize::from(r.u16("ticket_len")?);
+        let ticket = r.bytes(ticket_len, "ticket")?.to_vec();
+        Ok(Self {
+            version,
+            player_hosted: flags & JOIN_GAME_ENDPOINT_FLAG_PLAYER_HOSTED != 0,
+            reissue: flags & JOIN_GAME_ENDPOINT_FLAG_REISSUE != 0,
+            request_id,
+            candidates,
+            node_cert_sha256,
+            reach,
+            ticket,
+        })
+    }
+}
+
 message!(
     /// 0x18 MCP_CHARUPGRADE: 0 ok (realmd also for an expansion character), else failed.
     CharUpgrade { result: u32 }
@@ -485,6 +600,7 @@ dispatch!(
         0x19 => CharList2,
         0xe2 => CharacterActs,
         0xe3 => TerrorZones,
+        0xe4 => JoinGameEndpoint,
     }
 );
 

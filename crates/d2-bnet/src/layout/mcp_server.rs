@@ -43,6 +43,7 @@ pub mod mcp {
     pub const CHAR_LIST2: i64 = 0x19;
     pub const CHARACTER_ACTS: i64 = 0xe2;
     pub const TERROR_ZONES: i64 = 0xe3;
+    pub const JOIN_GAME_ENDPOINT: i64 = 0xe4;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -71,6 +72,7 @@ pub mod mcp {
             0x19 => "char_list2",
             0xe2 => "character_acts",
             0xe3 => "terror_zones",
+            0xe4 => "join_game_endpoint",
             _ => return None,
         })
     }
@@ -135,6 +137,7 @@ pub enum McpServerBody {
     CharList2(CharList2),
     CharacterActs(CharacterActs),
     TerrorZones(TerrorZones),
+    JoinGameEndpoint(JoinGameEndpoint),
     CallbackData(CallbackData),
     CallbackDataSkip(CallbackDataSkip),
     GameNamePassword(GameNamePassword),
@@ -165,6 +168,7 @@ impl McpServerBody {
             Self::CharList2(v) => v.write(w),
             Self::CharacterActs(v) => v.write(w),
             Self::TerrorZones(v) => v.write(w),
+            Self::JoinGameEndpoint(v) => v.write(w),
             Self::CallbackData(v) => v.write(w),
             Self::CallbackDataSkip(v) => v.write(w),
             Self::GameNamePassword(v) => v.write(w),
@@ -193,7 +197,7 @@ impl McpServer {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 3i64), "body")?;
-            let e = match (v_opcode as i64) { 0 => McpServerBody::Raw(Raw::read(&mut sub, p)?), 1 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 2 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 3 => McpServerBody::CreateGame(CreateGame::read(&mut sub, p)?), 4 => McpServerBody::JoinGame(JoinGame::read(&mut sub, p)?), 5 => McpServerBody::GameList(GameList::read(&mut sub, p)?), 6 => McpServerBody::GameInfo(GameInfo::read(&mut sub, p)?), 7 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 10 => McpServerBody::CharDelete(CharDelete::read(&mut sub, p)?), 17 => McpServerBody::LadderChunk(LadderChunk::read(&mut sub, p)?), 18 => McpServerBody::Motd(Motd::read(&mut sub, p)?), 20 => McpServerBody::CreateQueue(CreateQueue::read(&mut sub, p)?), 23 => McpServerBody::CharList(CharList::read(&mut sub, p)?), 24 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 25 => McpServerBody::CharList2(CharList2::read(&mut sub, p)?), 226 => McpServerBody::CharacterActs(CharacterActs::read(&mut sub, p)?), 227 => McpServerBody::TerrorZones(TerrorZones::read(&mut sub, p)?), 8 => McpServerBody::CallbackData(CallbackData::read(&mut sub, p)?), 9 => McpServerBody::CallbackDataSkip(CallbackDataSkip::read(&mut sub, p)?), 11 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 12 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 13 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 14 => McpServerBody::GameNamePassword(GameNamePassword::read(&mut sub, p)?), 15 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 16 => McpServerBody::GameTicket(GameTicket::read(&mut sub, p)?), _ => McpServerBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 0 => McpServerBody::Raw(Raw::read(&mut sub, p)?), 1 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 2 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 3 => McpServerBody::CreateGame(CreateGame::read(&mut sub, p)?), 4 => McpServerBody::JoinGame(JoinGame::read(&mut sub, p)?), 5 => McpServerBody::GameList(GameList::read(&mut sub, p)?), 6 => McpServerBody::GameInfo(GameInfo::read(&mut sub, p)?), 7 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 10 => McpServerBody::CharDelete(CharDelete::read(&mut sub, p)?), 17 => McpServerBody::LadderChunk(LadderChunk::read(&mut sub, p)?), 18 => McpServerBody::Motd(Motd::read(&mut sub, p)?), 20 => McpServerBody::CreateQueue(CreateQueue::read(&mut sub, p)?), 23 => McpServerBody::CharList(CharList::read(&mut sub, p)?), 24 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 25 => McpServerBody::CharList2(CharList2::read(&mut sub, p)?), 226 => McpServerBody::CharacterActs(CharacterActs::read(&mut sub, p)?), 227 => McpServerBody::TerrorZones(TerrorZones::read(&mut sub, p)?), 228 => McpServerBody::JoinGameEndpoint(JoinGameEndpoint::read(&mut sub, p)?), 8 => McpServerBody::CallbackData(CallbackData::read(&mut sub, p)?), 9 => McpServerBody::CallbackDataSkip(CallbackDataSkip::read(&mut sub, p)?), 11 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 12 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 13 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 14 => McpServerBody::GameNamePassword(GameNamePassword::read(&mut sub, p)?), 15 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 16 => McpServerBody::GameTicket(GameTicket::read(&mut sub, p)?), _ => McpServerBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -1261,5 +1265,144 @@ impl TerrorCharacter {
     pub fn write(&self, w: &mut Writer) {
         w.bytes(&self.name); w.byte(0);
         w.int(u64::from(*&self.mask), 1);
+    }
+}
+
+/// Optional gateway extension, version 1: where to dial the game node over QUIC. Sent before the MCP_JOINGAME
+/// (0x04) it belongs to and correlated with it by `request_id`. Each candidate holds an address family (4 or 6),
+/// a 16-byte address (IPv4 in the first four bytes, the rest zero) and a big-endian port.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JoinGameEndpoint {
+    pub version: u8,
+    /// Bit 0 player hosted, bit 1 reissue; the other bits are reserved and zero.
+    pub flags: u8,
+    pub request_id: u16,
+    pub num_candidates: u8,
+    pub candidates: Vec<EndpointCandidate>,
+    /// SHA-256 of the game node's leaf certificate.
+    pub node_cert_sha256: Vec<u8>,
+    /// 0 dial directly, 1 coordinated hole punching.
+    pub reach: u8,
+    pub ticket_len: u16,
+    pub ticket: Vec<u8>,
+}
+
+impl JoinGameEndpoint {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_flags: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 3i64) { return Err(Error::new(ErrorKind::Invalid, "flags: not valid (max)")); }
+            v_flags = e;
+        }
+        let mut v_request_id: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            v_request_id = e;
+        }
+        let mut v_num_candidates: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "num_candidates: not valid (min)")); }
+            if !((e as i64) <= 4i64) { return Err(Error::new(ErrorKind::Invalid, "num_candidates: not valid (max)")); }
+            v_num_candidates = e;
+        }
+        let mut v_candidates: Vec<EndpointCandidate> = Default::default();
+        {
+            let mut items = Vec::new();
+            for _ in 0..(v_num_candidates as i64) {
+                let e = EndpointCandidate::read(r, p)?;
+                items.push(e);
+            }
+            v_candidates = items;
+        }
+        let mut v_node_cert_sha256: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "node_cert_sha256")?;
+            let e = sub.rest();
+            v_node_cert_sha256 = e;
+        }
+        let mut v_reach: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "reach: not valid (max)")); }
+            v_reach = e;
+        }
+        let mut v_ticket_len: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            v_ticket_len = e;
+        }
+        let mut v_ticket: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_ticket_len as i64), "ticket")?;
+            let e = sub.rest();
+            v_ticket = e;
+        }
+        Ok(Self { version: v_version, flags: v_flags, request_id: v_request_id, num_candidates: v_num_candidates, candidates: v_candidates, node_cert_sha256: v_node_cert_sha256, reach: v_reach, ticket_len: v_ticket_len, ticket: v_ticket })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.int(u64::from(*&self.flags), 1);
+        w.int(u64::from(*&self.request_id), 2);
+        w.int(u64::from(*&self.num_candidates), 1);
+        for e in (&self.candidates).iter() {
+            (e).write(w);
+        }
+        w.bytes(&self.node_cert_sha256);
+        w.int(u64::from(*&self.reach), 1);
+        w.int(u64::from(*&self.ticket_len), 2);
+        w.bytes(&self.ticket);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndpointCandidate {
+    /// 4 or 6.
+    pub family: u8,
+    pub address: Vec<u8>,
+    pub port: u16,
+}
+
+impl EndpointCandidate {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_family: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 4i64) { return Err(Error::new(ErrorKind::Invalid, "family: not valid (min)")); }
+            if !((e as i64) <= 6i64) { return Err(Error::new(ErrorKind::Invalid, "family: not valid (max)")); }
+            v_family = e;
+        }
+        let mut v_address: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(16i64, "address")?;
+            let e = sub.rest();
+            v_address = e;
+        }
+        let mut v_port: u16 = Default::default();
+        {
+            let e = r.int_be(2)? as u16;
+            v_port = e;
+        }
+        Ok(Self { family: v_family, address: v_address, port: v_port })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.family), 1);
+        w.bytes(&self.address);
+        w.int_be(u64::from(*&self.port), 2);
     }
 }
