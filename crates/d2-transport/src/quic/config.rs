@@ -30,6 +30,12 @@ pub const NODE_RECEIVE_WINDOW: u32 = 8 * MIB;
 pub const NODE_SEND_WINDOW: u64 = 8 * MIB as u64;
 /// The handshake RTT guess when the client has no ping sample.
 pub const DEFAULT_INITIAL_RTT: Duration = Duration::from_millis(333);
+/// How long a server handshake may run; quinn itself only bounds it by the idle timeout.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client dial (one candidate in `connect_candidates`) may take.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The least time between two watchdog rebinds.
+pub const DEFAULT_REBIND_COOLDOWN: Duration = Duration::from_secs(2);
 
 fn idle_timeout(duration: Duration) -> Option<IdleTimeout> {
     Some(IdleTimeout::try_from(duration).expect("idle timeouts fit a VarInt"))
@@ -154,11 +160,18 @@ pub struct ServerEndpointConfig {
     pub addr_gate: Arc<AddrGate>,
     pub max_incoming: usize,
     pub max_concurrent_handshakes: usize,
+    /// In-flight handshakes per IPv4 address; more are refused before they take a global slot.
+    pub max_handshakes_per_v4: usize,
+    /// In-flight handshakes per IPv6 /64.
+    pub max_handshakes_per_v6_64: usize,
+    /// A handshake still running after this long is dropped.
+    pub handshake_timeout: Duration,
     /// Global Retry budget; unvalidated packets over it are ignored.
     pub retry_per_sec: u32,
-    /// Apply the gateway stream roles (on by default): bidi 0 is BNCS, then one MCP stream at a time, no uni streams.
+    /// Gateway stream roles (on by default): bidi 0 is BNCS, then one MCP stream at a time, no uni streams.
+    #[doc(hidden)]
     pub enforce_gateway_stream_roles: bool,
-    /// How long a gateway connection may flush after its BNCS stream ends before it is closed regardless.
+    /// How long a primary stream may flush after it ends, and any dropped stream before it is reset.
     pub primary_close_timeout: Duration,
     /// Rebind on OS send errors; otherwise the watchdog only logs.
     pub watchdog_rebind: bool,
@@ -168,7 +181,9 @@ impl ServerEndpointConfig {
     pub const DEFAULT_WORKER_THREADS: usize = 2;
     pub const DEFAULT_MAX_INCOMING: usize = 1024;
     pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 64;
-    pub const DEFAULT_RETRY_PER_SEC: u32 = 2000;
+    pub const DEFAULT_MAX_HANDSHAKES_PER_V4: usize = 4;
+    pub const DEFAULT_MAX_HANDSHAKES_PER_V6_64: usize = 2;
+    pub const DEFAULT_RETRY_PER_SEC: u32 = 20_000;
 
     /// The defaults for everything but the address, identity and ALPNs.
     pub fn new(bind_addr: SocketAddr, identity: Identity, alpns: Vec<Vec<u8>>) -> Self {
@@ -181,6 +196,9 @@ impl ServerEndpointConfig {
             addr_gate: Arc::new(AddrGate::with_defaults()),
             max_incoming: Self::DEFAULT_MAX_INCOMING,
             max_concurrent_handshakes: Self::DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+            max_handshakes_per_v4: Self::DEFAULT_MAX_HANDSHAKES_PER_V4,
+            max_handshakes_per_v6_64: Self::DEFAULT_MAX_HANDSHAKES_PER_V6_64,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             retry_per_sec: Self::DEFAULT_RETRY_PER_SEC,
             enforce_gateway_stream_roles: true,
             primary_close_timeout: PRIMARY_CLOSE_TIMEOUT,
@@ -195,6 +213,10 @@ pub struct ClientEndpointConfig {
     pub bind_addr: Option<SocketAddr>,
     pub worker_threads: usize,
     pub congestion: CongestionControl,
+    /// Bounds [`connect`](super::QuicEndpoint::connect) and each candidate of `connect_candidates`.
+    pub connect_timeout: Duration,
+    /// How long a dropped stream may flush before it is reset; a dropped primary stream then closes the connection.
+    pub primary_close_timeout: Duration,
 }
 
 impl ClientEndpointConfig {
@@ -203,7 +225,13 @@ impl ClientEndpointConfig {
 
 impl Default for ClientEndpointConfig {
     fn default() -> Self {
-        Self { bind_addr: None, worker_threads: Self::DEFAULT_WORKER_THREADS, congestion: CongestionControl::Cubic }
+        Self {
+            bind_addr: None,
+            worker_threads: Self::DEFAULT_WORKER_THREADS,
+            congestion: CongestionControl::Cubic,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            primary_close_timeout: PRIMARY_CLOSE_TIMEOUT,
+        }
     }
 }
 

@@ -91,6 +91,8 @@ pub(crate) struct StreamShared {
     primary_close: OnceLock<Duration>,
     teardown_armed: AtomicBool,
     on_release: Mutex<Option<ReleaseHook>>,
+    /// Notified on the final drop: the writer resets the stream if its flush outlasts the close timeout.
+    abandoned: Notify,
 }
 
 impl StreamShared {
@@ -220,6 +222,10 @@ async fn reader(shared: Arc<StreamShared>, mut recv: RecvStream) {
 async fn writer(shared: Arc<StreamShared>, mut send: SendStream) {
     let _exit = PumpExit { shared: &shared, writer: true };
     let mut stopped = pin!(send.stopped());
+    let mut abandon_deadline = pin!(async {
+        shared.abandoned.notified().await;
+        tokio::time::sleep(shared.info.close_timeout).await;
+    });
     loop {
         let mut batch = Vec::new();
         let mut taken = 0;
@@ -265,10 +271,19 @@ async fn writer(shared: Arc<StreamShared>, mut send: SendStream) {
         };
         if finish {
             let _ = send.finish();
-            let _ = stopped.await;
+            if let Either::Right(()) = race(stopped, abandon_deadline).await {
+                let _ = send.reset(0u32.into());
+            }
             return;
         }
-        match send.write_all_chunks(&mut batch).await {
+        let written = match race(send.write_all_chunks(&mut batch), abandon_deadline.as_mut()).await {
+            Either::Left(written) => written,
+            Either::Right(()) => {
+                let _ = send.reset(0u32.into());
+                return;
+            }
+        };
+        match written {
             Ok(()) => {
                 let mut tx = lock(&shared.tx);
                 tx.inflight = 0;
@@ -304,6 +319,7 @@ impl Drop for Handle {
         }
         self.shared.shutdown_write();
         self.shared.stop_read();
+        self.shared.abandoned.notify_one();
     }
 }
 
@@ -329,6 +345,7 @@ impl QuicStream {
             primary_close: OnceLock::new(),
             teardown_armed: AtomicBool::new(false),
             on_release: Mutex::new(None),
+            abandoned: Notify::new(),
         });
         let runtime = &shared.info.runtime;
         runtime.spawn(reader(Arc::clone(&shared), recv));

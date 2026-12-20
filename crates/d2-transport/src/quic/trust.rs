@@ -36,6 +36,7 @@ pub fn build_client_tls_config_with_counter(
     alpn: &[u8],
     verifications: Option<Arc<AtomicUsize>>,
 ) -> io::Result<Arc<rustls::ClientConfig>> {
+    trust.validate()?;
     let provider = provider();
     let check = match trust {
         ServerTrust::RealmCa { roots_der, spki_pins, .. } => {

@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use d2_transport::preface::{GsPreface, PREFACE_DEADLINE};
 use d2_transport::quic::stream::TX_HIGH;
 use d2_transport::quic::{
-    ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, CHANNEL_BINDING_LABEL, ClientEndpointConfig, FIRST_STREAM_DEADLINE,
-    Identity, MCP_BUSY_ERROR_CODE, PRIMARY_CLOSE_TIMEOUT, PingClient, QuicConn, QuicEndpoint, QuicListener, QuicStream,
-    STREAM_ROLE_ERROR_CODE, ServerEndpointConfig, build_client_tls_config, build_client_tls_config_with_counter,
-    compute_spki_sha256,
+    ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, CANDIDATE_PING_TIMEOUT, CHANNEL_BINDING_LABEL, ClientEndpointConfig,
+    DEFAULT_REBIND_COOLDOWN, FIRST_STREAM_DEADLINE, Identity, MAX_REJECTED_STREAMS, MCP_BUSY_ERROR_CODE,
+    PRIMARY_CLOSE_TIMEOUT, PingClient, QuicConn, QuicEndpoint, QuicListener, QuicStream, STREAM_ROLE_ERROR_CODE,
+    ServerEndpointConfig, build_client_tls_config, build_client_tls_config_with_counter, compute_spki_sha256,
 };
 use d2_transport::{PeerStream, ServerTrust};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -53,7 +53,13 @@ fn server(identity: &Identity, alpns: &[&[u8]]) -> (Arc<QuicEndpoint>, QuicListe
 }
 
 fn client() -> Arc<QuicEndpoint> {
-    QuicEndpoint::client(ClientEndpointConfig { bind_addr: Some(addr("127.0.0.1:0")), ..Default::default() }).unwrap()
+    client_with(|_| {})
+}
+
+fn client_with(tweak: impl FnOnce(&mut ClientEndpointConfig)) -> Arc<QuicEndpoint> {
+    let mut config = ClientEndpointConfig { bind_addr: Some(addr("127.0.0.1:0")), ..Default::default() };
+    tweak(&mut config);
+    QuicEndpoint::client(config).unwrap()
 }
 
 /// A `d2-gs/1` connection with stream 0 open on both sides.
@@ -89,6 +95,21 @@ fn read_all(stream: &mut QuicStream) -> Vec<u8> {
     let mut out = Vec::new();
     stream.read_to_end(&mut out).unwrap();
     out
+}
+
+/// Writes until flow control stalls the stream: the peer stopped reading and its credit is used up.
+fn fill_until_stalled(stream: &mut QuicStream) {
+    let data = pattern(4 * 1024 * 1024);
+    stream.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut sent = 0;
+    let error = loop {
+        match stream.write(&data[sent..]) {
+            Ok(n) => sent += n,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(sent < data.len() && stream.pending_write_bytes() > 0, "the flush must be stalled");
 }
 
 /// Runs `f` on a thread and fails the test instead of hanging when it does not finish within `limit`.
@@ -694,7 +715,7 @@ fn same_family_migration_port_and_addr_and_cross_family_drop() {
     assert!(!conn.is_closed() && !server_conn.is_closed());
 
     if UdpSocket::bind("[::1]:0").is_ok() {
-        client.set_watchdog_timing_for_test(Duration::from_secs(1), None, false);
+        client.set_watchdog_timing_for_test(Duration::from_secs(1), None, false, DEFAULT_REBIND_COOLDOWN);
         client.rebind(Some(addr("[::1]:0"))).unwrap();
         stream.write_all(b"lost").unwrap();
         server_stream.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
@@ -712,7 +733,7 @@ fn same_family_migration_port_and_addr_and_cross_family_drop() {
 fn watchdog_injected_send_error_and_single_stall_isolation() {
     let pair = gs_pair();
     let GsPair { client, client_conn, mut client_stream, mut server_stream, .. } = pair;
-    client.set_watchdog_timing_for_test(Duration::from_millis(100), None, true);
+    client.set_watchdog_timing_for_test(Duration::from_millis(100), None, true, DEFAULT_REBIND_COOLDOWN);
     let port = client.local_addr().unwrap().port();
     client.socket().inject_send_error_for_test();
     client_stream.write_all(b"after").unwrap();
@@ -730,7 +751,12 @@ fn watchdog_injected_send_error_and_single_stall_isolation() {
     let (server_a, listener_a, addr_a) = server(&id_a, &[ALPN_GS]);
     let (server_b, listener_b, addr_b) = server(&id_b, &[ALPN_GS]);
     let client = self::client();
-    client.set_watchdog_timing_for_test(Duration::from_millis(50), Some(Duration::from_millis(300)), true);
+    client.set_watchdog_timing_for_test(
+        Duration::from_millis(50),
+        Some(Duration::from_millis(300)),
+        true,
+        DEFAULT_REBIND_COOLDOWN,
+    );
     let open = |server_addr, identity: &Identity, listener: &QuicListener| {
         let conn = client.connect(server_addr, ALPN_GS, &pinned(identity), None).unwrap();
         let mut stream = conn.open_bi().unwrap();
@@ -778,7 +804,7 @@ fn watchdog_failed_rebind_and_driver_exit_are_fatal_until_recreate() {
     let client = client();
     let (_conn, mut stream) = dial(&client).unwrap();
     assert!(client.is_healthy());
-    client.set_watchdog_timing_for_test(Duration::from_millis(100), None, true);
+    client.set_watchdog_timing_for_test(Duration::from_millis(100), None, true, DEFAULT_REBIND_COOLDOWN);
     client.inject_rebind_failure_for_test();
     client.socket().inject_send_error_for_test();
     stream.write_all(b"x").unwrap();
@@ -860,4 +886,301 @@ fn ping_rtt_and_node_window_promotion() {
     node_conn.promote_authenticated_node().unwrap();
     let after = fill(Duration::from_millis(800));
     assert!(after > before + 256 * 1024, "promotion widens the window: {before} -> {after}");
+}
+
+#[test]
+fn handshake_prefix_cap_and_deadline_release_stalled_slots() {
+    let deadline = Duration::from_millis(1500);
+    let identity = node_identity();
+    let (server, listener, server_addr) =
+        server_with(&identity, &[ALPN_GS], |config| config.handshake_timeout = deadline);
+    let trust = pinned(&identity);
+    let cap = ServerEndpointConfig::DEFAULT_MAX_HANDSHAKES_PER_V4;
+
+    // Each stalled client sends only its Initial and post-Retry Initial; without its Finished the server stalls.
+    let stalled: Vec<_> = (0..cap)
+        .map(|_| {
+            let endpoint = client_with(|config| config.connect_timeout = WAIT);
+            endpoint.socket().set_send_budget_for_test(2);
+            let trust = trust.clone();
+            thread::spawn(move || {
+                let conn = endpoint.connect(server_addr, ALPN_GS, &trust, None);
+                (endpoint, conn)
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    let stats = server.wait_server_stats(WAIT, |stats| stats.gate_admitted >= cap as u64);
+    assert_eq!((stats.gate_admitted, stats.prefix_refused), (cap as u64, 0));
+
+    let refused = client().connect(server_addr, ALPN_GS, &trust, None).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionAborted, "{refused}");
+    assert_eq!(server.server_stats().prefix_refused, 1, "the address is at its in-flight handshake cap");
+
+    let round_trip = |endpoint: &QuicEndpoint| {
+        let conn = endpoint.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+        let mut stream = conn.open_bi().unwrap();
+        stream.write_all(b"ok").unwrap();
+        let (mut peer, peer_addr) = listener.accept().unwrap();
+        peer.read_exact(&mut [0; 2]).unwrap();
+        peer_addr
+    };
+    if UdpSocket::bind("127.0.0.2:0").is_ok() {
+        let other = client_with(|config| config.bind_addr = Some(addr("127.0.0.2:0")));
+        assert_eq!(round_trip(&other).ip(), addr("127.0.0.2:0").ip(), "another address is not affected");
+    }
+    assert!(started.elapsed() < deadline, "the checks above must run while the stalled handshakes are in flight");
+
+    let stats = server.wait_server_stats(WAIT, |stats| stats.handshakes_timed_out >= cap as u64);
+    assert_eq!(stats.handshakes_timed_out, cap as u64);
+    assert!(started.elapsed() >= deadline - Duration::from_millis(200));
+    let _stalled: Vec<_> = stalled.into_iter().map(|handle| handle.join().unwrap()).collect();
+    round_trip(&client());
+    assert_eq!(server.server_stats().prefix_refused, 1, "the deadline released every stalled slot");
+}
+
+#[test]
+fn open_bi_timeout_when_stream_credit_is_exhausted() {
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GATEWAY]);
+    let client = client();
+    let conn = client.connect(server_addr, ALPN_GATEWAY, &pinned(&identity), None).unwrap();
+    let mut bncs = conn.open_bi().unwrap();
+    bncs.write_all(&[0x01]).unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_bncs = server_conn.accept_bi().unwrap();
+    server_bncs.read_exact(&mut [0; 1]).unwrap();
+    let mut mcp = conn.open_bi().unwrap();
+    mcp.write_all(b"m").unwrap();
+    let mut server_mcp = server_conn.accept_bi().unwrap();
+    server_mcp.read_exact(&mut [0; 1]).unwrap();
+    assert_eq!((bncs.stream_id(), mcp.stream_id()), (0, 4));
+
+    // Both streams stay open, so the server's credit of two bidirectional streams is used up.
+    let start = Instant::now();
+    let error = conn.open_bi_timeout(Duration::from_millis(250)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(start.elapsed() >= Duration::from_millis(250) && start.elapsed() < Duration::from_secs(2));
+    bncs.write_all(&[0x02]).unwrap();
+    let mut byte = [0; 1];
+    server_bncs.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0x02]);
+    assert!(!conn.is_closed());
+}
+
+#[test]
+fn connect_candidates_skip_a_blackholed_candidate_within_the_connect_timeout() {
+    let connect_timeout = Duration::from_millis(300);
+    let identity = node_identity();
+    // Without d2-ping/1 the ping fails at once, so the candidates are dialed in the order given.
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);
+    let trust = pinned(&identity);
+    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    let client = client_with(|config| config.connect_timeout = connect_timeout);
+
+    let start = Instant::now();
+    let error = client.connect(blackhole_addr, ALPN_GS, &trust, None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(start.elapsed() < connect_timeout + Duration::from_secs(1));
+
+    let start = Instant::now();
+    let conn = client.connect_candidates(&[blackhole_addr, server_addr], ALPN_GS, &trust).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(conn.remote_address(), server_addr);
+    assert!(elapsed >= connect_timeout, "the blackholed candidate was dialed first: {elapsed:?}");
+    assert!(elapsed < CANDIDATE_PING_TIMEOUT + connect_timeout + Duration::from_secs(2), "{elapsed:?}");
+    let mut stream = conn.open_bi().unwrap();
+    stream.write_all(b"c").unwrap();
+    listener.accept().unwrap().0.read_exact(&mut [0; 1]).unwrap();
+}
+
+#[test]
+fn dual_stack_client_migrates_to_a_specific_ipv4_address() {
+    if UdpSocket::bind("[::]:0").is_err() || UdpSocket::bind("127.0.0.2:0").is_err() {
+        return;
+    }
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);
+    let client = QuicEndpoint::client_default().unwrap();
+    assert!(client.local_addr().unwrap().is_ipv6(), "the default client socket is dual-stack [::]:0");
+    let conn = client.connect(server_addr, ALPN_GS, &pinned(&identity), None).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    stream.write_all(b"one").unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_stream = server_conn.accept_bi().unwrap();
+    server_stream.set_read_timeout(Some(WAIT)).unwrap();
+    server_stream.read_exact(&mut [0; 3]).unwrap();
+    let (client_id, server_id) = (stream.conn_id(), server_stream.conn_id());
+
+    let local = client.rebind(Some(addr("127.0.0.2:0"))).unwrap();
+    assert_eq!(local, addr(&format!("[::ffff:127.0.0.2]:{}", local.port())), "the socket stays dual-stack");
+    stream.write_all(b"two").unwrap();
+    let mut got = [0; 3];
+    server_stream.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"two");
+    server_stream.write_all(b"back").unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut back = [0; 4];
+    stream.read_exact(&mut back).unwrap();
+    assert_eq!(&back, b"back");
+    assert_eq!(server_conn.remote_address(), addr(&format!("127.0.0.2:{}", local.port())));
+    assert_eq!((stream.conn_id(), server_stream.conn_id()), (client_id, server_id));
+    assert_eq!(client.socket().send_error_count(), 0);
+}
+
+#[test]
+fn dropped_client_streams_with_stalled_flush_end_within_the_close_timeout() {
+    let close = Duration::from_millis(400);
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS, ALPN_GATEWAY]);
+    let trust = pinned(&identity);
+    let client = client_with(|config| config.primary_close_timeout = close);
+
+    // The client's primary stream 0 on d2-gs/1: dropping it closes the connection once the flush is abandoned.
+    let conn = client.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    stream.write_all(b"x").unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_stream = server_conn.accept_bi().unwrap();
+    server_stream.read_exact(&mut [0; 1]).unwrap();
+    fill_until_stalled(&mut stream);
+    let start = Instant::now();
+    drop(stream);
+    let closed = within(WAIT, {
+        let conn = conn.clone();
+        move || conn.accept_bi().unwrap_err()
+    });
+    let elapsed = start.elapsed();
+    assert!(conn.is_closed(), "{closed}");
+    assert!(elapsed >= close - Duration::from_millis(100), "a stalled flush cannot end gracefully: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "teardown must be bounded: {elapsed:?}");
+    drop(server_stream);
+
+    // A non-primary MCP stream on d2-gateway/1: the abandoned writer resets it; the connection stays up.
+    let conn = client.connect(server_addr, ALPN_GATEWAY, &trust, None).unwrap();
+    let mut bncs = conn.open_bi().unwrap();
+    bncs.write_all(&[0x01]).unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_bncs = server_conn.accept_bi().unwrap();
+    server_bncs.read_exact(&mut [0; 1]).unwrap();
+    let mut mcp = conn.open_bi().unwrap();
+    mcp.write_all(b"m").unwrap();
+    let mut server_mcp = server_conn.accept_bi().unwrap();
+    server_mcp.read_exact(&mut [0; 1]).unwrap();
+    fill_until_stalled(&mut mcp);
+    drop(mcp);
+    // Reading earlier would grant credit and let the flush finish; after the reset quinn discards the rest.
+    thread::sleep(close + Duration::from_millis(600));
+    server_mcp.set_read_timeout(Some(WAIT)).unwrap();
+    let mut sink = vec![0; 64 * 1024];
+    let error = loop {
+        match server_mcp.read(&mut sink) {
+            Ok(0) => panic!("the abandoned flush must end in a reset, not a clean finish"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{error}");
+    assert_eq!(server_mcp.peer_error_code(), Some(0));
+    bncs.write_all(&[0x02]).unwrap();
+    let mut byte = [0; 1];
+    server_bncs.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0x02]);
+    assert!(!conn.is_closed(), "a non-primary stream never closes the connection");
+}
+
+#[test]
+fn watchdog_rebind_cooldown_and_concurrent_manual_rebinds() {
+    let GsPair { _server, client, client_conn, mut client_stream, mut server_stream, server_conn } = gs_pair();
+    let cooldown = Duration::from_millis(700);
+    client.set_watchdog_timing_for_test(Duration::from_millis(50), None, true, cooldown);
+    client.socket().inject_send_error_for_test();
+    client_stream.write_all(b"a").unwrap();
+    let first = client.wait_watchdog(WAIT, |stats| stats.rebinds >= 1);
+    let first_at = Instant::now();
+    assert_eq!(first.rebinds, 1);
+
+    // A send error inside the cooldown defers the next rebind instead of dropping it.
+    client.socket().inject_send_error_for_test();
+    client_stream.write_all(b"b").unwrap();
+    let cooling = client.wait_watchdog(WAIT, |stats| stats.send_errors > first.send_errors);
+    assert_eq!(cooling.rebinds, 1, "no rebind inside the cooldown");
+    let second = client.wait_watchdog(WAIT, |stats| stats.rebinds >= 2);
+    assert_eq!(second.rebinds, 2);
+    assert!(first_at.elapsed() >= cooldown - Duration::from_millis(100), "{:?}", first_at.elapsed());
+
+    // Manual rebinds racing watchdog rebinds never leave quinn on a socket other than `socket()`.
+    client.set_watchdog_timing_for_test(Duration::from_millis(5), None, true, Duration::ZERO);
+    let manual = thread::spawn({
+        let client = Arc::clone(&client);
+        move || {
+            for _ in 0..20 {
+                client.rebind(Some(addr("127.0.0.1:0"))).unwrap();
+            }
+        }
+    });
+    for _ in 0..20 {
+        client.socket().inject_send_error_for_test();
+        client_stream.write_all(b"c").unwrap();
+    }
+    manual.join().unwrap();
+    client.set_watchdog_timing_for_test(Duration::from_millis(5), None, false, Duration::ZERO);
+    let ticks = client.watchdog_stats().ticks;
+    client.wait_watchdog(WAIT, |stats| stats.ticks >= ticks + 2);
+    assert!(client.is_healthy(), "{:?}", client.fatal_error());
+
+    client_stream.write_all(b"done").unwrap();
+    server_stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut got = vec![0; 2 + 20 + 4];
+    server_stream.read_exact(&mut got).unwrap();
+    assert_eq!(got, [&b"ab"[..], &[b'c'; 20], b"done"].concat());
+    server_stream.write_all(b"ack").unwrap();
+    client_stream.set_read_timeout(Some(WAIT)).unwrap();
+    client_stream.read_exact(&mut [0; 3]).unwrap();
+    assert_eq!(server_conn.remote_address(), client.local_addr().unwrap(), "quinn sends from socket()");
+    assert!(!client_conn.is_closed());
+}
+
+#[test]
+fn gateway_rejected_mcp_streams_are_capped() {
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GATEWAY]);
+    let client = client();
+    let conn = client.connect(server_addr, ALPN_GATEWAY, &pinned(&identity), None).unwrap();
+    let mut bncs = conn.open_bi().unwrap();
+    bncs.write_all(&[0x01]).unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_bncs = server_conn.accept_bi().unwrap();
+    server_bncs.read_exact(&mut [0; 1]).unwrap();
+
+    // The server holds MCP stream 4 after both sides finished it, so its credit returns but the role stays taken.
+    let mut mcp = conn.open_bi().unwrap();
+    mcp.write_all(b"m").unwrap();
+    mcp.shutdown_write().unwrap();
+    let mut held = server_conn.accept_bi().unwrap();
+    assert_eq!(read_all(&mut held), b"m");
+    held.shutdown_write().unwrap();
+    assert!(read_all(&mut mcp).is_empty());
+    drop(mcp);
+
+    let reject = || {
+        let mut busy = conn.open_bi_timeout(WAIT)?;
+        busy.write_all(b"x")?;
+        busy.set_read_timeout(Some(WAIT))?;
+        let error = busy.read(&mut [0; 1]).unwrap_err();
+        Ok::<_, io::Error>((error.kind(), busy.peer_error_code()))
+    };
+    for _ in 0..MAX_REJECTED_STREAMS {
+        assert_eq!(reject().unwrap(), (io::ErrorKind::ConnectionReset, Some(u64::from(MCP_BUSY_ERROR_CODE))));
+    }
+    assert!(!conn.is_closed(), "rejections up to the cap keep the connection");
+    let _ = reject();
+    let closed = within(WAIT, {
+        let conn = conn.clone();
+        move || conn.accept_bi().unwrap_err()
+    });
+    assert_eq!(closed.kind(), io::ErrorKind::ConnectionAborted, "{closed}");
+    assert!(closed.to_string().contains(&format!("(code {STREAM_ROLE_ERROR_CODE})")), "{closed}");
+    drop(held);
 }

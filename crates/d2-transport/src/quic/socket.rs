@@ -14,14 +14,24 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::io::Interest;
 use tokio::sync::Notify;
 
+/// `EMSGSIZE`, then the per-destination errors: `EPERM`, `EACCES`, `EAFNOSUPPORT`, `ENETUNREACH`, `EHOSTUNREACH`.
 #[cfg(windows)]
-const EMSGSIZE: i32 = 10040;
+const PASS_THROUGH: &[i32] = &[10040, 10013, 10047, 10051, 10065];
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const EMSGSIZE: i32 = 90;
+const PASS_THROUGH: &[i32] = &[90, 1, 13, 97, 101, 113];
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-const EMSGSIZE: i32 = 40;
+const PASS_THROUGH: &[i32] = &[40, 1, 13, 47, 51, 65];
 
-/// Records OS send errors other than `WouldBlock`/`EMSGSIZE` (reporting `Ok`) and the receive failure that ends quinn.
+/// Whether a send error concerns only this datagram or its destination, not the socket.
+fn is_per_datagram_send_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::PermissionDenied
+    ) || error.raw_os_error().is_some_and(|code| PASS_THROUGH.contains(&code))
+}
+
+/// Records socket-level OS send errors (reporting `Ok`; `WouldBlock` and per-datagram errors are not recorded) and
+/// the receive failure that ends quinn.
 pub struct WatchedUdpSocket {
     io: tokio::net::UdpSocket,
     state: UdpSocketState,
@@ -29,6 +39,7 @@ pub struct WatchedUdpSocket {
     send_errors: AtomicU64,
     inject_error: AtomicBool,
     drop_sends: AtomicBool,
+    send_budget: AtomicU64,
     inject_recv_error: AtomicBool,
     recv_failure: Mutex<Option<String>>,
     notify: Arc<Notify>,
@@ -68,6 +79,7 @@ impl WatchedUdpSocket {
             send_errors: AtomicU64::new(0),
             inject_error: AtomicBool::new(false),
             drop_sends: AtomicBool::new(false),
+            send_budget: AtomicU64::new(u64::MAX),
             inject_recv_error: AtomicBool::new(false),
             recv_failure: Mutex::new(None),
             notify: Arc::new(Notify::new()),
@@ -110,6 +122,12 @@ impl WatchedUdpSocket {
         self.drop_sends.store(drop_sends, Ordering::Release);
     }
 
+    /// Sends only the next `datagrams` datagrams and silently discards every later one.
+    #[doc(hidden)]
+    pub fn set_send_budget_for_test(&self, datagrams: u64) {
+        self.send_budget.store(datagrams, Ordering::Release);
+    }
+
     /// Makes the next receive fail fatally, as a dead socket would, and wakes the receiver with a loopback datagram.
     #[doc(hidden)]
     pub fn inject_recv_failure_for_test(&self) -> io::Result<()> {
@@ -136,8 +154,8 @@ impl WatchedUdpSocket {
         self.notify.notify_one();
     }
 
-    fn passes_through(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(EMSGSIZE)
+    fn within_send_budget(&self) -> bool {
+        self.send_budget.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1)).is_ok()
     }
 }
 
@@ -160,13 +178,13 @@ impl AsyncUdpSocket for WatchedUdpSocket {
             self.record_send_error();
             return Ok(());
         }
-        if self.drop_sends.load(Ordering::Acquire) {
+        if self.drop_sends.load(Ordering::Acquire) || !self.within_send_budget() {
             return Ok(());
         }
         match self.io.try_io(Interest::WRITABLE, || self.state.try_send((&self.io).into(), transmit)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
-            Err(error) if Self::passes_through(&error) => Ok(()),
+            Err(error) if is_per_datagram_send_error(&error) => Ok(()),
             Err(_) => {
                 self.record_send_error();
                 Ok(())
@@ -252,5 +270,53 @@ impl UdpPoller for WritablePoller {
             this.pending = None;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transmit(destination: SocketAddr) -> Transmit<'static> {
+        Transmit { destination, ecn: None, contents: &[0; 32], segment_size: None, src_ip: None }
+    }
+
+    #[test]
+    fn per_datagram_send_errors_are_not_recorded() {
+        for code in PASS_THROUGH {
+            assert!(is_per_datagram_send_error(&io::Error::from_raw_os_error(*code)), "{code}");
+        }
+        for kind in [io::ErrorKind::NetworkUnreachable, io::ErrorKind::HostUnreachable, io::ErrorKind::PermissionDenied]
+        {
+            assert!(is_per_datagram_send_error(&io::Error::from(kind)));
+        }
+        for kind in [io::ErrorKind::AddrNotAvailable, io::ErrorKind::ConnectionReset, io::ErrorKind::Other] {
+            assert!(!is_per_datagram_send_error(&io::Error::from(kind)));
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let socket = WatchedUdpSocket::bind_dual("127.0.0.1:0".parse().unwrap()).unwrap();
+        // A v6 destination on a v4 socket (EAFNOSUPPORT) and broadcast without SO_BROADCAST (EACCES on Unix).
+        for destination in ["[2001:db8::1]:9", "255.255.255.255:9"] {
+            let transmit = transmit(destination.parse().unwrap());
+            runtime.block_on(socket.io.writable()).unwrap();
+            let raw = socket.state.try_send((&socket.io).into(), &transmit).unwrap_err();
+            assert!(is_per_datagram_send_error(&raw), "{destination}: {raw:?}");
+            socket.try_send(&transmit).unwrap();
+        }
+        assert_eq!(socket.send_error_count(), 0);
+        assert!(!socket.take_send_error());
+
+        socket.set_send_budget_for_test(1);
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = peer.local_addr().unwrap();
+        socket.try_send(&transmit(target)).unwrap();
+        socket.try_send(&transmit(target)).unwrap();
+        let mut buf = [0; 64];
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(peer.recv(&mut buf).unwrap(), 32);
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        assert!(peer.recv(&mut buf).is_err(), "datagrams over the budget are discarded");
     }
 }

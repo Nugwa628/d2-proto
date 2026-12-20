@@ -1,9 +1,10 @@
 //! QUIC realm transport over quinn (ring provider), bridged to blocking streams.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, Semaphore, mpsc as tokio_mpsc};
 
-use crate::limits::{Limiter, Rate};
+use crate::limits::{AddrKey, Limiter, Rate};
 use crate::{ConnId, PeerStream, ServerTrust};
 
 pub mod config;
@@ -28,7 +29,10 @@ pub mod socket;
 pub mod stream;
 pub mod trust;
 
-pub use config::{AlpnRole, ClientEndpointConfig, CongestionControl, ServerEndpointConfig};
+pub use config::{
+    AlpnRole, ClientEndpointConfig, CongestionControl, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_REBIND_COOLDOWN, ServerEndpointConfig,
+};
 pub use identity::Identity;
 pub use ping::{PingClient, PingServer};
 pub use socket::WatchedUdpSocket;
@@ -52,8 +56,12 @@ pub const STREAM_ROLE_ERROR_CODE: u32 = 0x524F_4C45;
 pub const LISTENER_BUSY_ERROR_CODE: u32 = 0x4255_5359;
 /// How long a server connection may take to open its first bidirectional stream.
 pub const FIRST_STREAM_DEADLINE: Duration = Duration::from_secs(5);
-/// The default flush budget of a gateway connection after its BNCS stream ends.
+/// The default flush budget of a primary stream after it ends, and of any stream after its final drop.
 pub const PRIMARY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long [`QuicConn::open_bi`] waits for stream credit.
+pub const DEFAULT_OPEN_BI_TIMEOUT: Duration = Duration::from_secs(10);
+/// `MCP_BUSY` rejections a gateway connection may cause since its last accepted MCP stream; one more closes it.
+pub const MAX_REJECTED_STREAMS: u32 = 16;
 /// The ping budget per candidate in [`QuicEndpoint::connect_candidates`].
 pub const CANDIDATE_PING_TIMEOUT: Duration = Duration::from_secs(1);
 /// The watchdog's evaluation interval.
@@ -155,7 +163,10 @@ pub struct ServerStats {
     pub retries_ignored: u64,
     pub gate_admitted: u64,
     pub gate_refused: u64,
+    /// Refused because the address already had its share of in-flight handshakes.
+    pub prefix_refused: u64,
     pub handshakes_refused: u64,
+    pub handshakes_timed_out: u64,
     pub pings: u64,
 }
 
@@ -164,6 +175,15 @@ struct WatchdogTiming {
     tick: Duration,
     stall_window: Option<Duration>,
     rebind: bool,
+    cooldown: Duration,
+}
+
+/// Guarded by the rebind lock, which every socket swap holds from bind to `shared.socket` update.
+#[derive(Default)]
+struct RebindState {
+    last: Option<Instant>,
+    /// A watchdog rebind deferred by the cooldown; any rebind clears it.
+    pending: bool,
 }
 
 struct Tracked {
@@ -205,7 +225,9 @@ struct ServerCounters {
     retries_ignored: AtomicU64,
     gate_admitted: AtomicU64,
     gate_refused: AtomicU64,
+    prefix_refused: AtomicU64,
     handshakes_refused: AtomicU64,
+    handshakes_timed_out: AtomicU64,
     pings: AtomicU64,
 }
 
@@ -219,6 +241,7 @@ pub(crate) struct EndpointShared {
     client_bind: Option<SocketAddr>,
     closed: AtomicBool,
     fail_next_rebind: AtomicBool,
+    rebind: Mutex<RebindState>,
     wake: Notify,
     timing: Mutex<WatchdogTiming>,
     stats: Mutex<WatchdogStats>,
@@ -236,12 +259,28 @@ impl EndpointShared {
         self.current_socket().local_addr()
     }
 
+    /// A v4 address binds v4-mapped on a dual-stack v6 socket, since quinn keeps addressing peers as v6 there.
+    fn rebind_addr(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        let addr = dual_stack_bind_addr(addr);
+        Ok(match (addr, self.local_addr()?) {
+            (SocketAddr::V4(v4), SocketAddr::V6(_)) => {
+                SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0).into()
+            }
+            _ => addr,
+        })
+    }
+
     fn rebind_to(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        let mut state = lock(&self.rebind);
+        self.rebind_locked(&mut state, addr)
+    }
+
+    fn rebind_locked(&self, state: &mut RebindState, addr: SocketAddr) -> io::Result<SocketAddr> {
         if self.fail_next_rebind.swap(false, Ordering::AcqRel) {
             return Err(io::Error::other("injected rebind failure"));
         }
         let _entered = self.runtime.enter();
-        let addr = dual_stack_bind_addr(addr);
+        let addr = self.rebind_addr(addr)?;
         let socket = if self.reuse_port {
             WatchedUdpSocket::bind_dual_reuseaddr(addr)?
         } else {
@@ -251,6 +290,7 @@ impl EndpointShared {
         self.endpoint.rebind_abstract(Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>)?;
         *lock(&self.socket) = socket;
         let now = Instant::now();
+        *state = RebindState { last: Some(now), pending: false };
         for tracked in lock(&self.tracked).iter_mut() {
             tracked.last_progress = now;
         }
@@ -303,14 +343,21 @@ impl EndpointShared {
 
     fn watchdog_pass(&self) {
         let timing = *lock(&self.timing);
+        // Held for the whole pass: the flags read below belong to the socket a rebind would replace.
+        let mut rebind_state = lock(&self.rebind);
         let socket = self.current_socket();
         let send_error = socket.take_send_error();
         let driver_stopped = socket.take_recv_failure();
         drop(socket);
         let (tracked, stalled) = if self.is_server { (0, 0) } else { self.scan_stalls(timing) };
         let all_stalled = tracked > 0 && stalled == tracked;
-        let rebind = (timing.rebind && (send_error || all_stalled))
-            .then(|| self.watchdog_target().and_then(|target| self.rebind_to(target)));
+        rebind_state.pending |= timing.rebind && send_error;
+        let wanted = rebind_state.pending || (timing.rebind && all_stalled);
+        let cooled = rebind_state.last.is_none_or(|at| at.elapsed() >= timing.cooldown);
+        let rebind = (wanted && cooled).then(|| {
+            rebind_state.pending = false;
+            self.watchdog_target().and_then(|target| self.rebind_locked(&mut rebind_state, target))
+        });
         let mut stats = lock(&self.stats);
         stats.ticks += 1;
         stats.send_errors += u64::from(send_error);
@@ -328,6 +375,14 @@ impl EndpointShared {
             None => {}
         }
         drop(stats);
+        drop(rebind_state);
+        self.stats_changed.notify_all();
+    }
+
+    /// Bumps a server counter and wakes [`QuicEndpoint::wait_server_stats`] callers.
+    fn count(&self, counter: impl Fn(&ServerCounters) -> &AtomicU64) {
+        counter(&self.server).fetch_add(1, Ordering::Relaxed);
+        drop(lock(&self.stats));
         self.stats_changed.notify_all();
     }
 }
@@ -352,6 +407,8 @@ pub(crate) struct ConnInfo {
     pub(crate) channel_binding: Option<[u8; 32]>,
     pub(crate) peer_fingerprint: Option<[u8; 32]>,
     pub(crate) runtime: Handle,
+    /// How long a dropped stream may flush, and a primary stream after it ends.
+    pub(crate) close_timeout: Duration,
     keepalive: Duration,
     endpoint: Arc<EndpointShared>,
     released: Notify,
@@ -365,6 +422,7 @@ impl ConnInfo {
     fn new(
         conn: quinn::Connection,
         role: AlpnRole,
+        close_timeout: Duration,
         endpoint: Arc<EndpointShared>,
         runtime: Arc<RuntimeHolder>,
     ) -> Self {
@@ -381,6 +439,7 @@ impl ConnInfo {
             alpn,
             peer_fingerprint,
             runtime: endpoint.runtime.clone(),
+            close_timeout,
             keepalive: role.client_timing().0,
             endpoint,
             released: Notify::new(),
@@ -419,6 +478,8 @@ pub struct QuicEndpoint {
     congestion: CongestionControl,
     token_store: Arc<dyn TokenStore>,
     verifications: Arc<AtomicUsize>,
+    connect_timeout: Duration,
+    close_timeout: Duration,
     /// `Some` on client endpoints, for [`recreate`](Self::recreate).
     client_config: Option<ClientEndpointConfig>,
 }
@@ -437,9 +498,53 @@ struct ServerParts {
     addr_gate: Arc<crate::limits::AddrGate>,
     retry_budget: Mutex<Limiter<()>>,
     handshakes: Arc<Semaphore>,
+    handshake_slots: Arc<HandshakeSlots>,
+    handshake_timeout: Duration,
     enforce_gateway_roles: bool,
     primary_close_timeout: Duration,
     listener: mpsc::SyncSender<QuicConn>,
+}
+
+/// In-flight handshakes per address key, so one address cannot hold every global handshake slot.
+struct HandshakeSlots {
+    per_v4: usize,
+    per_v6_64: usize,
+    active: Mutex<HashMap<AddrKey, usize>>,
+}
+
+impl HandshakeSlots {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HandshakeSlot> {
+        let key = AddrKey::of(ip);
+        let cap = match key {
+            AddrKey::V4(_) => self.per_v4,
+            AddrKey::V6Prefix64(_) => self.per_v6_64,
+        };
+        let mut active = lock(&self.active);
+        let count = active.entry(key).or_default();
+        if *count >= cap.max(1) {
+            return None;
+        }
+        *count += 1;
+        Some(HandshakeSlot { slots: Arc::clone(self), key })
+    }
+}
+
+/// Releases its handshake slot on every exit: success, failure, timeout or a dropped task.
+struct HandshakeSlot {
+    slots: Arc<HandshakeSlots>,
+    key: AddrKey,
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut active = lock(&self.slots.active);
+        if let Some(count) = active.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl QuicEndpoint {
@@ -473,8 +578,14 @@ impl QuicEndpoint {
             client_bind,
             closed: AtomicBool::new(false),
             fail_next_rebind: AtomicBool::new(false),
+            rebind: Mutex::new(RebindState::default()),
             wake: Notify::new(),
-            timing: Mutex::new(WatchdogTiming { tick: WATCHDOG_TICK, stall_window: None, rebind }),
+            timing: Mutex::new(WatchdogTiming {
+                tick: WATCHDOG_TICK,
+                stall_window: None,
+                rebind,
+                cooldown: DEFAULT_REBIND_COOLDOWN,
+            }),
             stats: Mutex::new(WatchdogStats::default()),
             stats_changed: Condvar::new(),
             tracked: Mutex::new(Vec::new()),
@@ -488,6 +599,8 @@ impl QuicEndpoint {
             congestion,
             token_store: Arc::new(TokenMemoryCache::default()),
             verifications: Arc::new(AtomicUsize::new(0)),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            close_timeout: PRIMARY_CLOSE_TIMEOUT,
             client_config: None,
         })
     }
@@ -500,6 +613,8 @@ impl QuicEndpoint {
         let runtime = build_runtime(config.worker_threads)?;
         let bind = config.bind_addr.unwrap_or_else(unspecified_v6);
         let mut endpoint = Self::start(runtime, bind, false, None, config.bind_addr, true, config.congestion)?;
+        endpoint.connect_timeout = config.connect_timeout;
+        endpoint.close_timeout = config.primary_close_timeout;
         endpoint.client_config = Some(config);
         Ok(endpoint)
     }
@@ -528,7 +643,7 @@ impl QuicEndpoint {
             .migration(true)
             .max_incoming(config.max_incoming);
         let runtime = build_runtime(config.worker_threads)?;
-        let endpoint = Self::start(
+        let mut endpoint = Self::start(
             runtime,
             config.bind_addr,
             config.watchdog_rebind,
@@ -537,6 +652,7 @@ impl QuicEndpoint {
             config.watchdog_rebind,
             config.congestion,
         )?;
+        endpoint.close_timeout = config.primary_close_timeout;
         let (sender, receiver) = mpsc::sync_channel(config.max_incoming.max(1));
         let per_sec = config.retry_per_sec.max(1);
         let parts = Arc::new(ServerParts {
@@ -544,6 +660,12 @@ impl QuicEndpoint {
             addr_gate: Arc::clone(&config.addr_gate),
             retry_budget: Mutex::new(Limiter::new(Rate::per_window(per_sec, per_sec, Duration::from_secs(1)), 1)),
             handshakes: Arc::new(Semaphore::new(config.max_concurrent_handshakes.max(1))),
+            handshake_slots: Arc::new(HandshakeSlots {
+                per_v4: config.max_handshakes_per_v4,
+                per_v6_64: config.max_handshakes_per_v6_64,
+                active: Mutex::new(HashMap::new()),
+            }),
+            handshake_timeout: config.handshake_timeout,
             enforce_gateway_roles: config.enforce_gateway_stream_roles,
             primary_close_timeout: config.primary_close_timeout,
             listener: sender,
@@ -595,7 +717,7 @@ impl QuicEndpoint {
         AlpnRole::from_alpn(alpn).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown ALPN"))
     }
 
-    /// `initial_rtt` is the client's own ping to that server, when it has one.
+    /// `initial_rtt` is the client's own ping to that server, when it has one; bounded by the connect timeout.
     pub fn connect(
         &self,
         addr: SocketAddr,
@@ -603,18 +725,41 @@ impl QuicEndpoint {
         trust: &ServerTrust,
         initial_rtt: Option<Duration>,
     ) -> io::Result<QuicConn> {
+        self.connect_timeout(addr, alpn, trust, initial_rtt, self.connect_timeout)
+    }
+
+    /// [`connect`](Self::connect) giving up with `TimedOut` after `timeout`.
+    pub fn connect_timeout(
+        &self,
+        addr: SocketAddr,
+        alpn: &[u8],
+        trust: &ServerTrust,
+        initial_rtt: Option<Duration>,
+        timeout: Duration,
+    ) -> io::Result<QuicConn> {
+        trust.validate()?;
         let role = Self::role(alpn)?;
         if role == AlpnRole::Ping {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "d2-ping/1 is dialed through ping()"));
         }
         let connecting = self.start_connect(addr, role, trust, initial_rtt)?;
-        let conn = self.handle.block_on(connecting).map_err(|error| io_connection_error(&error))?;
-        let info = Arc::new(ConnInfo::new(conn, role, Arc::clone(&self.shared), Arc::clone(&self.runtime)));
+        let conn = self
+            .handle
+            .block_on(async { tokio::time::timeout(timeout, connecting).await })
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("QUIC connect to {addr} timed out")))?
+            .map_err(|error| io_connection_error(&error))?;
+        let info = Arc::new(ConnInfo::new(
+            conn,
+            role,
+            self.close_timeout,
+            Arc::clone(&self.shared),
+            Arc::clone(&self.runtime),
+        ));
         self.shared.track(&info);
         Ok(QuicConn { inner: Arc::new(ConnHandle { info, incoming: None }) })
     }
 
-    /// Pings the candidates, then dials them in preference order until one connects.
+    /// Pings the candidates, then dials them in preference order, each within the connect timeout.
     pub fn connect_candidates(
         &self,
         candidates: &[SocketAddr],
@@ -629,7 +774,7 @@ impl QuicEndpoint {
         let silent = candidates.iter().zip(&rtts).filter(|(_, rtt)| rtt.is_err()).map(|(addr, _)| (*addr, None));
         let mut last_error = None;
         for (addr, rtt) in answered.map(|(addr, rtt)| (addr, Some(rtt))).chain(silent) {
-            match self.connect(addr, alpn, trust, rtt) {
+            match self.connect_timeout(addr, alpn, trust, rtt, self.connect_timeout) {
                 Ok(conn) => return Ok(conn),
                 Err(error) => last_error = Some(error),
             }
@@ -743,15 +888,35 @@ impl QuicEndpoint {
             retries_ignored: get(&counters.retries_ignored),
             gate_admitted: get(&counters.gate_admitted),
             gate_refused: get(&counters.gate_refused),
+            prefix_refused: get(&counters.prefix_refused),
             handshakes_refused: get(&counters.handshakes_refused),
+            handshakes_timed_out: get(&counters.handshakes_timed_out),
             pings: get(&counters.pings),
         }
     }
 
-    /// Overrides the watchdog tick, the stall window (`None`: twice each connection's keepalive) and rebinding.
+    /// Blocks until `done` holds for the server counters or `timeout` passes; returns the last counters.
+    pub fn wait_server_stats(&self, timeout: Duration, mut done: impl FnMut(&ServerStats) -> bool) -> ServerStats {
+        let stats = lock(&self.shared.stats);
+        let stats = self
+            .shared
+            .stats_changed
+            .wait_timeout_while(stats, timeout, |_| !done(&self.server_stats()))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(stats);
+        self.server_stats()
+    }
+
+    /// Overrides the watchdog tick, stall window (`None`: twice the keepalive), rebinding and rebind cooldown.
     #[doc(hidden)]
-    pub fn set_watchdog_timing_for_test(&self, tick: Duration, stall_window: Option<Duration>, rebind: bool) {
-        *lock(&self.shared.timing) = WatchdogTiming { tick, stall_window, rebind };
+    pub fn set_watchdog_timing_for_test(
+        &self,
+        tick: Duration,
+        stall_window: Option<Duration>,
+        rebind: bool,
+        cooldown: Duration,
+    ) {
+        *lock(&self.shared.timing) = WatchdogTiming { tick, stall_window, rebind, cooldown };
         self.shared.wake.notify_one();
     }
 
@@ -769,32 +934,38 @@ impl QuicEndpoint {
 }
 
 async fn accept_loop(shared: Arc<EndpointShared>, parts: Arc<ServerParts>) {
-    let counters = &shared.server;
     while let Some(incoming) = shared.endpoint.accept().await {
         if !incoming.remote_address_validated() {
             if lock(&parts.retry_budget).check_now(()) {
-                counters.retries.fetch_add(1, Ordering::Relaxed);
+                shared.count(|counters| &counters.retries);
                 if let Err(error) = incoming.retry() {
                     error.into_incoming().ignore();
                 }
             } else {
-                counters.retries_ignored.fetch_add(1, Ordering::Relaxed);
+                shared.count(|counters| &counters.retries_ignored);
                 incoming.ignore();
             }
             continue;
         }
-        if !parts.addr_gate.admit_now(incoming.remote_address().ip()) {
-            counters.gate_refused.fetch_add(1, Ordering::Relaxed);
-            incoming.refuse();
-            continue;
-        }
-        counters.gate_admitted.fetch_add(1, Ordering::Relaxed);
-        let Ok(permit) = Arc::clone(&parts.handshakes).try_acquire_owned() else {
-            counters.handshakes_refused.fetch_add(1, Ordering::Relaxed);
+        let ip = incoming.remote_address().ip();
+        // Before the gate, so an address stuck at its cap does not spend the gate's shared budget.
+        let Some(slot) = parts.handshake_slots.try_acquire(ip) else {
+            shared.count(|counters| &counters.prefix_refused);
             incoming.refuse();
             continue;
         };
-        shared.runtime.spawn(handshake(Arc::clone(&shared), Arc::clone(&parts), incoming, permit));
+        if !parts.addr_gate.admit_now(ip) {
+            shared.count(|counters| &counters.gate_refused);
+            incoming.refuse();
+            continue;
+        }
+        shared.count(|counters| &counters.gate_admitted);
+        let Ok(permit) = Arc::clone(&parts.handshakes).try_acquire_owned() else {
+            shared.count(|counters| &counters.handshakes_refused);
+            incoming.refuse();
+            continue;
+        };
+        shared.runtime.spawn(handshake(Arc::clone(&shared), Arc::clone(&parts), incoming, (slot, permit)));
     }
 }
 
@@ -802,14 +973,19 @@ async fn handshake(
     shared: Arc<EndpointShared>,
     parts: Arc<ServerParts>,
     incoming: Incoming,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    slots: (HandshakeSlot, tokio::sync::OwnedSemaphorePermit),
 ) {
     let Ok(connecting) = incoming.accept() else { return };
-    let conn = match connecting.await {
-        Ok(conn) => conn,
-        Err(_) => return,
+    // Dropping a timed-out `Connecting` closes the connection.
+    let conn = match tokio::time::timeout(parts.handshake_timeout, connecting).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            shared.count(|counters| &counters.handshakes_timed_out);
+            return;
+        }
     };
-    drop(permit);
+    drop(slots);
     let role = conn
         .handshake_data()
         .and_then(|data| data.downcast::<HandshakeData>().ok())
@@ -817,7 +993,7 @@ async fn handshake(
         .and_then(|alpn| AlpnRole::from_alpn(&alpn));
     let role = match role {
         Some(AlpnRole::Ping) => {
-            shared.server.pings.fetch_add(1, Ordering::Relaxed);
+            shared.count(|counters| &counters.pings);
             conn.close(0u32.into(), b"");
             return;
         }
@@ -831,7 +1007,7 @@ async fn handshake(
         conn.set_max_concurrent_bi_streams(VarInt::from_u32(config::GS_MAX_BIDI_STREAMS));
     }
     let Some(runtime) = parts.runtime.upgrade() else { return };
-    let info = Arc::new(ConnInfo::new(conn, role, Arc::clone(&shared), runtime));
+    let info = Arc::new(ConnInfo::new(conn, role, parts.primary_close_timeout, Arc::clone(&shared), runtime));
     let (sender, mut receiver) = tokio_mpsc::unbounded_channel();
     let roles = match role {
         AlpnRole::Gateway if parts.enforce_gateway_roles => StreamRoles::Gateway(parts.primary_close_timeout),
@@ -876,6 +1052,7 @@ enum UniGuard {
 /// Accepts a server connection's peer-opened streams and enforces its [`StreamRoles`].
 async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender<QuicStream>, roles: StreamRoles) {
     let mcp_active = Arc::new(AtomicBool::new(false));
+    let mut rejected = 0u32;
     loop {
         let guard_uni = match roles {
             StreamRoles::Open => false,
@@ -922,7 +1099,15 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
         if is_mcp && mcp_active.swap(true, Ordering::AcqRel) {
             let _ = send.reset(MCP_BUSY_ERROR_CODE.into());
             let _ = recv.stop(MCP_BUSY_ERROR_CODE.into());
+            rejected += 1;
+            if rejected > MAX_REJECTED_STREAMS {
+                info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"too many rejected MCP streams");
+                return;
+            }
             continue;
+        }
+        if is_mcp {
+            rejected = 0;
         }
         let stream = QuicStream::spawn(Arc::clone(&info), send, recv);
         match roles {
@@ -960,10 +1145,26 @@ impl QuicConn {
         &self.inner.info
     }
 
+    /// [`open_bi_timeout`](Self::open_bi_timeout) with [`DEFAULT_OPEN_BI_TIMEOUT`].
     pub fn open_bi(&self) -> io::Result<QuicStream> {
+        self.open_bi_timeout(DEFAULT_OPEN_BI_TIMEOUT)
+    }
+
+    /// Opens a bidirectional stream, waiting at most `timeout` for the peer's stream credit.
+    pub fn open_bi_timeout(&self, timeout: Duration) -> io::Result<QuicStream> {
         let info = &self.inner.info;
-        let (send, recv) = info.runtime.block_on(info.conn.open_bi()).map_err(|error| io_connection_error(&error))?;
-        Ok(QuicStream::spawn(Arc::clone(info), send, recv))
+        let (send, recv) = info
+            .runtime
+            .block_on(async { tokio::time::timeout(timeout, info.conn.open_bi()).await })
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for QUIC stream credit"))?
+            .map_err(|error| io_connection_error(&error))?;
+        let stream = QuicStream::spawn(Arc::clone(info), send, recv);
+        // A client's stream 0 on d2-gs/1 or d2-gateway/1 is primary: dropping it closes the connection.
+        let primary = matches!(info.alpn.as_deref(), Some(ALPN_GS | ALPN_GATEWAY));
+        if self.inner.incoming.is_none() && primary && stream.stream_id() == 0 {
+            stream.close_connection_on_drop(info.close_timeout);
+        }
+        Ok(stream)
     }
 
     /// The next stream the peer opened; on a server connection the first one is ready at accept time.

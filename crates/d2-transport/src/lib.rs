@@ -142,6 +142,19 @@ impl ServerTrust {
             Self::Pinned { fingerprint } => format_pinned_server_name(fingerprint),
         }
     }
+
+    /// Refuses a realm CA name inside the pinned namespace, which would share a pinned server's token store key.
+    pub fn validate(&self) -> io::Result<()> {
+        let Self::RealmCa { server_name, .. } = self else { return Ok(()) };
+        let name = server_name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if name == PINNED_SERVER_NAME_SUFFIX[1..] || name.ends_with(PINNED_SERVER_NAME_SUFFIX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("realm server name {server_name:?} is in the reserved {PINNED_SERVER_NAME_SUFFIX} namespace"),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `<first 32 lowercase hex digits>.<last 32 lowercase hex digits>.d2.invalid`.
@@ -657,6 +670,22 @@ mod tests {
         let name = ServerTrust::Pinned { fingerprint: fp }.server_name();
         assert_eq!(name, format!("{}.{}.d2.invalid", &hex[..32], &hex[32..]));
         assert!(name.split('.').all(|label| !label.is_empty() && label.len() <= 63));
+    }
+
+    #[test]
+    fn realm_ca_names_stay_out_of_the_pinned_namespace() {
+        let realm = |name: &str| ServerTrust::RealmCa {
+            roots_der: Vec::new(),
+            server_name: name.into(),
+            spki_pins: Vec::new(),
+        };
+        for name in ["gateway.realm.test", "d2.invalid.example", "xd2.invalid"] {
+            realm(name).validate().unwrap();
+        }
+        for name in ["d2.invalid", "a.b.d2.invalid", " Gateway.D2.INVALID. ", "x.d2.invalid."] {
+            assert_eq!(realm(name).validate().unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+        ServerTrust::Pinned { fingerprint: [7; 32] }.validate().unwrap();
     }
 
     #[test]

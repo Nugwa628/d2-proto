@@ -57,3 +57,15 @@ exceptions = [
 [licenses.private]
 # Our unpublished workspace crates are covered by the explicit exceptions above.
 ignore = false
+
+# Complement the licence gate: no wildcard version requirements, and crates only from crates.io.
+[bans]
+wildcards = "deny"
+# Our workspace crates (all `publish = false`) depend on each other by path without a version.
+allow-wildcard-paths = true
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
