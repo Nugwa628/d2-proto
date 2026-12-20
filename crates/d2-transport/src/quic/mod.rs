@@ -891,7 +891,16 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
                 Either::Right(()) => UniGuard::Allowed,
             }
         };
-        let (mut send, mut recv) = match race(info.conn.accept_bi(), race(info.released.notified(), uni)).await {
+        // Single-stream connections (d2-gs/1, d2-node/1) keep the guard alive for the connection's lifetime even
+        // after `QuicListener::accept()` drops its temporary `QuicConn` handle.
+        let released = async {
+            if roles == StreamRoles::Single {
+                std::future::pending().await
+            } else {
+                info.released.notified().await
+            }
+        };
+        let (mut send, mut recv) = match race(info.conn.accept_bi(), race(released, uni)).await {
             Either::Left(Ok(pair)) => pair,
             Either::Left(Err(_)) | Either::Right(Either::Left(())) | Either::Right(Either::Right(UniGuard::Lost)) => {
                 return;

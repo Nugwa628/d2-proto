@@ -181,10 +181,7 @@ impl AsyncUdpSocket for WatchedUdpSocket {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         loop {
-            let mut ready = ready!(self.io.poll_recv_ready(cx));
-            if ready.is_ok() && self.inject_recv_error.swap(false, Ordering::AcqRel) {
-                ready = Err(io::Error::other("injected receive failure"));
-            }
+            let ready = ready!(self.io.poll_recv_ready(cx));
             if let Err(error) = ready {
                 // quinn's driver skips ConnectionReset and stops on every other receive error.
                 if error.kind() != io::ErrorKind::ConnectionReset {
@@ -192,8 +189,22 @@ impl AsyncUdpSocket for WatchedUdpSocket {
                 }
                 return Poll::Ready(Err(error));
             }
-            if let Ok(count) = self.io.try_io(Interest::READABLE, || self.state.recv((&self.io).into(), bufs, meta)) {
-                return Poll::Ready(Ok(count));
+            let result = self.io.try_io(Interest::READABLE, || {
+                if self.inject_recv_error.swap(false, Ordering::AcqRel) {
+                    return Err(io::Error::other("injected receive failure"));
+                }
+                self.state.recv((&self.io).into(), bufs, meta)
+            });
+            match result {
+                Ok(count) => return Poll::Ready(Ok(count)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    // quinn's driver skips ConnectionReset and stops on every other receive error.
+                    if error.kind() != io::ErrorKind::ConnectionReset {
+                        self.record_recv_failure(&error);
+                    }
+                    return Poll::Ready(Err(error));
+                }
             }
         }
     }

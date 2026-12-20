@@ -484,6 +484,31 @@ fn single_stream_roles_reject_second_bidi_stream() {
         assert!(rejected.is_err(), "stream 4 must never reach the server: {rejected:?}");
         assert!(server_conn.is_closed());
     }
+
+    // Production GS path: `listener.accept()` drops its temporary `QuicConn`, yet stream 4 must still be rejected.
+    let tls = build_client_tls_config(&trust, ALPN_GS).unwrap();
+    let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let (_endpoint, raw, _first) = runtime.block_on(async {
+        let endpoint = quinn::Endpoint::client(addr("127.0.0.1:0")).unwrap();
+        let raw = endpoint.connect_with(config, server_addr, &trust.server_name()).unwrap().await.unwrap();
+        let mut first = raw.open_bi().await.unwrap();
+        first.0.write_all(b"first").await.unwrap();
+        (endpoint, raw, first)
+    });
+    let (mut accepted_stream, _) = listener.accept().unwrap();
+    accepted_stream.read_exact(&mut [0; 5]).unwrap();
+    let closed = runtime.block_on(async {
+        let (mut send, _recv) = raw.open_bi().await.unwrap();
+        assert_eq!(u64::from(send.id()), 4);
+        let _ = send.write_all(b"second").await;
+        tokio::time::timeout(WAIT, raw.closed()).await.expect("connection must close even after listener.accept()")
+    });
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, quinn::VarInt::from_u32(STREAM_ROLE_ERROR_CODE));
+        }
+        other => panic!("unexpected close after listener.accept(): {other}"),
+    }
 }
 
 #[test]
