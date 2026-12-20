@@ -506,3 +506,35 @@ fn mcp_join_game_endpoint_rejects_malformed_bodies() {
         assert!(message.to_body().is_err(), "{message:?} must not encode");
     }
 }
+
+#[test]
+fn flood_of_stale_endpoints_cannot_evict_the_matching_one() {
+    let (mut mcp, realm) = session(TransportPolicy::QuicOnly, |realm| {
+        let (request_id, _) = realm.join_request();
+        realm.endpoint(request_id, 0xaa, &["[2001:db8::42]:4000"]);
+        // Twenty stale 0xE4 packets with unrelated request IDs arrive before the 0x04 answer.
+        for offset in 1..=20u16 {
+            realm.endpoint(request_id.wrapping_add(offset), 0x11, &["192.0.2.99:4000"]);
+        }
+        realm.join_reply(request_id, 0);
+    });
+    let (_, endpoint) = mcp.join_game_with_endpoint("alpha", "").unwrap();
+    let endpoint = endpoint.unwrap();
+    assert_eq!(endpoint.node_fp, [0xaa; 32]);
+    assert_eq!(endpoint.candidates, [sock("[2001:db8::42]:4000")]);
+    realm.join().unwrap();
+}
+
+#[test]
+fn orphan_endpoint_without_join_answer_is_a_protocol_error() {
+    let (mut mcp, realm) = session(TransportPolicy::QuicOnly, |realm| {
+        let (request_id, _) = realm.join_request();
+        realm.endpoint(request_id, 0xbb, &["192.0.2.7:4000"]);
+        // Never send 0x04; hold the stream open until the client times out.
+        thread::sleep(Duration::from_millis(250));
+    });
+    mcp.set_timeout(Duration::from_millis(80));
+    let why = protocol_error(mcp.join_game_with_endpoint("orphan", ""));
+    assert!(why.contains("0xE4"), "{why}");
+    realm.join().unwrap();
+}

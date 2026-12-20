@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -87,7 +87,9 @@ pub(crate) struct StreamShared {
     cork: AtomicUsize,
     opts: Mutex<Opts>,
     peer_code: AtomicU64,
-    close_conn_on_end: AtomicBool,
+    /// Set on a primary stream: the connection closes when its send side ends, at the latest this long after.
+    primary_close: OnceLock<Duration>,
+    teardown_armed: AtomicBool,
     on_release: Mutex<Option<ReleaseHook>>,
 }
 
@@ -118,6 +120,21 @@ impl StreamShared {
         lock(&self.tx).shutdown = true;
         self.tx_ready.notify_all();
         self.writer_wake.notify_one();
+        self.arm_primary_teardown();
+    }
+
+    /// Bounds a primary stream's graceful flush: a peer withholding credit cannot keep the connection alive.
+    fn arm_primary_teardown(&self) {
+        let Some(&timeout) = self.primary_close.get() else { return };
+        if self.teardown_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let conn = self.info.conn.clone();
+        self.info.runtime.spawn(async move {
+            if tokio::time::timeout(timeout, conn.closed()).await.is_err() {
+                conn.close(0u32.into(), b"primary stream closed");
+            }
+        });
     }
 
     fn stop_read(&self) {
@@ -144,7 +161,7 @@ impl Drop for PumpExit<'_> {
         if self.writer {
             lock(&self.shared.tx).done = true;
             self.shared.tx_ready.notify_all();
-            if self.shared.close_conn_on_end.load(Ordering::Acquire) {
+            if self.shared.primary_close.get().is_some() {
                 self.shared.info.conn.close(0u32.into(), b"primary stream ended");
             }
         } else {
@@ -309,7 +326,8 @@ impl QuicStream {
             cork: AtomicUsize::new(0),
             opts: Mutex::new(Opts::default()),
             peer_code: AtomicU64::new(NO_CODE),
-            close_conn_on_end: AtomicBool::new(false),
+            primary_close: OnceLock::new(),
+            teardown_armed: AtomicBool::new(false),
             on_release: Mutex::new(None),
         });
         let runtime = &shared.info.runtime;
@@ -327,9 +345,9 @@ impl QuicStream {
         *lock(&self.shared().on_release) = Some(hook);
     }
 
-    /// Closes the whole connection once this stream's send side has ended.
-    pub(crate) fn close_connection_on_end(&self) {
-        self.shared().close_conn_on_end.store(true, Ordering::Release);
+    /// Closes the whole connection once this stream's send side has ended, or `timeout` after it was shut down.
+    pub(crate) fn close_connection_on_end(&self, timeout: Duration) {
+        let _ = self.shared().primary_close.set(timeout);
     }
 
     pub fn try_clone(&self) -> io::Result<QuicStream> {

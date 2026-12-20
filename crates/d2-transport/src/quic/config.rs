@@ -9,7 +9,7 @@ use std::time::Duration;
 use quinn::congestion::{BbrConfig, CubicConfig};
 use quinn::{IdleTimeout, TransportConfig, VarInt};
 
-use super::{ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, Identity};
+use super::{ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, Identity, PRIMARY_CLOSE_TIMEOUT};
 use crate::limits::AddrGate;
 
 const KIB: u32 = 1024;
@@ -156,8 +156,10 @@ pub struct ServerEndpointConfig {
     pub max_concurrent_handshakes: usize,
     /// Global Retry budget; unvalidated packets over it are ignored.
     pub retry_per_sec: u32,
-    /// Apply the gateway stream roles: bidi 0 is BNCS, then at most one MCP stream at a time, no uni streams.
+    /// Apply the gateway stream roles (on by default): bidi 0 is BNCS, then one MCP stream at a time, no uni streams.
     pub enforce_gateway_stream_roles: bool,
+    /// How long a gateway connection may flush after its BNCS stream ends before it is closed regardless.
+    pub primary_close_timeout: Duration,
     /// Rebind on OS send errors; otherwise the watchdog only logs.
     pub watchdog_rebind: bool,
 }
@@ -180,7 +182,8 @@ impl ServerEndpointConfig {
             max_incoming: Self::DEFAULT_MAX_INCOMING,
             max_concurrent_handshakes: Self::DEFAULT_MAX_CONCURRENT_HANDSHAKES,
             retry_per_sec: Self::DEFAULT_RETRY_PER_SEC,
-            enforce_gateway_stream_roles: false,
+            enforce_gateway_stream_roles: true,
+            primary_close_timeout: PRIMARY_CLOSE_TIMEOUT,
             watchdog_rebind: false,
         }
     }

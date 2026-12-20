@@ -52,6 +52,8 @@ pub const STREAM_ROLE_ERROR_CODE: u32 = 0x524F_4C45;
 pub const LISTENER_BUSY_ERROR_CODE: u32 = 0x4255_5359;
 /// How long a server connection may take to open its first bidirectional stream.
 pub const FIRST_STREAM_DEADLINE: Duration = Duration::from_secs(5);
+/// The default flush budget of a gateway connection after its BNCS stream ends.
+pub const PRIMARY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The ping budget per candidate in [`QuicEndpoint::connect_candidates`].
 pub const CANDIDATE_PING_TIMEOUT: Duration = Duration::from_secs(1);
 /// The watchdog's evaluation interval.
@@ -132,15 +134,18 @@ fn build_runtime(worker_threads: usize) -> io::Result<Runtime> {
 }
 
 /// Watchdog counters, for diagnostics and tests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchdogStats {
     pub ticks: u64,
     pub rebinds: u64,
+    pub rebind_failures: u64,
     pub send_errors: u64,
     /// Client connections tracked at the last tick.
     pub tracked: usize,
     /// Tracked connections without ACK progress for their stall window at the last tick.
     pub stalled: usize,
+    /// The first failure that left the endpoint unusable (a failed rebind or a stopped driver); it never clears.
+    pub fatal_error: Option<String>,
 }
 
 /// Server accept-pipeline counters, for diagnostics and tests.
@@ -213,6 +218,7 @@ pub(crate) struct EndpointShared {
     reuse_port: bool,
     client_bind: Option<SocketAddr>,
     closed: AtomicBool,
+    fail_next_rebind: AtomicBool,
     wake: Notify,
     timing: Mutex<WatchdogTiming>,
     stats: Mutex<WatchdogStats>,
@@ -231,6 +237,9 @@ impl EndpointShared {
     }
 
     fn rebind_to(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        if self.fail_next_rebind.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("injected rebind failure"));
+        }
         let _entered = self.runtime.enter();
         let addr = dual_stack_bind_addr(addr);
         let socket = if self.reuse_port {
@@ -294,18 +303,30 @@ impl EndpointShared {
 
     fn watchdog_pass(&self) {
         let timing = *lock(&self.timing);
-        let send_error = self.current_socket().take_send_error();
+        let socket = self.current_socket();
+        let send_error = socket.take_send_error();
+        let driver_stopped = socket.take_recv_failure();
+        drop(socket);
         let (tracked, stalled) = if self.is_server { (0, 0) } else { self.scan_stalls(timing) };
         let all_stalled = tracked > 0 && stalled == tracked;
-        let rebound = timing.rebind
-            && (send_error || all_stalled)
-            && self.watchdog_target().and_then(|target| self.rebind_to(target)).is_ok();
+        let rebind = (timing.rebind && (send_error || all_stalled))
+            .then(|| self.watchdog_target().and_then(|target| self.rebind_to(target)));
         let mut stats = lock(&self.stats);
         stats.ticks += 1;
-        stats.rebinds += u64::from(rebound);
         stats.send_errors += u64::from(send_error);
         stats.tracked = tracked;
         stats.stalled = stalled;
+        if let Some(error) = driver_stopped {
+            stats.fatal_error.get_or_insert(format!("QUIC endpoint driver stopped: {error}"));
+        }
+        match rebind {
+            Some(Ok(_)) => stats.rebinds += 1,
+            Some(Err(error)) => {
+                stats.rebind_failures += 1;
+                stats.fatal_error.get_or_insert(format!("QUIC watchdog rebind failed: {error}"));
+            }
+            None => {}
+        }
         drop(stats);
         self.stats_changed.notify_all();
     }
@@ -334,6 +355,9 @@ pub(crate) struct ConnInfo {
     keepalive: Duration,
     endpoint: Arc<EndpointShared>,
     released: Notify,
+    /// Set once an authenticated `d2-node/1` peer may open unidirectional streams.
+    uni_allowed: AtomicBool,
+    uni_allowed_changed: Notify,
     _runtime: Arc<RuntimeHolder>,
 }
 
@@ -360,6 +384,8 @@ impl ConnInfo {
             keepalive: role.client_timing().0,
             endpoint,
             released: Notify::new(),
+            uni_allowed: AtomicBool::new(false),
+            uni_allowed_changed: Notify::new(),
             _runtime: runtime,
         }
     }
@@ -393,6 +419,8 @@ pub struct QuicEndpoint {
     congestion: CongestionControl,
     token_store: Arc<dyn TokenStore>,
     verifications: Arc<AtomicUsize>,
+    /// `Some` on client endpoints, for [`recreate`](Self::recreate).
+    client_config: Option<ClientEndpointConfig>,
 }
 
 impl fmt::Debug for QuicEndpoint {
@@ -410,6 +438,7 @@ struct ServerParts {
     retry_budget: Mutex<Limiter<()>>,
     handshakes: Arc<Semaphore>,
     enforce_gateway_roles: bool,
+    primary_close_timeout: Duration,
     listener: mpsc::SyncSender<QuicConn>,
 }
 
@@ -443,6 +472,7 @@ impl QuicEndpoint {
             reuse_port,
             client_bind,
             closed: AtomicBool::new(false),
+            fail_next_rebind: AtomicBool::new(false),
             wake: Notify::new(),
             timing: Mutex::new(WatchdogTiming { tick: WATCHDOG_TICK, stall_window: None, rebind }),
             stats: Mutex::new(WatchdogStats::default()),
@@ -458,13 +488,30 @@ impl QuicEndpoint {
             congestion,
             token_store: Arc::new(TokenMemoryCache::default()),
             verifications: Arc::new(AtomicUsize::new(0)),
+            client_config: None,
         })
     }
 
     pub fn client(config: ClientEndpointConfig) -> io::Result<Arc<Self>> {
+        Self::start_client(config).map(Arc::new)
+    }
+
+    fn start_client(config: ClientEndpointConfig) -> io::Result<Self> {
         let runtime = build_runtime(config.worker_threads)?;
         let bind = config.bind_addr.unwrap_or_else(unspecified_v6);
-        Self::start(runtime, bind, false, None, config.bind_addr, true, config.congestion).map(Arc::new)
+        let mut endpoint = Self::start(runtime, bind, false, None, config.bind_addr, true, config.congestion)?;
+        endpoint.client_config = Some(config);
+        Ok(endpoint)
+    }
+
+    /// A fresh client endpoint from this one's config, sharing its token store; the way back from a fatal error.
+    pub fn recreate(&self) -> io::Result<Arc<Self>> {
+        let Some(config) = &self.client_config else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "only client endpoints are recreated"));
+        };
+        let mut endpoint = Self::start_client(config.clone())?;
+        endpoint.token_store = Arc::clone(&self.token_store);
+        Ok(Arc::new(endpoint))
     }
 
     pub fn client_default() -> io::Result<Arc<Self>> {
@@ -498,6 +545,7 @@ impl QuicEndpoint {
             retry_budget: Mutex::new(Limiter::new(Rate::per_window(per_sec, per_sec, Duration::from_secs(1)), 1)),
             handshakes: Arc::new(Semaphore::new(config.max_concurrent_handshakes.max(1))),
             enforce_gateway_roles: config.enforce_gateway_stream_roles,
+            primary_close_timeout: config.primary_close_timeout,
             listener: sender,
         });
         endpoint.handle.spawn(accept_loop(Arc::clone(&endpoint.shared), parts));
@@ -659,7 +707,16 @@ impl QuicEndpoint {
     }
 
     pub fn watchdog_stats(&self) -> WatchdogStats {
-        *lock(&self.shared.stats)
+        lock(&self.shared.stats).clone()
+    }
+
+    /// False once a fatal error was recorded; callers then [`recreate`](Self::recreate) the endpoint.
+    pub fn is_healthy(&self) -> bool {
+        lock(&self.shared.stats).fatal_error.is_none()
+    }
+
+    pub fn fatal_error(&self) -> Option<String> {
+        lock(&self.shared.stats).fatal_error.clone()
     }
 
     /// Blocks until `done` holds for the watchdog counters or `timeout` passes; returns the last counters.
@@ -670,7 +727,7 @@ impl QuicEndpoint {
             .stats_changed
             .wait_timeout_while(stats, timeout, |stats| !done(stats))
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *stats
+        stats.clone()
     }
 
     /// Full server-certificate verifications this endpoint's client configs ran.
@@ -696,6 +753,18 @@ impl QuicEndpoint {
     pub fn set_watchdog_timing_for_test(&self, tick: Duration, stall_window: Option<Duration>, rebind: bool) {
         *lock(&self.shared.timing) = WatchdogTiming { tick, stall_window, rebind };
         self.shared.wake.notify_one();
+    }
+
+    /// Makes the next rebind fail as if no socket could be bound.
+    #[doc(hidden)]
+    pub fn inject_rebind_failure_for_test(&self) {
+        self.shared.fail_next_rebind.store(true, Ordering::Release);
+    }
+
+    /// Stops quinn's endpoint driver through a fatal receive error on the current socket.
+    #[doc(hidden)]
+    pub fn inject_fatal_driver_exit_for_test(&self) -> io::Result<()> {
+        self.shared.current_socket().inject_recv_failure_for_test()
     }
 }
 
@@ -764,8 +833,12 @@ async fn handshake(
     let Some(runtime) = parts.runtime.upgrade() else { return };
     let info = Arc::new(ConnInfo::new(conn, role, Arc::clone(&shared), runtime));
     let (sender, mut receiver) = tokio_mpsc::unbounded_channel();
-    let gateway_roles = role == AlpnRole::Gateway && parts.enforce_gateway_roles;
-    shared.runtime.spawn(accept_streams(Arc::clone(&info), sender, gateway_roles));
+    let roles = match role {
+        AlpnRole::Gateway if parts.enforce_gateway_roles => StreamRoles::Gateway(parts.primary_close_timeout),
+        AlpnRole::Gateway => StreamRoles::Open,
+        _ => StreamRoles::Single,
+    };
+    shared.runtime.spawn(accept_streams(Arc::clone(&info), sender, roles));
     let first = match tokio::time::timeout(FIRST_STREAM_DEADLINE, receiver.recv()).await {
         Ok(Some(first)) => first,
         _ => {
@@ -782,35 +855,70 @@ async fn handshake(
     }
 }
 
-/// Accepts a server connection's bidirectional streams; on `d2-gateway/1` also applies the stream roles.
-async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender<QuicStream>, gateway_roles: bool) {
+/// The stream roles a server connection's peer must keep; checked before a stream reaches the application.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamRoles {
+    /// `d2-gateway/1` with enforcement opted out: every bidirectional stream is forwarded.
+    Open,
+    /// Bidi 0 is BNCS and ends the connection (flushing at most this long), then one MCP stream at a time; no uni.
+    Gateway(Duration),
+    /// `d2-gs/1` and `d2-node/1`: bidi 0 only; uni streams only on a promoted node.
+    Single,
+}
+
+enum UniGuard {
+    Opened,
+    Lost,
+    Allowed,
+}
+
+/// Accepts a server connection's peer-opened streams and enforces its [`StreamRoles`].
+async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender<QuicStream>, roles: StreamRoles) {
     let mcp_active = Arc::new(AtomicBool::new(false));
     loop {
-        let event = race(
-            info.conn.accept_bi(),
-            race(info.released.notified(), async {
-                if gateway_roles { info.conn.accept_uni().await.is_ok() } else { std::future::pending().await }
-            }),
-        )
-        .await;
-        let (mut send, mut recv) = match event {
+        let guard_uni = match roles {
+            StreamRoles::Open => false,
+            StreamRoles::Gateway(_) => true,
+            StreamRoles::Single => !info.uni_allowed.load(Ordering::Acquire),
+        };
+        let uni = async {
+            if !guard_uni {
+                return std::future::pending().await;
+            }
+            match race(info.conn.accept_uni(), info.uni_allowed_changed.notified()).await {
+                Either::Left(Ok(_)) => UniGuard::Opened,
+                Either::Left(Err(_)) => UniGuard::Lost,
+                Either::Right(()) => UniGuard::Allowed,
+            }
+        };
+        let (mut send, mut recv) = match race(info.conn.accept_bi(), race(info.released.notified(), uni)).await {
             Either::Left(Ok(pair)) => pair,
-            Either::Left(Err(_)) | Either::Right(Either::Left(())) => return,
-            Either::Right(Either::Right(true)) => {
-                info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"unidirectional stream on gateway");
+            Either::Left(Err(_)) | Either::Right(Either::Left(())) | Either::Right(Either::Right(UniGuard::Lost)) => {
                 return;
             }
-            Either::Right(Either::Right(false)) => return,
+            Either::Right(Either::Right(UniGuard::Opened)) => {
+                info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"unidirectional stream not allowed");
+                return;
+            }
+            Either::Right(Either::Right(UniGuard::Allowed)) => continue,
         };
-        let is_mcp = gateway_roles && send.id().index() > 0;
+        if roles == StreamRoles::Single && u64::from(send.id()) != 0 {
+            let _ = recv.stop(STREAM_ROLE_ERROR_CODE.into());
+            let _ = send.reset(STREAM_ROLE_ERROR_CODE.into());
+            info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"second stream on a single-stream connection");
+            return;
+        }
+        let is_mcp = matches!(roles, StreamRoles::Gateway(_)) && send.id().index() > 0;
         if is_mcp && mcp_active.swap(true, Ordering::AcqRel) {
             let _ = send.reset(MCP_BUSY_ERROR_CODE.into());
             let _ = recv.stop(MCP_BUSY_ERROR_CODE.into());
             continue;
         }
         let stream = QuicStream::spawn(Arc::clone(&info), send, recv);
-        if gateway_roles && !is_mcp {
-            stream.close_connection_on_end();
+        if let StreamRoles::Gateway(timeout) = roles
+            && !is_mcp
+        {
+            stream.close_connection_on_end(timeout);
         }
         if is_mcp {
             let active = Arc::clone(&mcp_active);
@@ -909,7 +1017,10 @@ impl QuicConn {
         if self.info().alpn.as_deref() != Some(ALPN_NODE) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "only d2-node/1 connections are promoted"));
         }
-        let conn = &self.info().conn;
+        let info = self.info();
+        info.uni_allowed.store(true, Ordering::Release);
+        info.uni_allowed_changed.notify_one();
+        let conn = &info.conn;
         conn.set_max_concurrent_uni_streams(VarInt::from_u32(config::NODE_MAX_UNI_STREAMS));
         conn.set_receive_window(VarInt::from_u32(config::NODE_RECEIVE_WINDOW));
         conn.set_send_window(config::NODE_SEND_WINDOW);

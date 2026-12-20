@@ -13,8 +13,9 @@ use d2_transport::preface::{GsPreface, PREFACE_DEADLINE};
 use d2_transport::quic::stream::TX_HIGH;
 use d2_transport::quic::{
     ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, CHANNEL_BINDING_LABEL, ClientEndpointConfig, FIRST_STREAM_DEADLINE,
-    Identity, MCP_BUSY_ERROR_CODE, PingClient, QuicConn, QuicEndpoint, QuicListener, QuicStream, ServerEndpointConfig,
-    build_client_tls_config, build_client_tls_config_with_counter, compute_spki_sha256,
+    Identity, MCP_BUSY_ERROR_CODE, PRIMARY_CLOSE_TIMEOUT, PingClient, QuicConn, QuicEndpoint, QuicListener, QuicStream,
+    STREAM_ROLE_ERROR_CODE, ServerEndpointConfig, build_client_tls_config, build_client_tls_config_with_counter,
+    compute_spki_sha256,
 };
 use d2_transport::{PeerStream, ServerTrust};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -365,8 +366,10 @@ fn gs_preface_non_deadlock_and_timeout() {
 #[test]
 fn gateway_stream_roles_mcp_reopen_and_busy() {
     let identity = node_identity();
-    let (_server, listener, server_addr) =
-        server_with(&identity, &[ALPN_GATEWAY], |config| config.enforce_gateway_stream_roles = true);
+    let (_server, listener, server_addr) = server_with(&identity, &[ALPN_GATEWAY], |config| {
+        assert!(config.enforce_gateway_stream_roles, "gateway stream roles are enforced by default");
+        assert_eq!(config.primary_close_timeout, PRIMARY_CLOSE_TIMEOUT);
+    });
     let trust = pinned(&identity);
     let client = client();
     let conn = client.connect(server_addr, ALPN_GATEWAY, &trust, None).unwrap();
@@ -438,6 +441,90 @@ fn gateway_stream_roles_mcp_reopen_and_busy() {
         move || conn.accept_bi().unwrap_err()
     });
     assert_eq!(closed.kind(), io::ErrorKind::ConnectionAborted, "{closed}");
+}
+
+#[test]
+fn single_stream_roles_reject_second_bidi_stream() {
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS, ALPN_NODE]);
+    let trust = pinned(&identity);
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    for alpn in [ALPN_GS, ALPN_NODE] {
+        let tls = build_client_tls_config(&trust, alpn).unwrap();
+        let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let (_endpoint, raw, _first) = runtime.block_on(async {
+            let endpoint = quinn::Endpoint::client(addr("127.0.0.1:0")).unwrap();
+            let raw = endpoint.connect_with(config, server_addr, &trust.server_name()).unwrap().await.unwrap();
+            let mut first = raw.open_bi().await.unwrap();
+            first.0.write_all(b"first").await.unwrap();
+            (endpoint, raw, first)
+        });
+        let server_conn = listener.accept_conn().unwrap();
+        let mut stream = server_conn.accept_bi().unwrap();
+        assert_eq!(stream.stream_id(), 0);
+        stream.read_exact(&mut [0; 5]).unwrap();
+
+        // The initial credit still allows stream 4; the accept loop rejects it and closes the connection.
+        let closed = runtime.block_on(async {
+            let (mut send, _recv) = raw.open_bi().await.unwrap();
+            assert_eq!(u64::from(send.id()), 4);
+            let _ = send.write_all(b"second").await;
+            tokio::time::timeout(WAIT, raw.closed()).await.expect("the connection must close")
+        });
+        match closed {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, quinn::VarInt::from_u32(STREAM_ROLE_ERROR_CODE));
+            }
+            other => panic!("unexpected close on {}: {other}", String::from_utf8_lossy(alpn)),
+        }
+        let rejected = within(WAIT, {
+            let server_conn = server_conn.clone();
+            move || server_conn.accept_bi().map(|stream| stream.stream_id())
+        });
+        assert!(rejected.is_err(), "stream 4 must never reach the server: {rejected:?}");
+        assert!(server_conn.is_closed());
+    }
+}
+
+#[test]
+fn gateway_bncs_drop_closes_connection_despite_stalled_flush() {
+    let timeout = Duration::from_millis(500);
+    let identity = node_identity();
+    let (_server, listener, server_addr) =
+        server_with(&identity, &[ALPN_GATEWAY], |config| config.primary_close_timeout = timeout);
+    let client = client();
+    let conn = client.connect(server_addr, ALPN_GATEWAY, &pinned(&identity), None).unwrap();
+    let mut bncs = conn.open_bi().unwrap();
+    bncs.write_all(&[0x01]).unwrap();
+    let server_conn = listener.accept_conn().unwrap();
+    let mut server_bncs = server_conn.accept_bi().unwrap();
+    server_bncs.read_exact(&mut [0; 1]).unwrap();
+
+    // The client never reads, so its stream credit runs out and the server's writer stalls mid-flush.
+    let data = pattern(8 * 1024 * 1024);
+    server_bncs.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut sent = 0;
+    let error = loop {
+        match server_bncs.write(&data[sent..]) {
+            Ok(n) => sent += n,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(sent < data.len() && server_bncs.pending_write_bytes() > 0, "the flush must be stalled");
+
+    let start = Instant::now();
+    drop(server_bncs);
+    let closed = within(WAIT, {
+        let conn = conn.clone();
+        move || conn.accept_bi().unwrap_err()
+    });
+    let elapsed = start.elapsed();
+    assert_eq!(closed.kind(), io::ErrorKind::ConnectionAborted, "{closed}");
+    assert!(elapsed >= timeout - Duration::from_millis(100), "a stalled flush cannot end gracefully: {elapsed:?}");
+    assert!(elapsed < timeout + Duration::from_secs(3), "teardown must be bounded: {elapsed:?}");
+    assert!(server_conn.is_closed());
+    drop(bncs);
 }
 
 #[test]
@@ -618,6 +705,52 @@ fn watchdog_injected_send_error_and_single_stall_isolation() {
     stream_a.write_all(b"unanswered").unwrap();
     let stats = client.wait_watchdog(WAIT, |stats| stats.rebinds >= 1);
     assert!(stats.rebinds >= 1, "every tracked connection stalled: rebind");
+    assert!(client.is_healthy() && stats.fatal_error.is_none());
+}
+
+#[test]
+fn watchdog_failed_rebind_and_driver_exit_are_fatal_until_recreate() {
+    let identity = node_identity();
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);
+    let trust = pinned(&identity);
+    let dial = |endpoint: &QuicEndpoint| -> io::Result<(QuicConn, QuicStream)> {
+        let conn = endpoint.connect(server_addr, ALPN_GS, &trust, None)?;
+        let mut stream = conn.open_bi()?;
+        stream.write_all(b"fresh")?;
+        let (mut peer, _) = listener.accept()?;
+        let mut got = [0; 5];
+        peer.read_exact(&mut got)?;
+        assert_eq!(&got, b"fresh");
+        Ok((conn, stream))
+    };
+
+    let client = client();
+    let (_conn, mut stream) = dial(&client).unwrap();
+    assert!(client.is_healthy());
+    client.set_watchdog_timing_for_test(Duration::from_millis(100), None, true);
+    client.inject_rebind_failure_for_test();
+    client.socket().inject_send_error_for_test();
+    stream.write_all(b"x").unwrap();
+    let stats = client.wait_watchdog(WAIT, |stats| stats.fatal_error.is_some());
+    assert_eq!((stats.rebinds, stats.rebind_failures), (0, 1));
+    assert!(stats.fatal_error.as_deref().is_some_and(|error| error.contains("rebind failed")), "{stats:?}");
+    assert!(!client.is_healthy());
+    assert_eq!(client.fatal_error(), stats.fatal_error);
+    let fresh = client.recreate().unwrap();
+    assert!(fresh.is_healthy());
+    dial(&fresh).unwrap();
+    assert!(!client.is_healthy(), "the fatal error stays on the old endpoint");
+
+    let client = self::client();
+    let (_conn, _stream) = dial(&client).unwrap();
+    client.inject_fatal_driver_exit_for_test().unwrap();
+    let stats = client.wait_watchdog(WAIT, |stats| stats.fatal_error.is_some());
+    assert!(stats.fatal_error.as_deref().is_some_and(|error| error.contains("driver stopped")), "{stats:?}");
+    assert_eq!(stats.rebind_failures, 0);
+    assert!(!client.is_healthy());
+    assert!(client.ping(server_addr, &trust, Duration::from_millis(500)).is_err(), "a stopped driver reaches nothing");
+    let fresh = client.recreate().unwrap();
+    dial(&fresh).unwrap();
 }
 
 #[test]

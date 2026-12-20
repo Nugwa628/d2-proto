@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
@@ -21,7 +21,7 @@ const EMSGSIZE: i32 = 90;
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 const EMSGSIZE: i32 = 40;
 
-/// Sends through `UdpSocketState::try_send`, records OS errors other than `WouldBlock`/`EMSGSIZE`, reports `Ok`.
+/// Records OS send errors other than `WouldBlock`/`EMSGSIZE` (reporting `Ok`) and the receive failure that ends quinn.
 pub struct WatchedUdpSocket {
     io: tokio::net::UdpSocket,
     state: UdpSocketState,
@@ -29,6 +29,8 @@ pub struct WatchedUdpSocket {
     send_errors: AtomicU64,
     inject_error: AtomicBool,
     drop_sends: AtomicBool,
+    inject_recv_error: AtomicBool,
+    recv_failure: Mutex<Option<String>>,
     notify: Arc<Notify>,
 }
 
@@ -66,6 +68,8 @@ impl WatchedUdpSocket {
             send_errors: AtomicU64::new(0),
             inject_error: AtomicBool::new(false),
             drop_sends: AtomicBool::new(false),
+            inject_recv_error: AtomicBool::new(false),
+            recv_failure: Mutex::new(None),
             notify: Arc::new(Notify::new()),
         }))
     }
@@ -80,7 +84,12 @@ impl WatchedUdpSocket {
         self.send_errors.load(Ordering::Relaxed)
     }
 
-    /// Woken on every recorded send error.
+    /// Returns and clears the receive failure that ended quinn's endpoint driver, if one happened.
+    pub fn take_recv_failure(&self) -> Option<String> {
+        self.recv_failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+
+    /// Woken on every recorded send error and on a receive failure.
     pub fn send_error_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
@@ -101,6 +110,26 @@ impl WatchedUdpSocket {
         self.drop_sends.store(drop_sends, Ordering::Release);
     }
 
+    /// Makes the next receive fail fatally, as a dead socket would, and wakes the receiver with a loopback datagram.
+    #[doc(hidden)]
+    pub fn inject_recv_failure_for_test(&self) -> io::Result<()> {
+        self.inject_recv_error.store(true, Ordering::Release);
+        let local = self.io.local_addr()?;
+        let (loopback, any): (std::net::IpAddr, std::net::IpAddr) = if local.is_ipv4() {
+            (std::net::Ipv4Addr::LOCALHOST.into(), std::net::Ipv4Addr::UNSPECIFIED.into())
+        } else {
+            (std::net::Ipv6Addr::LOCALHOST.into(), std::net::Ipv6Addr::UNSPECIFIED.into())
+        };
+        let target = if local.ip().is_unspecified() { SocketAddr::new(loopback, local.port()) } else { local };
+        std::net::UdpSocket::bind(SocketAddr::new(any, 0))?.send_to(&[0], target)?;
+        Ok(())
+    }
+
+    fn record_recv_failure(&self, error: &io::Error) {
+        *self.recv_failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+        self.notify.notify_one();
+    }
+
     fn record_send_error(&self) {
         self.send_errors.fetch_add(1, Ordering::Relaxed);
         self.send_error.store(true, Ordering::Release);
@@ -108,7 +137,7 @@ impl WatchedUdpSocket {
     }
 
     fn passes_through(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(EMSGSIZE) || (cfg!(windows) && error.kind() == io::ErrorKind::ConnectionReset)
+        error.raw_os_error() == Some(EMSGSIZE)
     }
 }
 
@@ -152,7 +181,17 @@ impl AsyncUdpSocket for WatchedUdpSocket {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         loop {
-            ready!(self.io.poll_recv_ready(cx))?;
+            let mut ready = ready!(self.io.poll_recv_ready(cx));
+            if ready.is_ok() && self.inject_recv_error.swap(false, Ordering::AcqRel) {
+                ready = Err(io::Error::other("injected receive failure"));
+            }
+            if let Err(error) = ready {
+                // quinn's driver skips ConnectionReset and stops on every other receive error.
+                if error.kind() != io::ErrorKind::ConnectionReset {
+                    self.record_recv_failure(&error);
+                }
+                return Poll::Ready(Err(error));
+            }
             if let Ok(count) = self.io.try_io(Interest::READABLE, || self.state.recv((&self.io).into(), bufs, meta)) {
                 return Poll::Ready(Ok(count));
             }

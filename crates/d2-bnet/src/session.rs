@@ -1586,14 +1586,13 @@ pub struct McpSession {
     queue_position: Option<u32>,
     unsolicited: VecDeque<ms::McpServer>,
     policy: TransportPolicy,
-    /// 0xE4 messages waiting for their MCP_JOINGAME, oldest first.
-    endpoints: VecDeque<ms::JoinGameEndpoint>,
+    /// Active join request ID while `join_game_with_endpoint` waits for 0x04.
+    pending_join_request: Option<u16>,
+    /// Matching 0xE4 for `pending_join_request`; stale 0xE4 messages are dropped immediately.
+    pending_join_endpoint: Option<ms::JoinGameEndpoint>,
     #[cfg(feature = "quic")]
     quic_endpoint: Option<Arc<QuicEndpoint>>,
 }
-
-/// The most 0xE4 messages kept for a join that has not answered yet.
-const PENDING_ENDPOINTS_MAX: usize = 8;
 
 impl McpSession {
     fn new(link: Link, config: &Config) -> Self {
@@ -1611,7 +1610,8 @@ impl McpSession {
             queue_position: None,
             unsolicited: VecDeque::new(),
             policy: config.policy,
-            endpoints: VecDeque::new(),
+            pending_join_request: None,
+            pending_join_endpoint: None,
             #[cfg(feature = "quic")]
             quic_endpoint: config.quic_endpoint.clone(),
         }
@@ -1726,10 +1726,9 @@ impl McpSession {
         match message {
             ms::McpServer::CreateQueue(q) => self.queue_position = Some(q.position),
             ms::McpServer::JoinGameEndpoint(endpoint) => {
-                if self.endpoints.len() == PENDING_ENDPOINTS_MAX {
-                    self.endpoints.pop_front();
+                if self.pending_join_request == Some(endpoint.request_id) {
+                    self.pending_join_endpoint = Some(endpoint);
                 }
-                self.endpoints.push_back(endpoint);
             }
             other => self.unsolicited.push_back(other),
         }
@@ -1967,11 +1966,22 @@ impl McpSession {
         const STEP: &str = "game join";
         self.require(STEP, &[McpState::CharacterChosen])?;
         let request_id = self.request_id();
-        self.endpoints.clear();
+        self.pending_join_request = Some(request_id);
+        self.pending_join_endpoint = None;
         let message = mc::JoinGame { request_id, game_name: game.into(), password: password.into() };
         let reply = self.request_game(STEP, message.into(), 0x04, request_id);
-        let endpoint = self.endpoints.drain(..).rfind(|e| e.request_id == request_id);
-        let ms::McpServer::JoinGame(reply) = reply? else { unreachable!() };
+        self.pending_join_request = None;
+        let endpoint = self.pending_join_endpoint.take();
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(RealmError::Timeout { .. }) if endpoint.is_some() => {
+                return Err(RealmError::Protocol(
+                    "received QUIC endpoint (0xE4) with no matching join answer (0x04)".into(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let ms::McpServer::JoinGame(reply) = reply else { unreachable!() };
         Self::check(STEP, reply.result)?;
         if endpoint.is_none() && self.policy.require_quic() {
             return Err(RealmError::Protocol("the join answer has no QUIC endpoint (0xE4) under the quic-only policy".into()));
