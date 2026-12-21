@@ -197,13 +197,25 @@ impl ProofChallenge {
 /// Format v2 layout (all integers little-endian):
 /// `ED 02 | version u8 (= 2) | flags u8 (= 0) | proof_len u16 (= 4125) |
 ///  token_len u16 (1..=4096) | machine_hash [20] | proof [proof_len] | token [token_len]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProofPresentation {
     pub version: u8,
     pub flags: u8,
     pub machine_hash: [u8; MACHINE_HASH_SIZE],
     pub proof: Vec<u8>,
     pub token: Vec<u8>,
+}
+
+impl fmt::Debug for ProofPresentation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProofPresentation")
+            .field("version", &self.version)
+            .field("flags", &self.flags)
+            .field("machine_hash", &format_args!("<redacted>"))
+            .field("proof", &format_args!("<redacted {} bytes>", self.proof.len()))
+            .field("token", &format_args!("<redacted {} bytes>", self.token.len()))
+            .finish()
+    }
 }
 
 impl ProofPresentation {
@@ -579,6 +591,16 @@ impl From<io::Error> for ProofNegotiationError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof_presentation_debug_redacts_secrets() {
+        let p = super::ProofPresentation::new(vec![0xAB; 8], vec![0xCD; 8], [0xEF; super::MACHINE_HASH_SIZE]);
+        let out = format!("{p:?}");
+        assert!(out.contains("<redacted 8 bytes>") && out.contains("version"));
+        for needle in ["171", "205", "239", "0xab", "0xcd", "ab, ab", "AB"] {
+            assert!(!out.contains(needle), "leaked {needle}: {out}");
+        }
+    }
+
     use super::*;
     use std::io::Cursor;
 

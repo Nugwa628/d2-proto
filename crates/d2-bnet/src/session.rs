@@ -1498,13 +1498,27 @@ impl From<ms::JoinGameEndpoint> for JoinEndpoint {
 /// A [`JoinEndpoint`] with the shared client endpoint to dial from. It travels beside the unchanged
 /// [`GameTicket`].
 #[cfg(feature = "quic")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct QuicJoinTarget {
     pub endpoint: Arc<QuicEndpoint>,
     pub candidates: Vec<SocketAddr>,
     pub node_fp: [u8; 32],
     pub reach: JoinReach,
     pub ticket: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "quic")]
+impl std::fmt::Debug for QuicJoinTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ticket = self.ticket.as_ref().map(|t| format!("<redacted {} bytes>", t.len()));
+        f.debug_struct("QuicJoinTarget")
+            .field("endpoint", &self.endpoint)
+            .field("candidates", &self.candidates)
+            .field("node_fp", &self.node_fp)
+            .field("reach", &self.reach)
+            .field("ticket", &ticket)
+            .finish()
+    }
 }
 
 #[cfg(feature = "quic")]
@@ -2088,5 +2102,25 @@ impl McpSession {
     /// MCP_CHARRANK (no reply is known; realmd sends none).
     pub fn char_rank(&mut self, name: &str, hardcore: bool, expansion: bool) -> RealmResult<()> {
         self.send(mc::CharRank { name: name.into(), unknown1: hardcore.into(), unknown2: expansion.into() }.into())
+    }
+}
+
+#[cfg(all(test, feature = "quic"))]
+mod quic_join_target_tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_ticket() {
+        let endpoint = QuicEndpoint::client_default().unwrap();
+        let join = JoinEndpoint {
+            candidates: vec!["127.0.0.1:4000".parse().unwrap()],
+            node_fp: [7; 32],
+            reach: JoinReach::Direct,
+            ticket: Some(vec![0xAB; 6]),
+            player_hosted: false,
+        };
+        let out = format!("{:?}", QuicJoinTarget::new(endpoint, join));
+        assert!(out.contains("<redacted 6 bytes>") && out.contains("127.0.0.1:4000"));
+        assert!(!out.contains("171") && !out.contains("0xab"), "leaked: {out}");
     }
 }

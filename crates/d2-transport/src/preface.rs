@@ -17,9 +17,15 @@ pub const MAX_TICKET_LEN: usize = MAX_BODY_LEN - 2;
 pub const PREFACE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// `magic[4] · version u8 · flags u8 · body_len u16 · body { ticket_len u16 · ticket }`, little-endian.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GsPreface {
     pub ticket: Vec<u8>,
+}
+
+impl std::fmt::Debug for GsPreface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GsPreface").field("ticket", &format_args!("<redacted {} bytes>", self.ticket.len())).finish()
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -146,6 +152,13 @@ impl Read for DeadlineReader<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_redacts_ticket() {
+        let out = format!("{:?}", super::GsPreface::with_ticket(vec![0xAB; 6]));
+        assert!(out.contains("<redacted 6 bytes>"));
+        assert!(!out.contains("171") && !out.contains("ab"), "leaked: {out}");
+    }
+
     use super::*;
 
     fn kind(bytes: &[u8]) -> io::ErrorKind {
