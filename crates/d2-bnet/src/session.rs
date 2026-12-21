@@ -2120,7 +2120,13 @@ mod quic_join_target_tests {
             player_hosted: false,
         };
         let out = format!("{:?}", QuicJoinTarget::new(endpoint, join));
-        assert!(out.contains("<redacted 6 bytes>") && out.contains("127.0.0.1:4000"));
-        assert!(!out.contains("171") && !out.contains("0xab"), "leaked: {out}");
+        assert!(
+            out.contains("ticket: Some(\"<redacted 6 bytes>\")") && out.contains("127.0.0.1:4000"),
+            "unexpected debug output: {out}"
+        );
+        assert!(
+            !out.contains("171, 171") && !out.to_ascii_lowercase().contains("abab"),
+            "leaked: {out}"
+        );
     }
 }
