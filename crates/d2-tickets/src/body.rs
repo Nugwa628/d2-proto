@@ -71,7 +71,8 @@ pub fn decode_character_name(raw: &[u8; 16]) -> Result<&str, TicketError> {
 }
 
 /// The signed part of a ticket (everything but `key_id` and the signature).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` redacts `nonce` so raw ticket nonces are never logged.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TicketBody {
     pub hardcore: bool,
     pub ladder: bool,
@@ -91,6 +92,31 @@ pub struct TicketBody {
     pub mod_manifest_sha256: [u8; 32],
     pub incarnation: [u8; 16],
     pub identity_ref: [u8; 16],
+}
+
+impl std::fmt::Debug for TicketBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TicketBody")
+            .field("hardcore", &self.hardcore)
+            .field("ladder", &self.ladder)
+            .field("edition", &self.edition)
+            .field("issued_ms", &self.issued_ms)
+            .field("ttl_ms", &self.ttl_ms)
+            .field("nonce", &"[redacted]")
+            .field("lease_id", &self.lease_id)
+            .field("lease_epoch", &self.lease_epoch)
+            .field("node_id", &self.node_id)
+            .field("node_cert_sha256", &self.node_cert_sha256)
+            .field("gsid", &self.gsid)
+            .field("game_uid", &self.game_uid)
+            .field("request_id", &self.request_id)
+            .field("account_ref", &self.account_ref)
+            .field("character", &self.character)
+            .field("mod_manifest_sha256", &self.mod_manifest_sha256)
+            .field("incarnation", &self.incarnation)
+            .field("identity_ref", &self.identity_ref)
+            .finish()
+    }
 }
 
 struct Cursor<'a> {
@@ -237,11 +263,22 @@ impl TicketBody {
 }
 
 /// A strictly decoded ticket: key id, body and signature (not yet verified).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` redacts `signature` (and `body.nonce`) so raw secret bytes are never logged.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecodedTicket {
     pub key_id: u8,
     pub body: TicketBody,
     pub signature: [u8; TICKET_SIG_LEN],
+}
+
+impl std::fmt::Debug for DecodedTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedTicket")
+            .field("key_id", &self.key_id)
+            .field("body", &self.body)
+            .field("signature", &"[redacted]")
+            .finish()
+    }
 }
 
 impl DecodedTicket {

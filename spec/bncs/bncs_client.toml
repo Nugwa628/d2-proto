@@ -837,10 +837,12 @@ max = 4096
 [[types.realm_identity_proof.seq]]
 id = "token"
 size = "len_token"
+redact = true
 
 [[types.realm_identity_proof.seq]]
 id = "machine_hash"
 size = 32
+redact = true
 
 [[types.realm_identity_proof.seq]]
 id = "len_proof"
@@ -852,3 +854,4 @@ max = 1024
 [[types.realm_identity_proof.seq]]
 id = "proof"
 size = "len_proof"
+redact = true

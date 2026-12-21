@@ -836,3 +836,42 @@ fn replay_capacity_is_clamped_to_the_ceiling() {
     );
     assert_eq!(c.len(), MAX_REPLAY_ENTRIES);
 }
+
+#[test]
+fn ticket_debug_redacts_nonce_and_signature() {
+    let mut b = body();
+    b.account_ref = [0x11; 16];
+    b.identity_ref = [0x22; 16];
+    b.nonce = [
+        211, 213, 217, 219, 221, 223, 227, 229, 231, 233, 237, 239, 241, 243, 247, 249,
+    ];
+    let s = SigningKeyPair::from_seed(1, &[0x42; 32]);
+    let k = VerifierKeys::from_public_entries(&[s.public_entry(KeyState::Active)]).unwrap();
+    let signed_ticket = s.sign(&b).unwrap();
+    let decoded = DecodedTicket::decode(signed_ticket.as_bytes()).unwrap();
+    let verified = verify(signed_ticket.as_bytes(), &k, &ctx()).unwrap();
+
+    let nonce_csv = format!("{:?}", b.nonce);
+    let sig_csv = format!("{:?}", decoded.signature);
+    let sig_prefix = format!("{}, {}, {}, {}", decoded.signature[0], decoded.signature[1], decoded.signature[2], decoded.signature[3]);
+    for text in [
+        format!("{b:?}"),
+        format!("{b:#?}"),
+        format!("{decoded:?}"),
+        format!("{decoded:#?}"),
+        format!("{verified:?}"),
+        format!("{verified:#?}"),
+        format!("{signed_ticket:?}"),
+        format!("{signed_ticket:#?}"),
+    ] {
+        assert!(!text.contains(&nonce_csv), "leaked nonce array: {text}");
+        assert!(!text.contains(&sig_csv), "leaked signature array: {text}");
+        assert!(!text.contains(&sig_prefix), "leaked signature prefix: {text}");
+        for byte in ["211", "213", "217", "219", "241", "243", "247", "249"] {
+            assert!(!text.contains(byte), "leaked nonce byte {byte}: {text}");
+        }
+    }
+    assert!(format!("{b:?}").contains("nonce: \"[redacted]\""));
+    assert!(format!("{decoded:?}").contains("signature: \"[redacted]\""));
+    assert!(format!("{verified:?}").contains("nonce: \"[redacted]\""));
+}

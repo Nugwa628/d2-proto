@@ -161,12 +161,31 @@ fn realm_identity_proof_rejects_malformed_bodies() {
 
 #[test]
 fn realm_identity_proof_debug_redacts_secrets() {
-    let msg: BncsClient = bc::RealmIdentityProof { token: vec![0xde, 0xad, 0xbe, 0xef, 0x77], machine_hash: [0x5a; 32], proof: vec![0xca, 0xfe, 0x42] }.into();
-    for text in [format!("{msg:?}"), format!("{msg:#?}"), format!("{:?}", bc::RealmIdentityProof { token: vec![0xde, 0xad], machine_hash: [0x5a; 32], proof: vec![0xca, 0xfe] })] {
+    let proof_msg = bc::RealmIdentityProof {
+        token: vec![0xde, 0xad, 0xbe, 0xef, 0x77],
+        machine_hash: [0x5a; 32],
+        proof: vec![0xca, 0xfe, 0x42],
+    };
+    let framed = bncs_frame(0xe6, &proof_msg.to_body().unwrap()).unwrap();
+    let layout_frame = kbc::BncsClient::decode(&framed).unwrap();
+    let kbc::BncsClientBody::RealmIdentityProof(ref layout_proof) = layout_frame.body else {
+        panic!("expected layout RealmIdentityProof");
+    };
+    let msg: BncsClient = proof_msg.into();
+    for text in [
+        format!("{msg:?}"),
+        format!("{msg:#?}"),
+        format!("{:?}", bc::RealmIdentityProof { token: vec![0xde, 0xad], machine_hash: [0x5a; 32], proof: vec![0xca, 0xfe] }),
+        format!("{layout_proof:?}"),
+        format!("{layout_proof:#?}"),
+        format!("{layout_frame:?}"),
+        format!("{layout_frame:#?}"),
+    ] {
         for secret in ["222", "173", "190", "239", "119", "202", "254", "66", "0xde", "dead", "cafe", "90"] {
             assert!(!text.contains(secret), "{text} leaks {secret}");
         }
         assert!(text.contains("RealmIdentityProof") && text.contains("token_len"), "{text}");
     }
     assert!(format!("{msg:?}").contains("token_len: 5") && format!("{msg:?}").contains("proof_len: 3"));
+    assert!(format!("{layout_proof:?}").contains("token_len: 5") && format!("{layout_proof:?}").contains("proof_len: 3"));
 }

@@ -72,6 +72,7 @@ struct Attr {
     cond: Option<Expr>,
     enum_name: Option<String>,
     valid: Vec<(String, Expr)>,
+    redact: bool,
     doc: String,
 }
 
@@ -185,9 +186,9 @@ fn attr(v: &Value, what: &str) -> Result<Attr, String> {
     let t = table(v, what)?;
     let id = t.get("id").and_then(Value::as_str).ok_or_else(|| format!("{what}: no id"))?.to_string();
     let what = format!("{what}.{id}");
-    const KNOWN: [&str; 18] = [
+    const KNOWN: [&str; 19] = [
         "id", "type", "size", "size-eos", "terminator", "eos-error", "encoding", "contents", "repeat", "repeat-expr",
-        "repeat-until", "if", "enum", "valid", "doc", "doc-ref", "width", "rust-type",
+        "repeat-until", "if", "enum", "valid", "doc", "doc-ref", "width", "rust-type", "redact",
     ];
     if let Some(k) = t.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         return Err(format!("{what}: unsupported key {k}"));
@@ -290,7 +291,12 @@ fn attr(v: &Value, what: &str) -> Result<Attr, String> {
     if matches!(kind, Kind::Bytes) && size.is_none() && !size_eos {
         return Err(format!("{what}: bytes without a size"));
     }
-    Ok(Attr { id, kind, size, size_eos, repeat, cond, enum_name, valid, doc: doc_of(t) })
+    let redact = match t.get("redact") {
+        None => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(_) => return Err(format!("{what}: redact: a boolean expected")),
+    };
+    Ok(Attr { id, kind, size, size_eos, repeat, cond, enum_name, valid, redact, doc: doc_of(t) })
 }
 
 fn type_spec(name: &str, t: &toml::Table, what: &str) -> Result<TypeSpec, String> {
@@ -648,8 +654,13 @@ impl Gen<'_> {
 
     fn gen_type(&self, t: &TypeSpec, is_root: bool, out: &mut Vec<String>) -> Result<(), String> {
         let name = self.struct_name(t);
+        let has_redacted = t.seq.iter().any(|a| a.redact);
         doc_lines(&t.doc, "", out);
-        out.push("#[derive(Clone, Debug, Default, PartialEq, Eq)]".into());
+        if has_redacted {
+            out.push("#[derive(Clone, Default, PartialEq, Eq)]".into());
+        } else {
+            out.push("#[derive(Clone, Debug, Default, PartialEq, Eq)]".into());
+        }
         out.push(format!("pub struct {name} {{"));
         for a in &t.seq {
             if matches!(a.kind, Kind::Contents(_)) {
@@ -678,6 +689,42 @@ impl Gen<'_> {
             }
         }
         out.push("}".into());
+        if has_redacted {
+            out.push(String::new());
+            out.push(format!("impl std::fmt::Debug for {name} {{"));
+            out.push("    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {".into());
+            out.push(format!("        let mut s = f.debug_struct({name:?});"));
+            for a in &t.seq {
+                if matches!(a.kind, Kind::Contents(_)) {
+                    continue;
+                }
+                let f_ident = ident(&a.id);
+                if a.redact {
+                    if matches!(a.kind, Kind::Bytes) && matches!(a.repeat, Repeat::No) && a.cond.is_none() {
+                        out.push(format!("        s.field(\"{}_len\", &self.{f_ident}.len());", a.id));
+                    } else {
+                        out.push(format!("        s.field(\"{}\", &\"[redacted]\");", a.id));
+                    }
+                } else {
+                    out.push(format!("        s.field(\"{}\", &self.{f_ident});", a.id));
+                }
+                if a.keeps_rest() {
+                    out.push(format!("        s.field(\"{}_rest\", &self.{}_rest);", a.id, a.id));
+                }
+                if a.unterminated() {
+                    out.push(format!("        s.field(\"{}_unterminated\", &self.{}_unterminated);", a.id, a.id));
+                }
+            }
+            if is_root {
+                out.push("        s.field(\"trailing\", &self.trailing);".into());
+                if self.s.tables {
+                    out.push("        s.field(\"pad_bits\", &self.pad_bits);".into());
+                }
+            }
+            out.push("        s.finish_non_exhaustive()".into());
+            out.push("    }".into());
+            out.push("}".into());
+        }
         out.push(String::new());
 
         // Switch enums.

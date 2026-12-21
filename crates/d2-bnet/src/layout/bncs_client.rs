@@ -2102,7 +2102,7 @@ impl ExtraWork {
 /// 0xE6 RealmIdentityProof, client to server, version 1, kind 1: the Battle.net identity presentation (token, machine
 /// hash, proof) bound to this connection's channel, answering the server's challenge (bncs_server). Optional gateway
 /// extension. The token is a secret and is never logged.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RealmIdentityProof {
     pub version: u8,
     pub kind: u8,
@@ -2111,6 +2111,20 @@ pub struct RealmIdentityProof {
     pub machine_hash: Vec<u8>,
     pub len_proof: u16,
     pub proof: Vec<u8>,
+}
+
+impl std::fmt::Debug for RealmIdentityProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("RealmIdentityProof");
+        s.field("version", &self.version);
+        s.field("kind", &self.kind);
+        s.field("len_token", &self.len_token);
+        s.field("token_len", &self.token.len());
+        s.field("machine_hash_len", &self.machine_hash.len());
+        s.field("len_proof", &self.len_proof);
+        s.field("proof_len", &self.proof.len());
+        s.finish_non_exhaustive()
+    }
 }
 
 impl RealmIdentityProof {

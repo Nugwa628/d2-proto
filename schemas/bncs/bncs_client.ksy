@@ -509,14 +509,17 @@ types:
           max: 4096
       - id: token
         size: len_token
+        redact: true
       - id: machine_hash
         size: 32
+        redact: true
       - id: len_proof
         type: u2
         valid:
           max: 1024
       - id: proof
         size: len_proof
+        redact: true
 enums:
   sid:
     0x00: keep_alive
