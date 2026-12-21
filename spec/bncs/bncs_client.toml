@@ -79,6 +79,7 @@ switch-on = "opcode"
 "sid::auth_account_upgrade_proof" = "auth_account_upgrade_proof"
 "sid::report_crash" = "report_crash"
 "sid::realm_identity_proof" = "realm_identity_proof"
+"sid::enroll_community_node" = "enroll_community_node"
 "sid::extra_work" = "extra_work"
 
 [enums.sid]
@@ -132,6 +133,7 @@ switch-on = "opcode"
 0x5d = "report_crash"
 0x65 = "friends_list"
 0xe6 = "realm_identity_proof"
+0xe7 = "enroll_community_node"
 
 [[types.get_adv_list_ex.seq]]
 id = "game_type"
@@ -855,3 +857,51 @@ max = 8192
 id = "proof"
 size = "len_proof"
 redact = true
+
+[types.enroll_community_node]
+doc = "0xE7 EnrollCommunityNode, client to server, version 1: request community game node enrollment."
+
+[[types.enroll_community_node.seq]]
+id = "version"
+type = "u1"
+valid = 1
+
+[[types.enroll_community_node.seq]]
+id = "node_fp"
+size = 32
+
+[[types.enroll_community_node.seq]]
+id = "region_len"
+type = "u1"
+
+[types.enroll_community_node.seq.valid]
+min = 1
+max = 16
+
+[[types.enroll_community_node.seq]]
+id = "region"
+size = "region_len"
+
+[[types.enroll_community_node.seq]]
+id = "label_len"
+type = "u1"
+
+[types.enroll_community_node.seq.valid]
+min = 1
+max = 48
+
+[[types.enroll_community_node.seq]]
+id = "label"
+size = "label_len"
+
+[[types.enroll_community_node.seq]]
+id = "max_seats"
+type = "u2"
+
+[types.enroll_community_node.seq.valid]
+min = 1
+max = 256
+
+[[types.enroll_community_node.seq]]
+id = "mod_manifest_sha256"
+size = 32

@@ -4,6 +4,9 @@
 //! apps/realmd/bncs.zig writes (open-source server implementation). Where realmd sends a
 //! shorter form, the trailing fields are `Option`s.
 
+use std::fmt;
+
+use super::mcp_client::{check_utf8_no_ctrl, read_utf8_u8};
 use super::wire::{
     Body, CBytes, Field, Ipv4, PortBe, Reader, Rest, WireError, WireResult, Writer, count_u8,
     count_u16, count_u32, dispatch, get_count, message, put_all,
@@ -599,6 +602,174 @@ impl Body for RealmIdentityProof {
     }
 }
 
+pub const ENROLL_COMMUNITY_NODE_ID: u8 = 0xe7;
+pub const ENROLL_COMMUNITY_NODE_VERSION: u8 = 1;
+pub const ENROLL_COMMUNITY_NODE_STATUS_OK: u8 = 0;
+pub const ENROLL_COMMUNITY_NODE_STATUS_ERR: u8 = 1;
+pub const MAX_ENROLL_NODE_ID_LEN: usize = 64;
+pub const MAX_ENROLL_ENDPOINT_LEN: usize = 255;
+pub const MAX_ENROLL_BUNDLE_LEN: usize = 4096;
+pub const MAX_ENROLL_MESSAGE_LEN: usize = 255;
+pub const MAX_ENROLL_SEATS: u16 = 256;
+
+/// Error code for an 0xE7 EnrollCommunityNode refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum EnrollCommunityNodeError {
+    IdentityRequired = 1,
+    ManifestMismatch = 2,
+    RateLimited = 3,
+    InvalidRegion = 4,
+    InvalidLabel = 5,
+    InvalidMaxSeats = 6,
+    NodeLimitReached = 7,
+    AccountBanned = 8,
+    Disabled = 9,
+    InternalError = 10,
+}
+
+impl EnrollCommunityNodeError {
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn from_u32(code: u32) -> Option<Self> {
+        Some(match code {
+            1 => Self::IdentityRequired,
+            2 => Self::ManifestMismatch,
+            3 => Self::RateLimited,
+            4 => Self::InvalidRegion,
+            5 => Self::InvalidLabel,
+            6 => Self::InvalidMaxSeats,
+            7 => Self::NodeLimitReached,
+            8 => Self::AccountBanned,
+            9 => Self::Disabled,
+            10 => Self::InternalError,
+            _ => return None,
+        })
+    }
+}
+
+/// 0xE7, version 1, server to client: community node enrollment grant or refusal.
+#[derive(Clone, PartialEq, Eq)]
+pub enum EnrollCommunityNode {
+    Ok {
+        node_id: String,
+        gsid: u16,
+        expires_at_unix: u64,
+        hub_endpoint: String,
+        hub_fp: [u8; 32],
+        ticket_verify_key: [u8; 32],
+        bundle: String,
+    },
+    Err {
+        code: EnrollCommunityNodeError,
+        message: String,
+    },
+}
+
+impl fmt::Debug for EnrollCommunityNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok { node_id, gsid, expires_at_unix, hub_endpoint, hub_fp, ticket_verify_key, bundle } => {
+                let redacted_bundle = format!("<redacted {} bytes>", bundle.len());
+                f.debug_struct("EnrollCommunityNode::Ok")
+                    .field("node_id", node_id)
+                    .field("gsid", gsid)
+                    .field("expires_at_unix", expires_at_unix)
+                    .field("hub_endpoint", hub_endpoint)
+                    .field("hub_fp_len", &hub_fp.len())
+                    .field("ticket_verify_key_len", &ticket_verify_key.len())
+                    .field("bundle", &redacted_bundle)
+                    .finish()
+            }
+            Self::Err { code, message } => {
+                f.debug_struct("EnrollCommunityNode::Err").field("code", code).field("message", message).finish()
+            }
+        }
+    }
+}
+
+impl Body for EnrollCommunityNode {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        match self {
+            Self::Ok { node_id, gsid, expires_at_unix, hub_endpoint, hub_fp, ticket_verify_key, bundle } => {
+                check_utf8_no_ctrl(node_id, 1, MAX_ENROLL_NODE_ID_LEN, "node_id")?;
+                if *gsid == 0 {
+                    return Err(WireError::InvalidValue { field: "gsid" });
+                }
+                check_utf8_no_ctrl(hub_endpoint, 1, MAX_ENROLL_ENDPOINT_LEN, "hub_endpoint")?;
+                if bundle.len() > MAX_ENROLL_BUNDLE_LEN || bundle.as_bytes().contains(&0) {
+                    return Err(WireError::InvalidValue { field: "bundle" });
+                }
+                let bundle_len = count_u16(bundle.len(), "bundle")?;
+                w.u8(ENROLL_COMMUNITY_NODE_VERSION);
+                w.u8(ENROLL_COMMUNITY_NODE_STATUS_OK);
+                w.u8(node_id.len() as u8);
+                w.bytes(node_id.as_bytes());
+                w.u16(*gsid);
+                w.u64(*expires_at_unix);
+                w.u8(hub_endpoint.len() as u8);
+                w.bytes(hub_endpoint.as_bytes());
+                w.bytes(hub_fp);
+                w.bytes(ticket_verify_key);
+                w.u16(bundle_len);
+                w.bytes(bundle.as_bytes());
+            }
+            Self::Err { code, message } => {
+                if message.len() > MAX_ENROLL_MESSAGE_LEN || message.as_bytes().contains(&0) {
+                    return Err(WireError::InvalidValue { field: "message" });
+                }
+                w.u8(ENROLL_COMMUNITY_NODE_VERSION);
+                w.u8(ENROLL_COMMUNITY_NODE_STATUS_ERR);
+                w.u32(code.as_u32());
+                w.u8(message.len() as u8);
+                w.bytes(message.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        if r.u8("version")? != ENROLL_COMMUNITY_NODE_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        match r.u8("status")? {
+            ENROLL_COMMUNITY_NODE_STATUS_OK => {
+                let node_id = read_utf8_u8(r, 1, MAX_ENROLL_NODE_ID_LEN, true, "node_id_len", "node_id")?;
+                let gsid = r.u16("gsid")?;
+                if gsid == 0 {
+                    return Err(WireError::InvalidValue { field: "gsid" });
+                }
+                let expires_at_unix = r.u64("expires_at_unix")?;
+                let hub_endpoint =
+                    read_utf8_u8(r, 1, MAX_ENROLL_ENDPOINT_LEN, true, "hub_endpoint_len", "hub_endpoint")?;
+                let hub_fp = r.array("hub_fp")?;
+                let ticket_verify_key = r.array("ticket_verify_key")?;
+                let bundle_len = usize::from(r.u16("bundle_len")?);
+                if bundle_len > MAX_ENROLL_BUNDLE_LEN {
+                    return Err(WireError::InvalidValue { field: "bundle_len" });
+                }
+                let bundle_bytes = r.bytes(bundle_len, "bundle")?;
+                if bundle_bytes.contains(&0) {
+                    return Err(WireError::InvalidValue { field: "bundle" });
+                }
+                let bundle = std::str::from_utf8(bundle_bytes)
+                    .map_err(|_| WireError::InvalidValue { field: "bundle" })?
+                    .to_owned();
+                Ok(Self::Ok { node_id, gsid, expires_at_unix, hub_endpoint, hub_fp, ticket_verify_key, bundle })
+            }
+            ENROLL_COMMUNITY_NODE_STATUS_ERR => {
+                let code = EnrollCommunityNodeError::from_u32(r.u32("code")?)
+                    .ok_or(WireError::InvalidValue { field: "code" })?;
+                let message = read_utf8_u8(r, 0, MAX_ENROLL_MESSAGE_LEN, false, "message_len", "message")?;
+                Ok(Self::Err { code, message })
+            }
+            _ => Err(WireError::InvalidValue { field: "status" }),
+        }
+    }
+}
+
 dispatch!(
     /// Every server-to-client BNCS message this codec models.
     BncsServer {
@@ -649,5 +820,6 @@ dispatch!(
         0x68 => FriendsRemove,
         0x69 => FriendsPosition,
         0xe6 => RealmIdentityProof,
+        0xe7 => EnrollCommunityNode,
     }
 );

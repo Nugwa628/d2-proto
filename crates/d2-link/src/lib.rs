@@ -5,12 +5,18 @@ use std::io;
 
 use sha2::{Digest, Sha256};
 
+pub mod audit;
 pub mod bundle;
 pub mod clock;
 pub mod control;
 pub mod streams;
 mod wire;
 
+pub use audit::{
+    AUDIT_GENESIS_HASH, AUDIT_PAYLOAD_VERSION, AuditChainBuilder, AuditChainError,
+    AuditChainVerifier, AuditEvent, AuditEventKind, MAX_AUDIT_CHARACTER_LEN, MAX_AUDIT_DETAIL_LEN,
+    VerifiedAuditEntry,
+};
 pub use bundle::LinkBundle;
 #[cfg(any(all(target_os = "linux", target_pointer_width = "64"), windows))]
 pub use clock::SystemFenceClock;
@@ -18,7 +24,10 @@ pub use clock::{
     AuthClock, FenceClock, FenceTracker, HubOffsetEwma, MonotonicFenceClock, StartupHold,
     SystemAuthClock, VirtualAuthClock, VirtualFenceClock,
 };
-pub use control::{ControlFrame, read_control_frame, write_control_frame};
+pub use control::{
+    ControlFrame, HeartbeatAck, PunchHint, SeatOffer, Welcome, read_control_frame,
+    write_control_frame,
+};
 pub use streams::{JournalRecord, SaveGroup, SeatRecord};
 
 pub const LINK_PROTOCOL_VERSION: u16 = 1;

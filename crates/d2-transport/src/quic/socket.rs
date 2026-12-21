@@ -8,11 +8,18 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
+use std::time::Instant;
 
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::io::Interest;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
+
+use super::reach::{
+    PUNCH_PACKET_LEN, PunchConfig, PunchDirection, PunchOutcome, compute_punch_mac, ct_eq, encode_punch_packet,
+    is_punch_header,
+};
+use super::{Either, race};
 
 /// `EMSGSIZE`, then the per-destination errors: `EPERM`, `EACCES`, `EAFNOSUPPORT`, `ENETUNREACH`, `EHOSTUNREACH`.
 #[cfg(windows)]
@@ -30,6 +37,26 @@ fn is_per_datagram_send_error(error: &io::Error) -> bool {
     ) || error.raw_os_error().is_some_and(|code| PASS_THROUGH.contains(&code))
 }
 
+struct PunchWaiter {
+    id: u64,
+    expected_mac: [u8; 16],
+    sender: Option<oneshot::Sender<SocketAddr>>,
+}
+
+/// Removes a registered `D2PN` punch waiter from its [`WatchedUdpSocket`] on drop.
+pub struct PunchGuard<'a> {
+    socket: &'a WatchedUdpSocket,
+    id: u64,
+}
+
+impl Drop for PunchGuard<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self.socket.punch_waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.retain(|waiter| waiter.id != self.id);
+        self.socket.has_punch_waiters.store(!waiters.is_empty(), Ordering::Release);
+    }
+}
+
 /// Records socket-level OS send errors (reporting `Ok`; `WouldBlock` and per-datagram errors are not recorded) and
 /// the receive failure that ends quinn.
 pub struct WatchedUdpSocket {
@@ -43,6 +70,9 @@ pub struct WatchedUdpSocket {
     inject_recv_error: AtomicBool,
     recv_failure: Mutex<Option<String>>,
     notify: Arc<Notify>,
+    has_punch_waiters: AtomicBool,
+    next_punch_id: AtomicU64,
+    punch_waiters: Mutex<Vec<PunchWaiter>>,
 }
 
 impl WatchedUdpSocket {
@@ -83,6 +113,9 @@ impl WatchedUdpSocket {
             inject_recv_error: AtomicBool::new(false),
             recv_failure: Mutex::new(None),
             notify: Arc::new(Notify::new()),
+            has_punch_waiters: AtomicBool::new(false),
+            next_punch_id: AtomicU64::new(1),
+            punch_waiters: Mutex::new(Vec::new()),
         }))
     }
 
@@ -162,6 +195,177 @@ impl WatchedUdpSocket {
     fn within_send_budget(&self) -> bool {
         self.send_budget.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1)).is_ok()
     }
+
+    /// Registers a `D2PN` punch waiter matching `expected_mac` in constant time until notified or dropped.
+    pub fn register_punch_waiter(&self, expected_mac: [u8; 16]) -> (PunchGuard<'_>, oneshot::Receiver<SocketAddr>) {
+        let (tx, rx) = oneshot::channel();
+        let id = self.next_punch_id.fetch_add(1, Ordering::Relaxed);
+        let mut waiters = self.punch_waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.push(PunchWaiter { id, expected_mac, sender: Some(tx) });
+        self.has_punch_waiters.store(true, Ordering::Release);
+        drop(waiters);
+        (PunchGuard { socket: self, id }, rx)
+    }
+
+    /// Sends one 24-byte `D2PN` datagram directly on the UDP socket without tripping the rebind watchdog.
+    pub fn send_punch_datagram(&self, addr: SocketAddr, packet: &[u8; PUNCH_PACKET_LEN]) -> io::Result<()> {
+        if self.drop_sends.load(Ordering::Acquire) || !self.within_send_budget() {
+            return Ok(());
+        }
+        let target = self.map_punch_target(addr);
+        let transmit = Transmit { destination: target, ecn: None, contents: packet, segment_size: None, src_ip: None };
+        match self.state.try_send((&self.io).into(), &transmit) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) if is_per_datagram_send_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn map_punch_target(&self, addr: SocketAddr) -> SocketAddr {
+        match self.io.local_addr() {
+            Ok(SocketAddr::V6(_)) => crate::udp::ensure_ipv6(addr),
+            Ok(SocketAddr::V4(_)) => crate::udp::canonical_addr(addr),
+            Err(_) => addr,
+        }
+    }
+
+    async fn send_punch_datagram_async(&self, addr: SocketAddr, packet: &[u8; PUNCH_PACKET_LEN]) -> io::Result<()> {
+        if self.drop_sends.load(Ordering::Acquire) || !self.within_send_budget() {
+            return Ok(());
+        }
+        let target = self.map_punch_target(addr);
+        let transmit = Transmit { destination: target, ecn: None, contents: packet, segment_size: None, src_ip: None };
+        for attempt in 0..2 {
+            match self.state.try_send((&self.io).into(), &transmit) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if attempt == 0 {
+                        self.io.writable().await?;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(error) if is_per_datagram_send_error(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends an authenticated `D2PN` burst to `peer` while waiting for a verified reciprocal punch.
+    pub async fn punch_and_wait_async(
+        &self,
+        peer: SocketAddr,
+        ticket_nonce: &[u8],
+        outbound_dir: PunchDirection,
+        config: PunchConfig,
+    ) -> io::Result<PunchOutcome> {
+        if config.burst_count == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "punch burst_count must be at least 1"));
+        }
+        let expected_mac = compute_punch_mac(ticket_nonce, outbound_dir.opposite());
+        let (_guard, mut rx) = self.register_punch_waiter(expected_mac);
+        let packet = encode_punch_packet(ticket_nonce, outbound_dir);
+        let start = Instant::now();
+        let mut packets_sent = 0usize;
+
+        if !config.initial_delay.is_zero()
+            && let Either::Left(Ok(from)) = race(&mut rx, tokio::time::sleep(config.initial_delay)).await
+        {
+            let _ = self.send_punch_datagram_async(from, &packet).await;
+            packets_sent += 1;
+            return Ok(PunchOutcome::PeerVerified { from, packets_sent, elapsed: start.elapsed() });
+        }
+
+        for _ in 0..config.burst_count {
+            self.send_punch_datagram_async(peer, &packet).await?;
+            packets_sent += 1;
+            if let Either::Left(Ok(from)) = race(&mut rx, tokio::time::sleep(config.interval)).await {
+                // Send one reciprocal punch so a peer that registered after our earlier packet also wakes up.
+                let _ = self.send_punch_datagram_async(from, &packet).await;
+                packets_sent += 1;
+                return Ok(PunchOutcome::PeerVerified { from, packets_sent, elapsed: start.elapsed() });
+            }
+        }
+
+        Ok(PunchOutcome::BurstCompleted { packets_sent, elapsed: start.elapsed() })
+    }
+
+    fn deliver_punch(&self, mac: &[u8], from: SocketAddr) {
+        let mut matched = Vec::new();
+        {
+            let mut waiters = self.punch_waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for waiter in waiters.iter_mut() {
+                if ct_eq(mac, &waiter.expected_mac)
+                    && let Some(sender) = waiter.sender.take()
+                {
+                    matched.push(sender);
+                }
+            }
+            waiters.retain(|waiter| waiter.sender.is_some());
+            self.has_punch_waiters.store(!waiters.is_empty(), Ordering::Release);
+        }
+        for sender in matched {
+            let _ = sender.send(from);
+        }
+    }
+
+    fn filter_punch_datagrams(&self, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta], count: usize) -> usize {
+        let mut dst = 0;
+        for src in 0..count {
+            let mut entry = meta[src];
+            let valid_len = entry.len.min(bufs[src].len());
+            if entry.stride > 0 && valid_len > entry.stride {
+                // GRO-coalesced buffer: inspect every segment of size `stride` (final segment may be shorter).
+                let from = crate::udp::canonical_addr(entry.addr);
+                let mut kept_len = 0usize;
+                let mut pos = 0usize;
+                while pos < valid_len {
+                    let seg_end = (pos + entry.stride).min(valid_len);
+                    let seg = &bufs[src][pos..seg_end];
+                    if seg.len() == PUNCH_PACKET_LEN && is_punch_header(seg) {
+                        let mut mac = [0u8; 16];
+                        mac.copy_from_slice(&seg[8..PUNCH_PACKET_LEN]);
+                        self.deliver_punch(&mac, from);
+                    } else {
+                        if kept_len != pos {
+                            bufs[src].copy_within(pos..seg_end, kept_len);
+                        }
+                        kept_len += seg_end - pos;
+                    }
+                    pos = seg_end;
+                }
+                if kept_len == 0 {
+                    continue;
+                }
+                entry.len = kept_len;
+                entry.stride = entry.stride.min(kept_len);
+                if dst != src {
+                    let (head, tail) = bufs.split_at_mut(src);
+                    head[dst][..kept_len].copy_from_slice(&tail[0][..kept_len]);
+                }
+                meta[dst] = entry;
+                dst += 1;
+                continue;
+            }
+
+            let is_punch = valid_len == PUNCH_PACKET_LEN && is_punch_header(&bufs[src][..PUNCH_PACKET_LEN]);
+            if is_punch {
+                let mut mac = [0u8; 16];
+                mac.copy_from_slice(&bufs[src][8..PUNCH_PACKET_LEN]);
+                self.deliver_punch(&mac, crate::udp::canonical_addr(entry.addr));
+                continue;
+            }
+            if dst != src {
+                let (head, tail) = bufs.split_at_mut(src);
+                head[dst][..valid_len].copy_from_slice(&tail[0][..valid_len]);
+                meta[dst] = entry;
+            }
+            dst += 1;
+        }
+        dst
+    }
 }
 
 impl fmt::Debug for WatchedUdpSocket {
@@ -219,7 +423,16 @@ impl AsyncUdpSocket for WatchedUdpSocket {
                 self.state.recv((&self.io).into(), bufs, meta)
             });
             match result {
-                Ok(count) => return Poll::Ready(Ok(count)),
+                Ok(count) => {
+                    if count > 0 && self.has_punch_waiters.load(Ordering::Acquire) {
+                        let remaining = self.filter_punch_datagrams(bufs, meta, count);
+                        if remaining == 0 {
+                            continue;
+                        }
+                        return Poll::Ready(Ok(remaining));
+                    }
+                    return Poll::Ready(Ok(count));
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => {
                     // quinn's driver skips ConnectionReset and stops on every other receive error.
@@ -323,5 +536,81 @@ mod tests {
         assert_eq!(peer.recv(&mut buf).unwrap(), 32);
         peer.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
         assert!(peer.recv(&mut buf).is_err(), "datagrams over the budget are discarded");
+    }
+
+    #[test]
+    fn filter_punch_datagrams_handles_gro_coalesced_and_mixed_batches() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let socket = WatchedUdpSocket::bind_dual("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer_addr: SocketAddr = "[::ffff:198.51.100.7]:5000".parse().unwrap();
+        let expected_canonical: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+
+        let p1 = encode_punch_packet(b"nonce-1", PunchDirection::NodeToClient);
+        let p2 = encode_punch_packet(b"nonce-2", PunchDirection::NodeToClient);
+
+        // Case 1: Pure multi-D2PN GRO buffer (len = 48, stride = 24).
+        let (_g1, mut rx1) = socket.register_punch_waiter(compute_punch_mac(b"nonce-1", PunchDirection::NodeToClient));
+        let (_g2, mut rx2) = socket.register_punch_waiter(compute_punch_mac(b"nonce-2", PunchDirection::NodeToClient));
+        let mut raw0 = [0u8; 128];
+        raw0[..24].copy_from_slice(&p1);
+        raw0[24..48].copy_from_slice(&p2);
+        let mut bufs = [IoSliceMut::new(&mut raw0)];
+        let mut meta = [RecvMeta { addr: peer_addr, len: 48, stride: 24, ecn: None, dst_ip: None }];
+        let kept = socket.filter_punch_datagrams(&mut bufs, &mut meta, 1);
+        assert_eq!(kept, 0);
+        assert_eq!(rx1.try_recv().unwrap(), expected_canonical);
+        assert_eq!(rx2.try_recv().unwrap(), expected_canonical);
+
+        // Case 2: Mixed GRO buffer (stride = 24): [D2PN_1, non_punch_24, D2PN_2, non_punch_10] + trailing slot.
+        let (_g3, mut rx3) = socket.register_punch_waiter(compute_punch_mac(b"nonce-1", PunchDirection::NodeToClient));
+        let (_g4, mut rx4) = socket.register_punch_waiter(compute_punch_mac(b"nonce-2", PunchDirection::NodeToClient));
+        let mut mixed0 = [0u8; 128];
+        let mut slot1 = [0u8; 128];
+        let mut slot2 = [0u8; 128];
+        mixed0[..24].copy_from_slice(&p1);
+        mixed0[24..48].fill(0xAA);
+        mixed0[48..72].copy_from_slice(&p2);
+        mixed0[72..82].fill(0xBB);
+        // Slot 1: stride 40, [non_punch_40, D2PN_1 (trailing 24-byte segment)].
+        slot1[..40].fill(0xCC);
+        slot1[40..64].copy_from_slice(&p1);
+        // Slot 2: pure single D2PN stripped before trailing non-punch? Actually slot 2 is plain non-punch.
+        slot2[..12].fill(0xDD);
+
+        let mut bufs = [IoSliceMut::new(&mut mixed0), IoSliceMut::new(&mut slot1), IoSliceMut::new(&mut slot2)];
+        let mut meta = [
+            RecvMeta { addr: peer_addr, len: 82, stride: 24, ecn: None, dst_ip: None },
+            RecvMeta { addr: peer_addr, len: 64, stride: 40, ecn: None, dst_ip: None },
+            RecvMeta { addr: peer_addr, len: 12, stride: 12, ecn: None, dst_ip: None },
+        ];
+        let kept = socket.filter_punch_datagrams(&mut bufs, &mut meta, 3);
+        assert_eq!(kept, 3);
+        assert_eq!(meta[0].len, 34);
+        assert_eq!(meta[0].stride, 24);
+        assert_eq!(&bufs[0][..24], &[0xAA; 24]);
+        assert_eq!(&bufs[0][24..34], &[0xBB; 10]);
+        assert_eq!(meta[1].len, 40);
+        assert_eq!(meta[1].stride, 40);
+        assert_eq!(&bufs[1][..40], &[0xCC; 40]);
+        assert_eq!(meta[2].len, 12);
+        assert_eq!(&bufs[2][..12], &[0xDD; 12]);
+        assert_eq!(rx3.try_recv().unwrap(), expected_canonical);
+        assert_eq!(rx4.try_recv().unwrap(), expected_canonical);
+    }
+
+    #[test]
+    fn send_punch_datagram_folds_v4_mapped_target_on_v4_socket() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let socket = WatchedUdpSocket::bind_dual("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mapped = crate::udp::ensure_ipv6(peer.local_addr().unwrap());
+        let packet = encode_punch_packet(b"mapped-test", PunchDirection::ClientToNode);
+        socket.send_punch_datagram(mapped, &packet).unwrap();
+        let mut buf = [0u8; 64];
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &packet);
     }
 }

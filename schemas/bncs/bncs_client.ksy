@@ -68,6 +68,7 @@ seq:
         sid::auth_account_upgrade_proof: auth_account_upgrade_proof
         sid::report_crash: report_crash
         sid::realm_identity_proof: realm_identity_proof
+        sid::enroll_community_node: enroll_community_node
         sid::extra_work: extra_work
 types:
   get_adv_list_ex:
@@ -520,6 +521,35 @@ types:
       - id: proof
         size: len_proof
         redact: true
+  enroll_community_node:
+    doc: '0xE7 EnrollCommunityNode, client to server, version 1: request community game node enrollment.'
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: node_fp
+        size: 32
+      - id: region_len
+        type: u1
+        valid:
+          min: 1
+          max: 16
+      - id: region
+        size: region_len
+      - id: label_len
+        type: u1
+        valid:
+          min: 1
+          max: 48
+      - id: label
+        size: label_len
+      - id: max_seats
+        type: u2
+        valid:
+          min: 1
+          max: 256
+      - id: mod_manifest_sha256
+        size: 32
 enums:
   sid:
     0x00: keep_alive
@@ -572,3 +602,4 @@ enums:
     0x5d: report_crash
     0x65: friends_list
     0xe6: realm_identity_proof
+    0xe7: enroll_community_node

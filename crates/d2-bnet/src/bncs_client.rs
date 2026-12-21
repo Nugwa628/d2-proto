@@ -471,9 +471,11 @@ message!(
 );
 
 pub use super::bncs_server::{
-    REALM_IDENTITY_KIND_CHALLENGE, REALM_IDENTITY_KIND_PROOF, REALM_IDENTITY_KIND_RESULT, REALM_IDENTITY_PROOF_ID,
-    REALM_IDENTITY_PROOF_VERSION,
+    ENROLL_COMMUNITY_NODE_ID, ENROLL_COMMUNITY_NODE_VERSION, MAX_ENROLL_SEATS, REALM_IDENTITY_KIND_CHALLENGE,
+    REALM_IDENTITY_KIND_PROOF, REALM_IDENTITY_KIND_RESULT, REALM_IDENTITY_PROOF_ID, REALM_IDENTITY_PROOF_VERSION,
 };
+use super::mcp_client::{check_region_id, check_utf8_no_ctrl, read_region_id, read_utf8_u8};
+use super::mcp_server::MAX_REGION_LABEL_LEN;
 /// A token holds at most this many bytes.
 pub const MAX_IDENTITY_TOKEN_LEN: usize = 4096;
 /// A proof holds at most this many bytes (covers `bnet_crypt_vm::PROOF_SIZE = 4125`).
@@ -536,6 +538,50 @@ impl Body for RealmIdentityProof {
     }
 }
 
+/// 0xE7, version 1, client to server: request enrollment for a community game node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollCommunityNode {
+    pub node_fp: [u8; 32],
+    pub region: String,
+    pub label: String,
+    pub max_seats: u16,
+    pub mod_manifest_sha256: [u8; 32],
+}
+
+impl Body for EnrollCommunityNode {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        check_region_id(&self.region, "region")?;
+        check_utf8_no_ctrl(&self.label, 1, MAX_REGION_LABEL_LEN, "label")?;
+        if !(1..=MAX_ENROLL_SEATS).contains(&self.max_seats) {
+            return Err(WireError::InvalidValue { field: "max_seats" });
+        }
+        w.u8(ENROLL_COMMUNITY_NODE_VERSION);
+        w.bytes(&self.node_fp);
+        w.u8(self.region.len() as u8);
+        w.bytes(self.region.as_bytes());
+        w.u8(self.label.len() as u8);
+        w.bytes(self.label.as_bytes());
+        w.u16(self.max_seats);
+        w.bytes(&self.mod_manifest_sha256);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        if r.u8("version")? != ENROLL_COMMUNITY_NODE_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        let node_fp = r.array("node_fp")?;
+        let region = read_region_id(r, false, "region_len", "region")?;
+        let label = read_utf8_u8(r, 1, MAX_REGION_LABEL_LEN, true, "label_len", "label")?;
+        let max_seats = r.u16("max_seats")?;
+        if !(1..=MAX_ENROLL_SEATS).contains(&max_seats) {
+            return Err(WireError::InvalidValue { field: "max_seats" });
+        }
+        let mod_manifest_sha256 = r.array("mod_manifest_sha256")?;
+        Ok(Self { node_fp, region, label, max_seats, mod_manifest_sha256 })
+    }
+}
+
 dispatch!(
     /// Every client-to-server BNCS message this codec models.
     BncsClient {
@@ -589,5 +635,6 @@ dispatch!(
         0x5d => ReportCrash,
         0x65 => FriendsList,
         0xe6 => RealmIdentityProof,
+        0xe7 => EnrollCommunityNode,
     }
 );

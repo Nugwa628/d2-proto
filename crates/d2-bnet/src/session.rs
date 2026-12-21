@@ -51,7 +51,7 @@ use super::frame::{self, Frame, PROTOCOL_BNCS, PROTOCOL_BNFTP};
 use super::hash;
 use super::mcp_client as mc;
 use super::mcp_server as ms;
-pub use super::mcp_server::CharacterAct;
+pub use super::mcp_server::{CharacterAct, GameRegionMeta, RegionBucket};
 use super::statstring::{self, CharacterSummary};
 use super::wire::{Body, WireError};
 
@@ -1481,6 +1481,8 @@ pub struct JoinEndpoint {
     /// The join ticket for the game-server preface, when the gateway issued one.
     pub ticket: Option<Vec<u8>>,
     pub player_hosted: bool,
+    pub region_id: Option<String>,
+    pub host_name: Option<String>,
 }
 
 impl From<ms::JoinGameEndpoint> for JoinEndpoint {
@@ -1491,6 +1493,8 @@ impl From<ms::JoinGameEndpoint> for JoinEndpoint {
             reach: endpoint.reach,
             ticket: Some(endpoint.ticket).filter(|ticket| !ticket.is_empty()),
             player_hosted: endpoint.player_hosted,
+            region_id: None,
+            host_name: None,
         }
     }
 }
@@ -1505,6 +1509,9 @@ pub struct QuicJoinTarget {
     pub node_fp: [u8; 32],
     pub reach: JoinReach,
     pub ticket: Option<Vec<u8>>,
+    pub player_hosted: bool,
+    pub region_id: Option<String>,
+    pub host_name: Option<String>,
 }
 
 #[cfg(feature = "quic")]
@@ -1517,6 +1524,9 @@ impl std::fmt::Debug for QuicJoinTarget {
             .field("node_fp", &self.node_fp)
             .field("reach", &self.reach)
             .field("ticket", &ticket)
+            .field("player_hosted", &self.player_hosted)
+            .field("region_id", &self.region_id)
+            .field("host_name", &self.host_name)
             .finish()
     }
 }
@@ -1524,7 +1534,16 @@ impl std::fmt::Debug for QuicJoinTarget {
 #[cfg(feature = "quic")]
 impl QuicJoinTarget {
     pub fn new(endpoint: Arc<QuicEndpoint>, join: JoinEndpoint) -> Self {
-        Self { endpoint, candidates: join.candidates, node_fp: join.node_fp, reach: join.reach, ticket: join.ticket }
+        Self {
+            endpoint,
+            candidates: join.candidates,
+            node_fp: join.node_fp,
+            reach: join.reach,
+            ticket: join.ticket,
+            player_hosted: join.player_hosted,
+            region_id: join.region_id,
+            host_name: join.host_name,
+        }
     }
 }
 
@@ -1609,6 +1628,8 @@ pub struct McpSession {
     pending_join_request: Option<u16>,
     /// Matching 0xE4 for `pending_join_request`; stale 0xE4 messages are dropped immediately.
     pending_join_endpoint: Option<ms::JoinGameEndpoint>,
+    regions_catalog: Vec<ms::RegionBucket>,
+    game_meta: Vec<ms::GameRegionMeta>,
     #[cfg(feature = "quic")]
     quic_endpoint: Option<Arc<QuicEndpoint>>,
 }
@@ -1631,6 +1652,8 @@ impl McpSession {
             policy: config.policy,
             pending_join_request: None,
             pending_join_endpoint: None,
+            regions_catalog: Vec::new(),
+            game_meta: Vec::new(),
             #[cfg(feature = "quic")]
             quic_endpoint: config.quic_endpoint.clone(),
         }
@@ -1700,6 +1723,15 @@ impl McpSession {
     pub fn queue_position(&self) -> Option<u32> {
         self.queue_position
     }
+    pub fn regions_catalog(&self) -> &[ms::RegionBucket] {
+        &self.regions_catalog
+    }
+    pub fn game_meta(&self) -> &[ms::GameRegionMeta] {
+        &self.game_meta
+    }
+    pub fn next_request_id(&self) -> u16 {
+        self.next_request.wrapping_add(2)
+    }
     pub fn take_unsolicited(&mut self) -> Vec<ms::McpServer> {
         self.unsolicited.drain(..).collect()
     }
@@ -1758,8 +1790,50 @@ impl McpSession {
                     self.pending_join_endpoint = Some(endpoint);
                 }
             }
+            ms::McpServer::RealmRegions(regions) => self.record_realm_regions(regions),
             other => self.unsolicited.push_back(other),
         }
+    }
+
+    fn record_realm_regions(&mut self, regions: ms::RealmRegions) {
+        match regions {
+            ms::RealmRegions::RegionsCatalog { regions } => self.regions_catalog = regions,
+            ms::RealmRegions::GameMeta { entries } => self.game_meta = entries,
+        }
+    }
+
+    /// Sends an 0xE5 CreateGamePreference before the matching MCP_CREATEGAME request.
+    pub fn send_create_game_preference(
+        &mut self,
+        request_id: u16,
+        preferred_region: Option<String>,
+        allow_community: bool,
+        client_rtts: Vec<(String, u16)>,
+    ) -> RealmResult<()> {
+        self.send(
+            mc::RealmRegions::CreateGamePreference { request_id, preferred_region, allow_community, client_rtts }
+                .into(),
+        )
+    }
+
+    /// Requests the 0xE5 RegionsCatalog and caches the reply on the session.
+    pub fn request_regions_catalog(&mut self) -> RealmResult<Vec<ms::RegionBucket>> {
+        const STEP: &str = "regions catalog";
+        self.send(mc::RealmRegions::RequestCatalog.into())?;
+        let deadline = Instant::now() + self.timeout;
+        while Instant::now() < deadline {
+            let ms::McpServer::RealmRegions(reply) = self.wait_for_until(STEP, mc::REALM_REGIONS_ID, deadline)? else {
+                unreachable!()
+            };
+            match reply {
+                ms::RealmRegions::RegionsCatalog { regions } => {
+                    self.regions_catalog = regions.clone();
+                    return Ok(regions);
+                }
+                ms::RealmRegions::GameMeta { entries } => self.game_meta = entries,
+            }
+        }
+        Err(RealmError::Timeout { step: STEP })
     }
 
     /// Services the MCP socket between worker requests, including detecting EOF.
@@ -2023,7 +2097,23 @@ impl McpSession {
             game_name: game.into(),
             character: self.character.clone(),
         };
-        Ok((ticket, endpoint.map(JoinEndpoint::from)))
+        let join = endpoint.map(|ep| {
+            let mut join = JoinEndpoint::from(ep);
+            if let Some(meta) = self
+                .game_meta
+                .iter()
+                .find(|m| m.game_name.eq_ignore_ascii_case(game) && m.player_hosted == join.player_hosted)
+            {
+                if !meta.region_id.is_empty() {
+                    join.region_id = Some(meta.region_id.clone());
+                }
+                if !meta.host_name.is_empty() {
+                    join.host_name = Some(meta.host_name.clone());
+                }
+            }
+            join
+        });
+        Ok((ticket, join))
     }
 
     /// The client endpoint game joins dial from: the gateway's, or one made on first use.
@@ -2117,11 +2207,17 @@ mod quic_join_target_tests {
             node_fp: [7; 32],
             reach: JoinReach::Direct,
             ticket: Some(vec![0xAB; 6]),
-            player_hosted: false,
+            player_hosted: true,
+            region_id: Some("us-east".into()),
+            host_name: Some("host-a".into()),
         };
         let out = format!("{:?}", QuicJoinTarget::new(endpoint, join));
         assert!(
-            out.contains("ticket: Some(\"<redacted 6 bytes>\")") && out.contains("127.0.0.1:4000"),
+            out.contains("ticket: Some(\"<redacted 6 bytes>\")")
+                && out.contains("127.0.0.1:4000")
+                && out.contains("player_hosted: true")
+                && out.contains("region_id: Some(\"us-east\")")
+                && out.contains("host_name: Some(\"host-a\")"),
             "unexpected debug output: {out}"
         );
         assert!(

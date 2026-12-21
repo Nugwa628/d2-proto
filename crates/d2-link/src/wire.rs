@@ -107,6 +107,10 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    pub fn remaining(&self) -> usize {
+        self.rest.len()
+    }
+
     pub fn finish(self) -> LinkResult<()> {
         if self.rest.is_empty() {
             Ok(())

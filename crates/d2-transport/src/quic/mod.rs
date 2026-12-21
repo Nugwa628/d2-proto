@@ -25,17 +25,23 @@ pub mod config;
 pub mod identity;
 pub mod ping;
 pub mod preface;
+pub mod reach;
 pub mod socket;
 pub mod stream;
 pub mod trust;
 
+pub use crate::udp::{discover_global_ipv6_addrs, is_global_unicast_ipv6};
 pub use config::{
     AlpnRole, ClientEndpointConfig, CongestionControl, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_REBIND_COOLDOWN, ServerEndpointConfig,
 };
 pub use identity::Identity;
 pub use ping::{PingClient, PingServer};
-pub use socket::WatchedUdpSocket;
+pub use reach::{
+    PUNCH_MAGIC, PUNCH_PACKET_LEN, PUNCH_VERSION, PunchConfig, PunchDirection, PunchOutcome, compute_punch_mac,
+    encode_punch_packet, is_punch_header, verify_punch_packet,
+};
+pub use socket::{PunchGuard, WatchedUdpSocket};
 pub use stream::{QuicRecvStream, QuicSendStream, QuicStream};
 pub use trust::{
     NodeCertAllowlist, NodeClientVerifier, build_client_tls_config, build_client_tls_config_with_client_auth,
@@ -716,6 +722,23 @@ impl Drop for HandshakeSlot {
     }
 }
 
+/// Orders candidates with responding pings first (lowest RTT, IPv6 winning ties), then silent ones in input order.
+pub fn sort_candidates_by_rtt(
+    candidates: &[SocketAddr],
+    rtts: &[io::Result<Duration>],
+) -> Vec<(SocketAddr, Option<Duration>)> {
+    let mut answered = Vec::new();
+    let mut silent = Vec::new();
+    for (idx, &addr) in candidates.iter().enumerate() {
+        match rtts.get(idx) {
+            Some(Ok(rtt)) => answered.push((addr, *rtt)),
+            _ => silent.push((addr, None)),
+        }
+    }
+    answered.sort_by_key(|&(addr, rtt)| (rtt, !crate::udp::canonical_addr(addr).is_ipv6()));
+    answered.into_iter().map(|(addr, rtt)| (addr, Some(rtt))).chain(silent).collect()
+}
+
 impl QuicEndpoint {
     fn start(
         runtime: Runtime,
@@ -969,7 +992,7 @@ impl QuicEndpoint {
         Ok(QuicConn { inner: Arc::new(ConnHandle { info, incoming: None, uni: None }) })
     }
 
-    /// Pings the candidates, then dials them in preference order, each within the connect timeout.
+    /// Pings candidates, then dials responding ones by lowest RTT (IPv6 winning ties) before silent ones in input order.
     pub fn connect_candidates(
         &self,
         candidates: &[SocketAddr],
@@ -980,16 +1003,26 @@ impl QuicEndpoint {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no candidate addresses"));
         }
         let rtts = self.ping_all(candidates, trust, CANDIDATE_PING_TIMEOUT);
-        let answered = candidates.iter().zip(&rtts).filter_map(|(addr, rtt)| Some((*addr, *rtt.as_ref().ok()?)));
-        let silent = candidates.iter().zip(&rtts).filter(|(_, rtt)| rtt.is_err()).map(|(addr, _)| (*addr, None));
         let mut last_error = None;
-        for (addr, rtt) in answered.map(|(addr, rtt)| (addr, Some(rtt))).chain(silent) {
+        for (addr, rtt) in sort_candidates_by_rtt(candidates, &rtts) {
             match self.connect_timeout(addr, alpn, trust, rtt, self.connect_timeout) {
                 Ok(conn) => return Ok(conn),
                 Err(error) => last_error = Some(error),
             }
         }
         Err(last_error.expect("at least one candidate was dialed"))
+    }
+
+    /// Runs an authenticated `D2PN` UDP hole-punch burst on the current socket and waits for the peer's punch.
+    pub fn punch_and_wait(
+        &self,
+        peer: SocketAddr,
+        ticket_nonce: &[u8],
+        outbound_dir: PunchDirection,
+        config: PunchConfig,
+    ) -> io::Result<PunchOutcome> {
+        let socket = self.socket();
+        self.handle.block_on(socket.punch_and_wait_async(peer, ticket_nonce, outbound_dir, config))
     }
 
     fn ping_future(
@@ -1731,5 +1764,251 @@ mod tests {
         assert!(slots.try_acquire(ip("::ffff:203.0.113.10")).is_none());
         drop(v4_guards);
         assert!(lock(&slots.active).v4.is_empty());
+    }
+
+    #[test]
+    fn sort_candidates_by_rtt_orders_by_rtt_ipv6_tiebreak_stability_and_silent_tail() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let ms = Duration::from_millis;
+        let timeout = || Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+
+        let candidates = vec![
+            sa("192.0.2.1:4000"),
+            sa("192.0.2.2:4000"),
+            sa("[2001:4860::1]:4000"),
+            sa("192.0.2.3:4000"),
+            sa("[2001:4860::2]:4000"),
+            sa("192.0.2.4:4000"),
+            sa("[2001:4860::3]:4000"),
+            sa("192.0.2.5:4000"),
+        ];
+        let rtts = vec![
+            timeout(),
+            Ok(ms(50)),
+            Ok(ms(20)),
+            Ok(ms(20)),
+            Ok(ms(20)),
+            Ok(ms(10)),
+            timeout(),
+            Ok(ms(20)),
+        ];
+
+        let sorted = sort_candidates_by_rtt(&candidates, &rtts);
+        assert_eq!(
+            sorted,
+            vec![
+                (sa("192.0.2.4:4000"), Some(ms(10))),
+                (sa("[2001:4860::1]:4000"), Some(ms(20))),
+                (sa("[2001:4860::2]:4000"), Some(ms(20))),
+                (sa("192.0.2.3:4000"), Some(ms(20))),
+                (sa("192.0.2.5:4000"), Some(ms(20))),
+                (sa("192.0.2.2:4000"), Some(ms(50))),
+                (sa("192.0.2.1:4000"), None),
+                (sa("[2001:4860::3]:4000"), None),
+            ]
+        );
+
+        let tie_candidates = vec![sa("192.0.2.10:4000"), sa("[2001:4860::10]:4000")];
+        let tie_rtts = vec![Ok(ms(15)), Ok(ms(15))];
+        assert_eq!(
+            sort_candidates_by_rtt(&tie_candidates, &tie_rtts),
+            vec![(sa("[2001:4860::10]:4000"), Some(ms(15))), (sa("192.0.2.10:4000"), Some(ms(15)))]
+        );
+
+        let all_silent = sort_candidates_by_rtt(&tie_candidates, &[timeout(), timeout()]);
+        assert_eq!(all_silent, vec![(sa("192.0.2.10:4000"), None), (sa("[2001:4860::10]:4000"), None)]);
+        assert!(sort_candidates_by_rtt(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn simultaneous_punch_and_wait_followed_by_quic_handshake() {
+        use std::io::{Read, Write};
+
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+        let (server, listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+
+        let server_addr = crate::udp::canonical_addr(server.local_addr().unwrap());
+        let client_addr = crate::udp::canonical_addr(client.local_addr().unwrap());
+        let nonce = b"shared-ticket-nonce-hash-value!!";
+        let cfg = PunchConfig {
+            burst_count: 8,
+            interval: Duration::from_millis(200),
+            initial_delay: Duration::ZERO,
+        };
+
+        let server_ep = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || {
+            server_ep.punch_and_wait(client_addr, nonce, PunchDirection::NodeToClient, cfg)
+        });
+        let client_outcome = client.punch_and_wait(server_addr, nonce, PunchDirection::ClientToNode, cfg).unwrap();
+        let server_outcome = server_thread.join().unwrap().unwrap();
+
+        match client_outcome {
+            PunchOutcome::PeerVerified { from, packets_sent, elapsed } => {
+                assert_eq!(from, server_addr);
+                assert!(packets_sent >= 1);
+                assert!(elapsed < Duration::from_secs(1), "client should wake early: {elapsed:?}");
+            }
+            other => panic!("expected client PeerVerified, got {other:?}"),
+        }
+        match server_outcome {
+            PunchOutcome::PeerVerified { from, packets_sent, elapsed } => {
+                assert_eq!(from, client_addr);
+                assert!(packets_sent >= 1);
+                assert!(elapsed < Duration::from_secs(1), "server should wake early: {elapsed:?}");
+            }
+            other => panic!("expected server PeerVerified, got {other:?}"),
+        }
+
+        let conn = client.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+        let mut client_stream = conn.open_bi().unwrap();
+        client_stream.write_all(b"after-punch").unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 11];
+        server_stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"after-punch");
+    }
+
+    #[test]
+    fn punch_wakes_during_initial_delay_and_rejects_forged_mac() {
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let (server, _listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+
+        let server_addr = crate::udp::canonical_addr(server.local_addr().unwrap());
+        let client_addr = crate::udp::canonical_addr(client.local_addr().unwrap());
+
+        assert_eq!(
+            client
+                .punch_and_wait(
+                    server_addr,
+                    b"nonce",
+                    PunchDirection::ClientToNode,
+                    PunchConfig { burst_count: 0, ..PunchConfig::default() },
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let forger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let forged = encode_punch_packet(b"wrong-nonce", PunchDirection::NodeToClient);
+        let wrong_dir = encode_punch_packet(b"expected-nonce", PunchDirection::ClientToNode);
+        let target = client_addr;
+        let forger_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let _ = forger.send_to(&forged, target);
+                let _ = forger.send_to(&wrong_dir, target);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let outcome = client
+            .punch_and_wait(
+                server_addr,
+                b"expected-nonce",
+                PunchDirection::ClientToNode,
+                PunchConfig {
+                    burst_count: 2,
+                    interval: Duration::from_millis(40),
+                    initial_delay: Duration::ZERO,
+                },
+            )
+            .unwrap();
+        forger_thread.join().unwrap();
+        assert!(matches!(outcome, PunchOutcome::BurstCompleted { packets_sent: 2, .. }), "got {outcome:?}");
+
+        let delay_cfg = PunchConfig {
+            burst_count: 4,
+            interval: Duration::from_millis(100),
+            initial_delay: Duration::from_secs(2),
+        };
+        let immediate_cfg = PunchConfig {
+            burst_count: 6,
+            interval: Duration::from_millis(50),
+            initial_delay: Duration::ZERO,
+        };
+        let server_ep = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || {
+            server_ep.punch_and_wait(client_addr, b"delay-nonce", PunchDirection::NodeToClient, delay_cfg)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let client_res = client.punch_and_wait(server_addr, b"delay-nonce", PunchDirection::ClientToNode, immediate_cfg).unwrap();
+        let server_res = server_thread.join().unwrap().unwrap();
+        assert!(matches!(client_res, PunchOutcome::PeerVerified { .. }), "got {client_res:?}");
+        match server_res {
+            PunchOutcome::PeerVerified { from, packets_sent, elapsed } => {
+                assert_eq!(from, client_addr);
+                assert_eq!(packets_sent, 1);
+                assert!(elapsed < Duration::from_secs(1), "server should wake during initial_delay: {elapsed:?}");
+            }
+            other => panic!("expected server PeerVerified during initial_delay, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sort_candidates_by_rtt_treats_v4_mapped_v6_as_ipv4() {
+        let v4: SocketAddr = "198.51.100.1:4000".parse().unwrap();
+        let v4_mapped: SocketAddr = "[::ffff:198.51.100.2]:4000".parse().unwrap();
+        let v6: SocketAddr = "[2001:4860::1]:4000".parse().unwrap();
+        let same_rtt = Duration::from_millis(20);
+        let ordered = sort_candidates_by_rtt(
+            &[v4, v4_mapped, v6],
+            &[Ok(same_rtt), Ok(same_rtt), Ok(same_rtt)],
+        );
+        assert_eq!(ordered, vec![(v6, Some(same_rtt)), (v4, Some(same_rtt)), (v4_mapped, Some(same_rtt))]);
+    }
+
+    #[test]
+    fn punch_and_wait_works_from_dual_stack_ipv6_socket_to_ipv4_peer() {
+        let server_id = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let (server, _listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_id,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("[::]:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+
+        let server_addr = crate::udp::canonical_addr(server.local_addr().unwrap());
+        let client_port = client.local_addr().unwrap().port();
+        let client_v4 = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), client_port);
+        let cfg = PunchConfig {
+            burst_count: 8,
+            interval: Duration::from_millis(50),
+            initial_delay: Duration::ZERO,
+        };
+        let server_ep = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || {
+            server_ep.punch_and_wait(client_v4, b"dual-stack-nonce", PunchDirection::NodeToClient, cfg)
+        });
+        let client_res =
+            client.punch_and_wait(server_addr, b"dual-stack-nonce", PunchDirection::ClientToNode, cfg).unwrap();
+        let server_res = server_thread.join().unwrap().unwrap();
+        assert!(matches!(client_res, PunchOutcome::PeerVerified { from, .. } if from == server_addr), "{client_res:?}");
+        assert!(matches!(server_res, PunchOutcome::PeerVerified { from, .. } if from == client_v4), "{server_res:?}");
     }
 }

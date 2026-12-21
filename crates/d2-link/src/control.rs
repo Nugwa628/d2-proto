@@ -1,6 +1,7 @@
 //! `d2-node/1` control frames: `u16 type · u32 len (<= 64 KiB) · body`, little-endian, strict decode (spec §3.5, §R4, §R5).
 
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use d2_realm::{GsEndpoint, decode_gs_endpoint, encode_gs_endpoint};
 use d2_tickets::{KeyState, PublicKeyEntry, encode_node_id};
@@ -45,6 +46,7 @@ pub mod frame_type {
     pub const GAME_OPENED: u16 = 0x0090;
     pub const SEAT_CLAIM_ACK: u16 = 0x0091;
     pub const SEAT_ABORT_ACK: u16 = 0x0092;
+    pub const PUNCH_HINT: u16 = 0x0093;
 }
 
 /// The `Request.kind` the gateway uses to ask a node to create a game; the payload is a [`CreateGameRequest`].
@@ -186,6 +188,60 @@ fn get_endpoint(r: &mut Reader<'_>) -> LinkResult<GsEndpoint> {
         Ok(endpoint) => Ok(endpoint),
         Err(_) => invalid("invalid gs endpoint"),
     }
+}
+
+fn check_sockaddr(addr: SocketAddr) -> LinkResult<()> {
+    if addr.port() == 0 {
+        return invalid("socket address port is zero");
+    }
+    if matches!(addr, SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some()) {
+        return invalid("ipv4-mapped ipv6 address");
+    }
+    if matches!(addr, SocketAddr::V6(v6) if v6.flowinfo() != 0 || v6.scope_id() != 0) {
+        return invalid("ipv6 flowinfo or scope_id is non-zero");
+    }
+    if addr.ip().is_unspecified() {
+        return invalid("unspecified socket address");
+    }
+    if d2_transport::udp::validate_endpoint_ip(addr.ip()).is_err() {
+        return invalid("non-unicast socket address");
+    }
+    Ok(())
+}
+
+fn put_sockaddr(w: &mut Writer, addr: SocketAddr) -> LinkResult<()> {
+    check_sockaddr(addr)?;
+    match addr {
+        SocketAddr::V4(v4) => {
+            w.u8(4);
+            w.raw(&v4.ip().octets());
+            w.u16(v4.port());
+        }
+        SocketAddr::V6(v6) => {
+            w.u8(6);
+            w.raw(&v6.ip().octets());
+            w.u16(v6.port());
+        }
+    }
+    Ok(())
+}
+
+fn get_sockaddr(r: &mut Reader<'_>) -> LinkResult<SocketAddr> {
+    let addr = match r.u8()? {
+        4 => {
+            let ip = Ipv4Addr::from(r.array::<4>()?);
+            let port = r.u16()?;
+            SocketAddr::from((ip, port))
+        }
+        6 => {
+            let ip = Ipv6Addr::from(r.array::<16>()?);
+            let port = r.u16()?;
+            SocketAddr::from((ip, port))
+        }
+        _ => return invalid("unknown socket address family"),
+    };
+    check_sockaddr(addr)?;
+    Ok(addr)
 }
 
 fn put_keys(w: &mut Writer, keys: &[PublicKeyEntry]) -> LinkResult<()> {
@@ -364,6 +420,7 @@ pub struct Welcome {
     pub margin_ms: u32,
     pub keys: Vec<PublicKeyEntry>,
     pub verdicts: Vec<WelcomeVerdict>,
+    pub observed_addr: Option<SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,6 +524,7 @@ pub struct HeartbeatAck {
     pub hub_unix_ms: u64,
     pub granted_ttl_ms: u32,
     pub verdicts: Vec<HeartbeatVerdict>,
+    pub observed_addr: Option<SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,6 +601,32 @@ pub struct SeatOffer {
     pub mode_flags: u8,
     pub requires_stash: bool,
     pub ticket_nonce_hash: [u8; 32],
+}
+
+/// Hub-to-node D7 UDP hole-punch hint keyed by `ticket_nonce_hash` (`SHA-256(ticket.nonce)`).
+///
+/// `Debug` redacts `ticket_nonce_hash` because it serves as the `D2PN` punch authentication key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PunchHint {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub game_uid: u64,
+    pub ticket_nonce_hash: [u8; 32],
+    pub punch_peer: SocketAddr,
+    pub punch_start_hub_ms: u64,
+}
+
+impl std::fmt::Debug for PunchHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PunchHint")
+            .field("lease_id", &self.lease_id)
+            .field("lease_epoch", &self.lease_epoch)
+            .field("game_uid", &self.game_uid)
+            .field("ticket_nonce_hash", &"<redacted 32 bytes>")
+            .field("punch_peer", &self.punch_peer)
+            .field("punch_start_hub_ms", &self.punch_start_hub_ms)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,6 +719,7 @@ pub enum ControlFrame {
         attempt_id: [u8; 16],
         ok: bool,
     },
+    PunchHint(PunchHint),
     SaveReceipt(SaveReceipt),
     LeaseRevoked {
         lease_id: u64,
@@ -704,6 +789,7 @@ impl ControlFrame {
             Self::SeatTakeAck { .. } => t::SEAT_TAKE_ACK,
             Self::SeatAbort { .. } => t::SEAT_ABORT,
             Self::SeatAbortAck { .. } => t::SEAT_ABORT_ACK,
+            Self::PunchHint(_) => t::PUNCH_HINT,
             Self::SaveReceipt(_) => t::SAVE_RECEIPT,
             Self::LeaseRevoked { .. } => t::LEASE_REVOKED,
             Self::SojEnroll { .. } => t::SOJ_ENROLL,
@@ -735,6 +821,9 @@ impl ControlFrame {
                 for v in &m.verdicts {
                     w.u64(v.lease_id);
                     w.u8(v.verdict.code());
+                }
+                if let Some(addr) = m.observed_addr {
+                    put_sockaddr(w, addr)?;
                 }
             }
             Self::Refused(m) => {
@@ -819,6 +908,9 @@ impl ControlFrame {
                 for v in &m.verdicts {
                     w.u64(v.lease_id);
                     w.u8(v.verdict.code());
+                }
+                if let Some(addr) = m.observed_addr {
+                    put_sockaddr(w, addr)?;
                 }
             }
             Self::Events { events } => {
@@ -927,6 +1019,14 @@ impl ControlFrame {
                 w.raw(attempt_id);
                 w.bool(*ok);
             }
+            Self::PunchHint(m) => {
+                w.u64(m.lease_id);
+                w.u64(m.lease_epoch);
+                w.u64(m.game_uid);
+                w.raw(&m.ticket_nonce_hash);
+                put_sockaddr(w, m.punch_peer)?;
+                w.u64(m.punch_start_hub_ms);
+            }
             Self::SaveReceipt(m) => {
                 w.raw(&m.group_id);
                 w.u8(m.outcome.code());
@@ -1025,6 +1125,11 @@ impl ControlFrame {
                         verdict: WelcomeVerdictKind::from_code(r.u8()?)?,
                     })
                 })?;
+                let observed_addr = if r.remaining() > 0 {
+                    Some(get_sockaddr(r)?)
+                } else {
+                    None
+                };
                 Self::Welcome(Welcome {
                     hello_nonce,
                     attempt_no,
@@ -1036,6 +1141,7 @@ impl ControlFrame {
                     margin_ms,
                     keys,
                     verdicts,
+                    observed_addr,
                 })
             }
             t::REFUSED => Self::Refused(Refused {
@@ -1162,11 +1268,17 @@ impl ControlFrame {
                         verdict: HeartbeatVerdictKind::from_code(r.u8()?)?,
                     })
                 })?;
+                let observed_addr = if r.remaining() > 0 {
+                    Some(get_sockaddr(r)?)
+                } else {
+                    None
+                };
                 Self::HeartbeatAck(HeartbeatAck {
                     hb_seq,
                     hub_unix_ms,
                     granted_ttl_ms,
                     verdicts,
+                    observed_addr,
                 })
             }
             t::EVENTS => {
@@ -1249,6 +1361,14 @@ impl ControlFrame {
                 attempt_id: r.array()?,
                 ok: r.bool()?,
             },
+            t::PUNCH_HINT => Self::PunchHint(PunchHint {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                game_uid: r.u64()?,
+                ticket_nonce_hash: r.array()?,
+                punch_peer: get_sockaddr(r)?,
+                punch_start_hub_ms: r.u64()?,
+            }),
             t::SAVE_RECEIPT => {
                 let group_id = r.array()?;
                 let outcome = SaveOutcome::from_code(r.u8()?)?;
@@ -1514,6 +1634,7 @@ mod tests {
                         verdict: WelcomeVerdictKind::ReleasedByFinal,
                     },
                 ],
+                observed_addr: None,
             }),
             ControlFrame::Refused(Refused {
                 hello_nonce: [4; 16],
@@ -1628,6 +1749,7 @@ mod tests {
                 .zip(1..)
                 .map(|(verdict, lease_id)| HeartbeatVerdict { lease_id, verdict })
                 .collect(),
+                observed_addr: None,
             }),
             ControlFrame::Events {
                 events: vec![
@@ -1772,6 +1894,42 @@ mod tests {
             },
             ControlFrame::Goodbye { reason: 1 },
             ControlFrame::GoodbyeAck,
+            ControlFrame::Welcome(Welcome {
+                hello_nonce: [4; 16],
+                attempt_no: 12,
+                gen_: 78,
+                incarnation: [5; 16],
+                hub_unix_ms: 1_700_000_000_000,
+                heartbeat_ms: 2_000,
+                ttl_ms: 30_000,
+                margin_ms: 5_000,
+                keys: vec![],
+                verdicts: vec![],
+                observed_addr: Some("203.0.113.9:40123".parse().unwrap()),
+            }),
+            ControlFrame::HeartbeatAck(HeartbeatAck {
+                hb_seq: 56,
+                hub_unix_ms: 1_700_000_002_000,
+                granted_ttl_ms: 30_000,
+                verdicts: vec![],
+                observed_addr: Some("[2001:db8::9]:40123".parse().unwrap()),
+            }),
+            ControlFrame::PunchHint(PunchHint {
+                lease_id: 11,
+                lease_epoch: 3,
+                game_uid: 900,
+                ticket_nonce_hash: [0x5A; 32],
+                punch_peer: "198.51.100.42:51820".parse().unwrap(),
+                punch_start_hub_ms: 1_700_000_005_000,
+            }),
+            ControlFrame::PunchHint(PunchHint {
+                lease_id: 12,
+                lease_epoch: 4,
+                game_uid: 901,
+                ticket_nonce_hash: [0xA5; 32],
+                punch_peer: "[2001:db8::42]:51820".parse().unwrap(),
+                punch_start_hub_ms: 1_700_000_006_000,
+            }),
         ]
         .into_iter()
         .chain(save_receipts())
@@ -1839,7 +1997,7 @@ mod tests {
             seen.insert(frame.frame_type());
             write_control_frame(&mut stream, frame).unwrap();
         }
-        assert_eq!(seen.len(), 33, "one distinct type per frame");
+        assert_eq!(seen.len(), 34, "one distinct type per frame");
         let mut cursor = std::io::Cursor::new(stream);
         for frame in &frames {
             assert_eq!(&read_control_frame(&mut cursor).unwrap(), frame);
@@ -1887,7 +2045,7 @@ mod tests {
     #[test]
     fn unknown_types_and_oversize_frames_are_refused() {
         for t in [
-            0x0000u16, 0x0007, 0x0013, 0x0080, 0x008D, 0x008E, 0x0093, 0xFFFF,
+            0x0000u16, 0x0007, 0x0013, 0x0080, 0x008D, 0x008E, 0x0094, 0xFFFF,
         ] {
             assert!(
                 is_protocol(ControlFrame::decode(&envelope(t, &[]))),
@@ -2017,6 +2175,7 @@ mod tests {
                 lease_id: 1,
                 verdict: HeartbeatVerdictKind::Renewed,
             }],
+            observed_addr: None,
         })
         .encode()
         .unwrap();
@@ -2402,5 +2561,340 @@ mod tests {
                 .iter()
                 .any(|v| v.verdict == WelcomeVerdictKind::ReleasedByFinal)
         );
+    }
+
+    fn v1_welcome_body(welcome: &Welcome) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(&welcome.hello_nonce);
+        w.u32(welcome.attempt_no);
+        w.u64(welcome.gen_);
+        w.raw(&welcome.incarnation);
+        w.u64(welcome.hub_unix_ms);
+        w.u32(welcome.heartbeat_ms);
+        w.u32(welcome.ttl_ms);
+        w.u32(welcome.margin_ms);
+        put_keys(&mut w, &welcome.keys).unwrap();
+        w.count16(welcome.verdicts.len()).unwrap();
+        for v in &welcome.verdicts {
+            w.u64(v.lease_id);
+            w.u8(v.verdict.code());
+        }
+        w.into_inner()
+    }
+
+    fn v1_heartbeat_ack_body(ack: &HeartbeatAck) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(ack.hb_seq);
+        w.u64(ack.hub_unix_ms);
+        w.u32(ack.granted_ttl_ms);
+        w.count16(ack.verdicts.len()).unwrap();
+        for v in &ack.verdicts {
+            w.u64(v.lease_id);
+            w.u8(v.verdict.code());
+        }
+        w.into_inner()
+    }
+
+    fn invalid_sockaddrs() -> Vec<SocketAddr> {
+        vec![
+            "203.0.113.7:0".parse().unwrap(),
+            "[2001:db8::7]:0".parse().unwrap(),
+            "0.0.0.0:4000".parse().unwrap(),
+            "[::]:4000".parse().unwrap(),
+            "[::ffff:203.0.113.7]:4000".parse().unwrap(),
+            SocketAddr::from((Ipv4Addr::new(224, 0, 0, 1), 4000)),
+            "[ff02::1]:4000".parse().unwrap(),
+            "255.255.255.255:4000".parse().unwrap(),
+        ]
+    }
+
+    fn raw_sockaddr_bytes(addr: SocketAddr) -> Vec<u8> {
+        let mut w = Writer::new();
+        match addr {
+            SocketAddr::V4(v4) => {
+                w.u8(4);
+                w.raw(&v4.ip().octets());
+                w.u16(v4.port());
+            }
+            SocketAddr::V6(v6) => {
+                w.u8(6);
+                w.raw(&v6.ip().octets());
+                w.u16(v6.port());
+            }
+        }
+        w.into_inner()
+    }
+
+    #[test]
+    fn observed_addr_preserves_v1_wire_compatibility_and_validates_strictly() {
+        let welcome_none = Welcome {
+            hello_nonce: [4; 16],
+            attempt_no: 12,
+            gen_: 78,
+            incarnation: [5; 16],
+            hub_unix_ms: 1_700_000_000_000,
+            heartbeat_ms: 2_000,
+            ttl_ms: 30_000,
+            margin_ms: 5_000,
+            keys: vec![PublicKeyEntry {
+                key_id: 1,
+                verifying_key: [9; 32],
+                state: KeyState::Active,
+            }],
+            verdicts: vec![WelcomeVerdict {
+                lease_id: 1,
+                verdict: WelcomeVerdictKind::Kept,
+            }],
+            observed_addr: None,
+        };
+        let v1_welcome = envelope(frame_type::WELCOME, &v1_welcome_body(&welcome_none));
+        assert_eq!(
+            ControlFrame::Welcome(welcome_none.clone()).encode().unwrap(),
+            v1_welcome
+        );
+        assert_eq!(
+            ControlFrame::decode(&v1_welcome).unwrap(),
+            ControlFrame::Welcome(welcome_none.clone())
+        );
+
+        let ack_none = HeartbeatAck {
+            hb_seq: 55,
+            hub_unix_ms: 1_700_000_001_000,
+            granted_ttl_ms: 30_000,
+            verdicts: vec![HeartbeatVerdict {
+                lease_id: 7,
+                verdict: HeartbeatVerdictKind::Renewed,
+            }],
+            observed_addr: None,
+        };
+        let v1_ack = envelope(frame_type::HEARTBEAT_ACK, &v1_heartbeat_ack_body(&ack_none));
+        assert_eq!(
+            ControlFrame::HeartbeatAck(ack_none.clone()).encode().unwrap(),
+            v1_ack
+        );
+        assert_eq!(
+            ControlFrame::decode(&v1_ack).unwrap(),
+            ControlFrame::HeartbeatAck(ack_none.clone())
+        );
+
+        for addr in [
+            "203.0.113.7:4000".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::7]:4000".parse::<SocketAddr>().unwrap(),
+        ] {
+            let w_some = ControlFrame::Welcome(Welcome {
+                observed_addr: Some(addr),
+                ..welcome_none.clone()
+            });
+            let w_bytes = w_some.encode().unwrap();
+            assert_eq!(ControlFrame::decode(&w_bytes).unwrap(), w_some);
+            let mut w_extra = w_bytes[FRAME_HEADER_LEN..].to_vec();
+            w_extra.push(0xAA);
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::WELCOME,
+                &w_extra
+            ))));
+            let w_trunc = &w_bytes[FRAME_HEADER_LEN..w_bytes.len() - 1];
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::WELCOME,
+                w_trunc
+            ))));
+
+            let a_some = ControlFrame::HeartbeatAck(HeartbeatAck {
+                observed_addr: Some(addr),
+                ..ack_none.clone()
+            });
+            let a_bytes = a_some.encode().unwrap();
+            assert_eq!(ControlFrame::decode(&a_bytes).unwrap(), a_some);
+            let mut a_extra = a_bytes[FRAME_HEADER_LEN..].to_vec();
+            a_extra.push(0xBB);
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::HEARTBEAT_ACK,
+                &a_extra
+            ))));
+            let a_trunc = &a_bytes[FRAME_HEADER_LEN..a_bytes.len() - 1];
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::HEARTBEAT_ACK,
+                a_trunc
+            ))));
+        }
+
+        let base_welcome = v1_welcome_body(&welcome_none);
+        let base_ack = v1_heartbeat_ack_body(&ack_none);
+        for bad in invalid_sockaddrs() {
+            assert!(
+                is_protocol(
+                    ControlFrame::Welcome(Welcome {
+                        observed_addr: Some(bad),
+                        ..welcome_none.clone()
+                    })
+                    .encode()
+                ),
+                "welcome encode {bad}"
+            );
+            assert!(
+                is_protocol(
+                    ControlFrame::HeartbeatAck(HeartbeatAck {
+                        observed_addr: Some(bad),
+                        ..ack_none.clone()
+                    })
+                    .encode()
+                ),
+                "ack encode {bad}"
+            );
+            let raw = raw_sockaddr_bytes(bad);
+            let mut wb = base_welcome.clone();
+            wb.extend_from_slice(&raw);
+            assert!(
+                is_protocol(ControlFrame::decode(&envelope(frame_type::WELCOME, &wb))),
+                "welcome decode {bad}"
+            );
+            let mut ab = base_ack.clone();
+            ab.extend_from_slice(&raw);
+            assert!(
+                is_protocol(ControlFrame::decode(&envelope(
+                    frame_type::HEARTBEAT_ACK,
+                    &ab
+                ))),
+                "ack decode {bad}"
+            );
+        }
+
+        for bad_family in [0u8, 1, 5, 7, 0xFF] {
+            let mut wb = base_welcome.clone();
+            wb.push(bad_family);
+            wb.extend_from_slice(&[203, 0, 113, 7, 0xA0, 0x0F]);
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::WELCOME,
+                &wb
+            ))));
+            let mut ab = base_ack.clone();
+            ab.push(bad_family);
+            ab.extend_from_slice(&[203, 0, 113, 7, 0xA0, 0x0F]);
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::HEARTBEAT_ACK,
+                &ab
+            ))));
+        }
+    }
+
+    #[test]
+    fn punch_hint_round_trips_and_rejects_invalid_peer_truncation_and_trailing_bytes() {
+        assert_eq!(frame_type::PUNCH_HINT, 0x0093);
+        for peer in [
+            "198.51.100.42:51820".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::42]:51820".parse::<SocketAddr>().unwrap(),
+        ] {
+            let hint = PunchHint {
+                lease_id: 11,
+                lease_epoch: 3,
+                game_uid: 900,
+                ticket_nonce_hash: [0x5A; 32],
+                punch_peer: peer,
+                punch_start_hub_ms: 1_700_000_005_000,
+            };
+            let frame = ControlFrame::PunchHint(hint);
+            assert_eq!(frame.frame_type(), frame_type::PUNCH_HINT);
+            let bytes = frame.encode().unwrap();
+            assert_eq!(ControlFrame::decode(&bytes).unwrap(), frame);
+            for cut in 0..bytes.len() {
+                assert!(is_protocol(ControlFrame::decode(&bytes[..cut])));
+            }
+            let mut body_extra = bytes[FRAME_HEADER_LEN..].to_vec();
+            body_extra.push(0);
+            assert!(is_protocol(ControlFrame::decode(&envelope(
+                frame_type::PUNCH_HINT,
+                &body_extra
+            ))));
+        }
+
+        for bad in invalid_sockaddrs() {
+            let hint = PunchHint {
+                lease_id: 11,
+                lease_epoch: 3,
+                game_uid: 900,
+                ticket_nonce_hash: [0x5A; 32],
+                punch_peer: bad,
+                punch_start_hub_ms: 1_700_000_005_000,
+            };
+            assert!(
+                is_protocol(ControlFrame::PunchHint(hint).encode()),
+                "punch hint encode {bad}"
+            );
+            let mut w = Writer::new();
+            w.u64(hint.lease_id);
+            w.u64(hint.lease_epoch);
+            w.u64(hint.game_uid);
+            w.raw(&hint.ticket_nonce_hash);
+            w.raw(&raw_sockaddr_bytes(bad));
+            w.u64(hint.punch_start_hub_ms);
+            assert!(
+                is_protocol(ControlFrame::decode(&envelope(
+                    frame_type::PUNCH_HINT,
+                    &w.into_inner()
+                ))),
+                "punch hint decode {bad}"
+            );
+        }
+
+        let mut bad_family = Writer::new();
+        bad_family.u64(11);
+        bad_family.u64(3);
+        bad_family.u64(900);
+        bad_family.raw(&[0x5A; 32]);
+        bad_family.u8(5);
+        bad_family.raw(&[198, 51, 100, 42]);
+        bad_family.u16(51820);
+        bad_family.u64(1_700_000_005_000);
+        assert!(is_protocol(ControlFrame::decode(&envelope(
+            frame_type::PUNCH_HINT,
+            &bad_family.into_inner()
+        ))));
+
+        // Reject non-zero IPv6 flowinfo or scope_id on encode.
+        for bad_v6 in [
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "2001:db8::42".parse().unwrap(),
+                51820,
+                1,
+                0,
+            )),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "2001:db8::42".parse().unwrap(),
+                51820,
+                0,
+                2,
+            )),
+        ] {
+            let hint = PunchHint {
+                lease_id: 11,
+                lease_epoch: 3,
+                game_uid: 900,
+                ticket_nonce_hash: [0x5A; 32],
+                punch_peer: bad_v6,
+                punch_start_hub_ms: 1_700_000_005_000,
+            };
+            assert!(is_protocol(ControlFrame::PunchHint(hint).encode()));
+        }
+
+        // Debug must redact ticket_nonce_hash (both directly and inside ControlFrame::PunchHint).
+        let secret_hash = [
+            0x13, 0x24, 0x35, 0x46, 0x57, 0x68, 0x79, 0x8A, 0x9B, 0xAC, 0xBD, 0xCE, 0xDF, 0xE0,
+            0xF1, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9A, 0xAB, 0xBC, 0xCD, 0xDE,
+            0xEF, 0xFA, 0x0B, 0x1C,
+        ];
+        let hint = PunchHint {
+            lease_id: 11,
+            lease_epoch: 3,
+            game_uid: 900,
+            ticket_nonce_hash: secret_hash,
+            punch_peer: "198.51.100.42:51820".parse().unwrap(),
+            punch_start_hub_ms: 1_700_000_005_000,
+        };
+        let hash_csv = format!("{secret_hash:?}");
+        for text in [format!("{hint:?}"), format!("{:?}", ControlFrame::PunchHint(hint))] {
+            assert!(text.contains("<redacted 32 bytes>"), "missing redaction marker: {text}");
+            assert!(!text.contains(&hash_csv), "leaked ticket_nonce_hash: {text}");
+            assert!(!text.contains("19, 36, 53"), "leaked hash prefix bytes: {text}");
+        }
     }
 }

@@ -81,6 +81,7 @@ switch-on = "opcode"
 "sid::auth_account_upgrade" = "auth_account_upgrade"
 "sid::auth_account_upgrade_proof" = "auth_account_logon_proof"
 "sid::realm_identity_proof" = "realm_identity_proof"
+"sid::enroll_community_node" = "enroll_community_node"
 
 [enums.sid]
 0x00 = "keep_alive"
@@ -130,6 +131,11 @@ switch-on = "opcode"
 0x68 = "friends_remove"
 0x69 = "friends_position"
 0xe6 = "realm_identity_proof"
+0xe7 = "enroll_community_node"
+
+[enums.enroll_status]
+0 = "ok"
+1 = "err"
 
 [enums.identity_kind]
 0 = "challenge"
@@ -745,3 +751,101 @@ type = "u4"
 
 [types.identity_result.seq.valid]
 max = 4
+
+[types.enroll_community_node]
+doc = "0xE7 EnrollCommunityNode, server to client, version 1: enrollment grant (status 0) or refusal (status 1)."
+
+[[types.enroll_community_node.seq]]
+id = "version"
+type = "u1"
+valid = 1
+
+[[types.enroll_community_node.seq]]
+id = "status"
+type = "u1"
+enum = "enroll_status"
+
+[types.enroll_community_node.seq.valid]
+in-enum = true
+
+[[types.enroll_community_node.seq]]
+id = "payload"
+
+[types.enroll_community_node.seq.type]
+switch-on = "status"
+
+[types.enroll_community_node.seq.type.cases]
+"enroll_status::ok" = "enroll_community_node_ok"
+"enroll_status::err" = "enroll_community_node_err"
+
+[[types.enroll_community_node_ok.seq]]
+id = "node_id_len"
+type = "u1"
+
+[types.enroll_community_node_ok.seq.valid]
+min = 1
+max = 64
+
+[[types.enroll_community_node_ok.seq]]
+id = "node_id"
+size = "node_id_len"
+
+[[types.enroll_community_node_ok.seq]]
+id = "gsid"
+type = "u2"
+
+[types.enroll_community_node_ok.seq.valid]
+min = 1
+
+[[types.enroll_community_node_ok.seq]]
+id = "expires_at_unix"
+type = "u8"
+
+[[types.enroll_community_node_ok.seq]]
+id = "hub_endpoint_len"
+type = "u1"
+
+[types.enroll_community_node_ok.seq.valid]
+min = 1
+
+[[types.enroll_community_node_ok.seq]]
+id = "hub_endpoint"
+size = "hub_endpoint_len"
+
+[[types.enroll_community_node_ok.seq]]
+id = "hub_fp"
+size = 32
+redact = true
+
+[[types.enroll_community_node_ok.seq]]
+id = "ticket_verify_key"
+size = 32
+redact = true
+
+[[types.enroll_community_node_ok.seq]]
+id = "bundle_len"
+type = "u2"
+
+[types.enroll_community_node_ok.seq.valid]
+max = 4096
+
+[[types.enroll_community_node_ok.seq]]
+id = "bundle"
+size = "bundle_len"
+redact = true
+
+[[types.enroll_community_node_err.seq]]
+id = "code"
+type = "u4"
+
+[types.enroll_community_node_err.seq.valid]
+min = 1
+max = 10
+
+[[types.enroll_community_node_err.seq]]
+id = "message_len"
+type = "u1"
+
+[[types.enroll_community_node_err.seq]]
+id = "message"
+size = "message_len"

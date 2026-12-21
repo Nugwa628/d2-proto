@@ -46,6 +46,7 @@ switch-on = "opcode"
 "mcp::char_list2" = "char_list"
 "mcp::character_acts" = "character_acts"
 "mcp::terror_zones" = "terror_zones"
+"mcp::realm_regions" = "realm_regions"
 "mcp::unnamed08" = "request_text"
 "mcp::unnamed09" = "request_text"
 "mcp::unnamed0b" = "two_texts"
@@ -76,6 +77,11 @@ switch-on = "opcode"
 0x19 = "char_list2"
 0xe2 = "character_acts"
 0xe3 = "terror_zones"
+0xe5 = "realm_regions"
+
+[enums.realm_regions_client_kind]
+0 = "create_pref"
+1 = "request_catalog"
 
 [types.startup]
 doc = "The realm ticket from SID_LOGONREALMEX without its address and port."
@@ -293,3 +299,76 @@ max = 1
 id = "game"
 type = "create_game"
 if = "op == 2"
+
+[types.realm_regions]
+doc = "Optional gateway extension, version 1: game creation region preference (kind 0) or region catalog request (kind 1)."
+
+[[types.realm_regions.seq]]
+id = "version"
+type = "u1"
+valid = 1
+
+[[types.realm_regions.seq]]
+id = "kind"
+type = "u1"
+enum = "realm_regions_client_kind"
+
+[types.realm_regions.seq.valid]
+in-enum = true
+
+[[types.realm_regions.seq]]
+id = "create_pref"
+type = "realm_regions_create_pref"
+if = "kind == 0"
+
+[[types.realm_regions_create_pref.seq]]
+id = "request_id"
+type = "u2"
+
+[[types.realm_regions_create_pref.seq]]
+id = "flags"
+type = "u1"
+doc = "Bit 0 allow community; other bits reserved and zero."
+
+[types.realm_regions_create_pref.seq.valid]
+max = 1
+
+[[types.realm_regions_create_pref.seq]]
+id = "preferred_region_len"
+type = "u1"
+
+[types.realm_regions_create_pref.seq.valid]
+max = 16
+
+[[types.realm_regions_create_pref.seq]]
+id = "preferred_region"
+size = "preferred_region_len"
+
+[[types.realm_regions_create_pref.seq]]
+id = "num_rtts"
+type = "u1"
+
+[types.realm_regions_create_pref.seq.valid]
+max = 32
+
+[[types.realm_regions_create_pref.seq]]
+id = "client_rtts"
+type = "region_rtt"
+repeat = "expr"
+repeat-expr = "num_rtts"
+
+[[types.region_rtt.seq]]
+id = "region_id_len"
+type = "u1"
+
+[types.region_rtt.seq.valid]
+min = 1
+max = 16
+
+[[types.region_rtt.seq]]
+id = "region_id"
+size = "region_id_len"
+
+[[types.region_rtt.seq]]
+id = "rtt_ms"
+type = "u2"

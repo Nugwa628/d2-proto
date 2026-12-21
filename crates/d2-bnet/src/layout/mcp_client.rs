@@ -40,6 +40,7 @@ pub mod mcp {
     pub const CHAR_LIST2: i64 = 0x19;
     pub const CHARACTER_ACTS: i64 = 0xe2;
     pub const TERROR_ZONES: i64 = 0xe3;
+    pub const REALM_REGIONS: i64 = 0xe5;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -67,6 +68,21 @@ pub mod mcp {
             0x19 => "char_list2",
             0xe2 => "character_acts",
             0xe3 => "terror_zones",
+            0xe5 => "realm_regions",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `realm_regions_client_kind`: the named values.
+pub mod realm_regions_client_kind {
+    pub const CREATE_PREF: i64 = 0x0;
+    pub const REQUEST_CATALOG: i64 = 0x1;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x0 => "create_pref",
+            0x1 => "request_catalog",
             _ => return None,
         })
     }
@@ -106,6 +122,7 @@ pub enum McpClientBody {
     CharList(CharList),
     CharacterActs(CharacterActs),
     TerrorZones(TerrorZones),
+    RealmRegions(RealmRegions),
     RequestText(RequestText),
     TwoTexts(TwoTexts),
     OneText(OneText),
@@ -134,6 +151,7 @@ impl McpClientBody {
             Self::CharList(v) => v.write(w),
             Self::CharacterActs(v) => v.write(w),
             Self::TerrorZones(v) => v.write(w),
+            Self::RealmRegions(v) => v.write(w),
             Self::RequestText(v) => v.write(w),
             Self::TwoTexts(v) => v.write(w),
             Self::OneText(v) => v.write(w),
@@ -161,7 +179,7 @@ impl McpClient {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 3i64), "body")?;
-            let e = match (v_opcode as i64) { 1 => McpClientBody::Startup(Startup::read(&mut sub, p)?), 2 => McpClientBody::CharCreate(CharCreate::read(&mut sub, p)?), 3 => McpClientBody::CreateGame(CreateGame::read(&mut sub, p)?), 4 => McpClientBody::JoinGame(JoinGame::read(&mut sub, p)?), 5 => McpClientBody::GameList(GameList::read(&mut sub, p)?), 6 => McpClientBody::GameInfo(GameInfo::read(&mut sub, p)?), 7 => McpClientBody::CharName(CharName::read(&mut sub, p)?), 10 => McpClientBody::CharDelete(CharDelete::read(&mut sub, p)?), 17 => McpClientBody::RequestLadderData(RequestLadderData::read(&mut sub, p)?), 22 => McpClientBody::CharRank(CharRank::read(&mut sub, p)?), 23 => McpClientBody::CharList(CharList::read(&mut sub, p)?), 24 => McpClientBody::CharName(CharName::read(&mut sub, p)?), 25 => McpClientBody::CharList(CharList::read(&mut sub, p)?), 226 => McpClientBody::CharacterActs(CharacterActs::read(&mut sub, p)?), 227 => McpClientBody::TerrorZones(TerrorZones::read(&mut sub, p)?), 8 => McpClientBody::RequestText(RequestText::read(&mut sub, p)?), 9 => McpClientBody::RequestText(RequestText::read(&mut sub, p)?), 11 => McpClientBody::TwoTexts(TwoTexts::read(&mut sub, p)?), 12 => McpClientBody::OneText(OneText::read(&mut sub, p)?), _ => McpClientBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 1 => McpClientBody::Startup(Startup::read(&mut sub, p)?), 2 => McpClientBody::CharCreate(CharCreate::read(&mut sub, p)?), 3 => McpClientBody::CreateGame(CreateGame::read(&mut sub, p)?), 4 => McpClientBody::JoinGame(JoinGame::read(&mut sub, p)?), 5 => McpClientBody::GameList(GameList::read(&mut sub, p)?), 6 => McpClientBody::GameInfo(GameInfo::read(&mut sub, p)?), 7 => McpClientBody::CharName(CharName::read(&mut sub, p)?), 10 => McpClientBody::CharDelete(CharDelete::read(&mut sub, p)?), 17 => McpClientBody::RequestLadderData(RequestLadderData::read(&mut sub, p)?), 22 => McpClientBody::CharRank(CharRank::read(&mut sub, p)?), 23 => McpClientBody::CharList(CharList::read(&mut sub, p)?), 24 => McpClientBody::CharName(CharName::read(&mut sub, p)?), 25 => McpClientBody::CharList(CharList::read(&mut sub, p)?), 226 => McpClientBody::CharacterActs(CharacterActs::read(&mut sub, p)?), 227 => McpClientBody::TerrorZones(TerrorZones::read(&mut sub, p)?), 229 => McpClientBody::RealmRegions(RealmRegions::read(&mut sub, p)?), 8 => McpClientBody::RequestText(RequestText::read(&mut sub, p)?), 9 => McpClientBody::RequestText(RequestText::read(&mut sub, p)?), 11 => McpClientBody::TwoTexts(TwoTexts::read(&mut sub, p)?), 12 => McpClientBody::OneText(OneText::read(&mut sub, p)?), _ => McpClientBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -794,5 +812,157 @@ impl TerrorZones {
         if let Some(x) = &self.game {
             (x).write(w);
         }
+    }
+}
+
+/// Optional gateway extension, version 1: game creation region preference (kind 0) or region catalog request (kind 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RealmRegions {
+    pub version: u8,
+    /// Values: [`realm_regions_client_kind`].
+    pub kind: u8,
+    pub create_pref: Option<RealmRegionsCreatePref>,
+}
+
+impl RealmRegions {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_kind: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(realm_regions_client_kind::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "kind: not valid (in-enum)")); }
+            v_kind = e;
+        }
+        let mut v_create_pref: Option<RealmRegionsCreatePref> = Default::default();
+        if ((v_kind as i64) == 0i64) {
+            let e = RealmRegionsCreatePref::read(r, p)?;
+            v_create_pref = Some(e);
+        }
+        Ok(Self { version: v_version, kind: v_kind, create_pref: v_create_pref })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.int(u64::from(*&self.kind), 1);
+        if let Some(x) = &self.create_pref {
+            (x).write(w);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RealmRegionsCreatePref {
+    pub request_id: u16,
+    /// Bit 0 allow community; other bits reserved and zero.
+    pub flags: u8,
+    pub preferred_region_len: u8,
+    pub preferred_region: Vec<u8>,
+    pub num_rtts: u8,
+    pub client_rtts: Vec<RegionRtt>,
+}
+
+impl RealmRegionsCreatePref {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_request_id: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            v_request_id = e;
+        }
+        let mut v_flags: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "flags: not valid (max)")); }
+            v_flags = e;
+        }
+        let mut v_preferred_region_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "preferred_region_len: not valid (max)")); }
+            v_preferred_region_len = e;
+        }
+        let mut v_preferred_region: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_preferred_region_len as i64), "preferred_region")?;
+            let e = sub.rest();
+            v_preferred_region = e;
+        }
+        let mut v_num_rtts: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "num_rtts: not valid (max)")); }
+            v_num_rtts = e;
+        }
+        let mut v_client_rtts: Vec<RegionRtt> = Default::default();
+        {
+            let mut items = Vec::new();
+            for _ in 0..(v_num_rtts as i64) {
+                let e = RegionRtt::read(r, p)?;
+                items.push(e);
+            }
+            v_client_rtts = items;
+        }
+        Ok(Self { request_id: v_request_id, flags: v_flags, preferred_region_len: v_preferred_region_len, preferred_region: v_preferred_region, num_rtts: v_num_rtts, client_rtts: v_client_rtts })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.request_id), 2);
+        w.int(u64::from(*&self.flags), 1);
+        w.int(u64::from(*&self.preferred_region_len), 1);
+        w.bytes(&self.preferred_region);
+        w.int(u64::from(*&self.num_rtts), 1);
+        for e in (&self.client_rtts).iter() {
+            (e).write(w);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionRtt {
+    pub region_id_len: u8,
+    pub region_id: Vec<u8>,
+    pub rtt_ms: u16,
+}
+
+impl RegionRtt {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_region_id_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "region_id_len: not valid (min)")); }
+            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "region_id_len: not valid (max)")); }
+            v_region_id_len = e;
+        }
+        let mut v_region_id: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_region_id_len as i64), "region_id")?;
+            let e = sub.rest();
+            v_region_id = e;
+        }
+        let mut v_rtt_ms: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            v_rtt_ms = e;
+        }
+        Ok(Self { region_id_len: v_region_id_len, region_id: v_region_id, rtt_ms: v_rtt_ms })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.region_id_len), 1);
+        w.bytes(&self.region_id);
+        w.int(u64::from(*&self.rtt_ms), 2);
     }
 }

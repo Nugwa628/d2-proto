@@ -37,6 +37,7 @@ seq:
         mcp::char_list2: char_list
         mcp::character_acts: character_acts
         mcp::terror_zones: terror_zones
+        mcp::realm_regions: realm_regions
         mcp::unnamed08: request_text
         mcp::unnamed09: request_text
         mcp::unnamed0b: two_texts
@@ -185,6 +186,54 @@ types:
       - id: game
         type: create_game
         if: op == 2
+  realm_regions:
+    doc: 'Optional gateway extension, version 1: game creation region preference (kind 0) or region catalog request (kind 1).'
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: kind
+        type: u1
+        enum: realm_regions_client_kind
+        valid:
+          in-enum: true
+      - id: create_pref
+        type: realm_regions_create_pref
+        if: kind == 0
+  realm_regions_create_pref:
+    seq:
+      - id: request_id
+        type: u2
+      - id: flags
+        type: u1
+        doc: Bit 0 allow community; other bits reserved and zero.
+        valid:
+          max: 1
+      - id: preferred_region_len
+        type: u1
+        valid:
+          max: 16
+      - id: preferred_region
+        size: preferred_region_len
+      - id: num_rtts
+        type: u1
+        valid:
+          max: 32
+      - id: client_rtts
+        type: region_rtt
+        repeat: expr
+        repeat-expr: num_rtts
+  region_rtt:
+    seq:
+      - id: region_id_len
+        type: u1
+        valid:
+          min: 1
+          max: 16
+      - id: region_id
+        size: region_id_len
+      - id: rtt_ms
+        type: u2
 enums:
   mcp:
     0x01: startup
@@ -211,3 +260,7 @@ enums:
     0x19: char_list2
     0xe2: character_acts
     0xe3: terror_zones
+    0xe5: realm_regions
+  realm_regions_client_kind:
+    '0': create_pref
+    '1': request_catalog

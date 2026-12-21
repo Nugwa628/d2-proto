@@ -70,6 +70,7 @@ seq:
         sid::auth_account_upgrade: auth_account_upgrade
         sid::auth_account_upgrade_proof: auth_account_logon_proof
         sid::realm_identity_proof: realm_identity_proof
+        sid::enroll_community_node: enroll_community_node
 types:
   status_only:
     seq:
@@ -459,6 +460,68 @@ types:
         type: u4
         valid:
           max: 4
+  enroll_community_node:
+    doc: '0xE7 EnrollCommunityNode, server to client, version 1: enrollment grant (status 0) or refusal (status 1).'
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: status
+        type: u1
+        enum: enroll_status
+        valid:
+          in-enum: true
+      - id: payload
+        type:
+          switch-on: status
+          cases:
+            enroll_status::ok: enroll_community_node_ok
+            enroll_status::err: enroll_community_node_err
+  enroll_community_node_ok:
+    seq:
+      - id: node_id_len
+        type: u1
+        valid:
+          min: 1
+          max: 64
+      - id: node_id
+        size: node_id_len
+      - id: gsid
+        type: u2
+        valid:
+          min: 1
+      - id: expires_at_unix
+        type: u8
+      - id: hub_endpoint_len
+        type: u1
+        valid:
+          min: 1
+      - id: hub_endpoint
+        size: hub_endpoint_len
+      - id: hub_fp
+        size: 32
+        redact: true
+      - id: ticket_verify_key
+        size: 32
+        redact: true
+      - id: bundle_len
+        type: u2
+        valid:
+          max: 4096
+      - id: bundle
+        size: bundle_len
+        redact: true
+  enroll_community_node_err:
+    seq:
+      - id: code
+        type: u4
+        valid:
+          min: 1
+          max: 10
+      - id: message_len
+        type: u1
+      - id: message
+        size: message_len
 enums:
   sid:
     0x00: keep_alive
@@ -508,6 +571,10 @@ enums:
     0x68: friends_remove
     0x69: friends_position
     0xe6: realm_identity_proof
+    0xe7: enroll_community_node
+  enroll_status:
+    '0': ok
+    '1': err
   identity_kind:
     '0': challenge
     '2': result

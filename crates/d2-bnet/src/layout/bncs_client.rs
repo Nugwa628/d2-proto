@@ -68,6 +68,7 @@ pub mod sid {
     pub const REPORT_CRASH: i64 = 0x5d;
     pub const FRIENDS_LIST: i64 = 0x65;
     pub const REALM_IDENTITY_PROOF: i64 = 0xe6;
+    pub const ENROLL_COMMUNITY_NODE: i64 = 0xe7;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -121,6 +122,7 @@ pub mod sid {
             0x5d => "report_crash",
             0x65 => "friends_list",
             0xe6 => "realm_identity_proof",
+            0xe7 => "enroll_community_node",
             _ => return None,
         })
     }
@@ -188,6 +190,7 @@ pub enum BncsClientBody {
     AuthAccountUpgradeProof(AuthAccountUpgradeProof),
     ReportCrash(ReportCrash),
     RealmIdentityProof(RealmIdentityProof),
+    EnrollCommunityNode(EnrollCommunityNode),
     ExtraWork(ExtraWork),
     /// No case matched: the raw bytes.
     Unmatched(Vec<u8>),
@@ -240,6 +243,7 @@ impl BncsClientBody {
             Self::AuthAccountUpgradeProof(v) => v.write(w),
             Self::ReportCrash(v) => v.write(w),
             Self::RealmIdentityProof(v) => v.write(w),
+            Self::EnrollCommunityNode(v) => v.write(w),
             Self::ExtraWork(v) => v.write(w),
             Self::Unmatched(b) => w.bytes(b),
         }
@@ -266,7 +270,7 @@ impl BncsClient {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 4i64), "body")?;
-            let e = match (v_opcode as i64) { 9 => BncsClientBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsClientBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsClientBody::GetChannelList(GetChannelList::read(&mut sub, p)?), 12 => BncsClientBody::JoinChannel(JoinChannel::read(&mut sub, p)?), 14 => BncsClientBody::ChatCommand(ChatCommand::read(&mut sub, p)?), 21 => BncsClientBody::CheckAd(CheckAd::read(&mut sub, p)?), 22 => BncsClientBody::ClickAd(ClickAd::read(&mut sub, p)?), 28 => BncsClientBody::StartAdvex3(StartAdvex3::read(&mut sub, p)?), 30 => BncsClientBody::ClientId2(ClientId2::read(&mut sub, p)?), 33 => BncsClientBody::DisplayAd(DisplayAd::read(&mut sub, p)?), 34 => BncsClientBody::NotifyJoin(NotifyJoin::read(&mut sub, p)?), 37 => BncsClientBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsClientBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 39 => BncsClientBody::WriteUserData(WriteUserData::read(&mut sub, p)?), 49 => BncsClientBody::ChangePassword(ChangePassword::read(&mut sub, p)?), 51 => BncsClientBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsClientBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 65 => BncsClientBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 69 => BncsClientBody::NetGamePort(NetGamePort::read(&mut sub, p)?), 70 => BncsClientBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsClientBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsClientBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsClientBody::AuthAccountCreate(AuthAccountCreate::read(&mut sub, p)?), 83 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsClientBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 89 => BncsClientBody::SetEmail(SetEmail::read(&mut sub, p)?), 90 => BncsClientBody::ResetPassword(ResetPassword::read(&mut sub, p)?), 91 => BncsClientBody::ChangeEmail(ChangeEmail::read(&mut sub, p)?), 5 => BncsClientBody::ClientId(ClientId::read(&mut sub, p)?), 6 => BncsClientBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsClientBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 18 => BncsClientBody::LocaleInfo(LocaleInfo::read(&mut sub, p)?), 41 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 42 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 66 => BncsClientBody::CdKey3(CdKey3::read(&mut sub, p)?), 85 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsClientBody::AuthAccountChangeProof(AuthAccountChangeProof::read(&mut sub, p)?), 88 => BncsClientBody::AuthAccountUpgradeProof(AuthAccountUpgradeProof::read(&mut sub, p)?), 93 => BncsClientBody::ReportCrash(ReportCrash::read(&mut sub, p)?), 230 => BncsClientBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 75 => BncsClientBody::ExtraWork(ExtraWork::read(&mut sub, p)?), _ => BncsClientBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 9 => BncsClientBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsClientBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsClientBody::GetChannelList(GetChannelList::read(&mut sub, p)?), 12 => BncsClientBody::JoinChannel(JoinChannel::read(&mut sub, p)?), 14 => BncsClientBody::ChatCommand(ChatCommand::read(&mut sub, p)?), 21 => BncsClientBody::CheckAd(CheckAd::read(&mut sub, p)?), 22 => BncsClientBody::ClickAd(ClickAd::read(&mut sub, p)?), 28 => BncsClientBody::StartAdvex3(StartAdvex3::read(&mut sub, p)?), 30 => BncsClientBody::ClientId2(ClientId2::read(&mut sub, p)?), 33 => BncsClientBody::DisplayAd(DisplayAd::read(&mut sub, p)?), 34 => BncsClientBody::NotifyJoin(NotifyJoin::read(&mut sub, p)?), 37 => BncsClientBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsClientBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 39 => BncsClientBody::WriteUserData(WriteUserData::read(&mut sub, p)?), 49 => BncsClientBody::ChangePassword(ChangePassword::read(&mut sub, p)?), 51 => BncsClientBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsClientBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 65 => BncsClientBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 69 => BncsClientBody::NetGamePort(NetGamePort::read(&mut sub, p)?), 70 => BncsClientBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsClientBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsClientBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsClientBody::AuthAccountCreate(AuthAccountCreate::read(&mut sub, p)?), 83 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsClientBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 89 => BncsClientBody::SetEmail(SetEmail::read(&mut sub, p)?), 90 => BncsClientBody::ResetPassword(ResetPassword::read(&mut sub, p)?), 91 => BncsClientBody::ChangeEmail(ChangeEmail::read(&mut sub, p)?), 5 => BncsClientBody::ClientId(ClientId::read(&mut sub, p)?), 6 => BncsClientBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsClientBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 18 => BncsClientBody::LocaleInfo(LocaleInfo::read(&mut sub, p)?), 41 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 42 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 66 => BncsClientBody::CdKey3(CdKey3::read(&mut sub, p)?), 85 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsClientBody::AuthAccountChangeProof(AuthAccountChangeProof::read(&mut sub, p)?), 88 => BncsClientBody::AuthAccountUpgradeProof(AuthAccountUpgradeProof::read(&mut sub, p)?), 93 => BncsClientBody::ReportCrash(ReportCrash::read(&mut sub, p)?), 230 => BncsClientBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 231 => BncsClientBody::EnrollCommunityNode(EnrollCommunityNode::read(&mut sub, p)?), 75 => BncsClientBody::ExtraWork(ExtraWork::read(&mut sub, p)?), _ => BncsClientBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -2185,5 +2189,89 @@ impl RealmIdentityProof {
         w.bytes(&self.machine_hash);
         w.int(u64::from(*&self.len_proof), 2);
         w.bytes(&self.proof);
+    }
+}
+
+/// 0xE7 EnrollCommunityNode, client to server, version 1: request community game node enrollment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnrollCommunityNode {
+    pub version: u8,
+    pub node_fp: Vec<u8>,
+    pub region_len: u8,
+    pub region: Vec<u8>,
+    pub label_len: u8,
+    pub label: Vec<u8>,
+    pub max_seats: u16,
+    pub mod_manifest_sha256: Vec<u8>,
+}
+
+impl EnrollCommunityNode {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_node_fp: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "node_fp")?;
+            let e = sub.rest();
+            v_node_fp = e;
+        }
+        let mut v_region_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "region_len: not valid (min)")); }
+            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "region_len: not valid (max)")); }
+            v_region_len = e;
+        }
+        let mut v_region: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_region_len as i64), "region")?;
+            let e = sub.rest();
+            v_region = e;
+        }
+        let mut v_label_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "label_len: not valid (min)")); }
+            if !((e as i64) <= 48i64) { return Err(Error::new(ErrorKind::Invalid, "label_len: not valid (max)")); }
+            v_label_len = e;
+        }
+        let mut v_label: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_label_len as i64), "label")?;
+            let e = sub.rest();
+            v_label = e;
+        }
+        let mut v_max_seats: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "max_seats: not valid (min)")); }
+            if !((e as i64) <= 256i64) { return Err(Error::new(ErrorKind::Invalid, "max_seats: not valid (max)")); }
+            v_max_seats = e;
+        }
+        let mut v_mod_manifest_sha256: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "mod_manifest_sha256")?;
+            let e = sub.rest();
+            v_mod_manifest_sha256 = e;
+        }
+        Ok(Self { version: v_version, node_fp: v_node_fp, region_len: v_region_len, region: v_region, label_len: v_label_len, label: v_label, max_seats: v_max_seats, mod_manifest_sha256: v_mod_manifest_sha256 })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.bytes(&self.node_fp);
+        w.int(u64::from(*&self.region_len), 1);
+        w.bytes(&self.region);
+        w.int(u64::from(*&self.label_len), 1);
+        w.bytes(&self.label);
+        w.int(u64::from(*&self.max_seats), 2);
+        w.bytes(&self.mod_manifest_sha256);
     }
 }

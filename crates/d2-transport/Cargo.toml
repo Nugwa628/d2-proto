@@ -20,6 +20,8 @@ quic = [
     "dep:sha2",
     "dep:bytes",
     "dep:ring",
+    "dep:libc",
+    "dep:windows-sys",
 ]
 
 [dependencies]
@@ -33,6 +35,22 @@ socket2 = { version = "0.6", optional = true }
 sha2 = { version = "0.10", optional = true }
 bytes = { version = "1", optional = true }
 ring = { version = "0.17", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 d2-realm-tls = { path = "../d2-realm-tls" }

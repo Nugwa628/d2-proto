@@ -65,6 +65,7 @@ pub mod sid {
     pub const FRIENDS_REMOVE: i64 = 0x68;
     pub const FRIENDS_POSITION: i64 = 0x69;
     pub const REALM_IDENTITY_PROOF: i64 = 0xe6;
+    pub const ENROLL_COMMUNITY_NODE: i64 = 0xe7;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -115,6 +116,21 @@ pub mod sid {
             0x68 => "friends_remove",
             0x69 => "friends_position",
             0xe6 => "realm_identity_proof",
+            0xe7 => "enroll_community_node",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `enroll_status`: the named values.
+pub mod enroll_status {
+    pub const OK: i64 = 0x0;
+    pub const ERR: i64 = 0x1;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x0 => "ok",
+            0x1 => "err",
             _ => return None,
         })
     }
@@ -233,6 +249,7 @@ pub enum BncsServerBody {
     WorkFile(WorkFile),
     AuthAccountUpgrade(AuthAccountUpgrade),
     RealmIdentityProof(RealmIdentityProof),
+    EnrollCommunityNode(EnrollCommunityNode),
     /// No case matched: the raw bytes.
     Unmatched(Vec<u8>),
 }
@@ -281,6 +298,7 @@ impl BncsServerBody {
             Self::WorkFile(v) => v.write(w),
             Self::AuthAccountUpgrade(v) => v.write(w),
             Self::RealmIdentityProof(v) => v.write(w),
+            Self::EnrollCommunityNode(v) => v.write(w),
             Self::Unmatched(b) => w.bytes(b),
         }
     }
@@ -306,7 +324,7 @@ impl BncsServer {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 4i64), "body")?;
-            let e = match (v_opcode as i64) { 5 => BncsServerBody::ClientId(ClientId::read(&mut sub, p)?), 9 => BncsServerBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsServerBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsServerBody::ChannelList(ChannelList::read(&mut sub, p)?), 15 => BncsServerBody::ChatEvent(ChatEvent::read(&mut sub, p)?), 21 => BncsServerBody::CheckAd(CheckAd::read(&mut sub, p)?), 28 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 25 => BncsServerBody::MessageBox(MessageBox::read(&mut sub, p)?), 37 => BncsServerBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsServerBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 49 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 51 => BncsServerBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsServerBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsServerBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsServerBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 64 => BncsServerBody::QueryRealms2(QueryRealms2::read(&mut sub, p)?), 65 => BncsServerBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 70 => BncsServerBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsServerBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsServerBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 83 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 101 => BncsServerBody::FriendsList(FriendsList::read(&mut sub, p)?), 102 => BncsServerBody::FriendsUpdate(FriendsUpdate::read(&mut sub, p)?), 103 => BncsServerBody::FriendsAdd(FriendsAdd::read(&mut sub, p)?), 104 => BncsServerBody::FriendsRemove(FriendsRemove::read(&mut sub, p)?), 105 => BncsServerBody::FriendsPosition(FriendsPosition::read(&mut sub, p)?), 4 => BncsServerBody::ServerList(ServerList::read(&mut sub, p)?), 6 => BncsServerBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsServerBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 29 => BncsServerBody::LogonChallengeEx(LogonChallengeEx::read(&mut sub, p)?), 32 => BncsServerBody::Announcement(Announcement::read(&mut sub, p)?), 40 => BncsServerBody::LogonChallenge(LogonChallenge::read(&mut sub, p)?), 41 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 42 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 66 => BncsServerBody::CdKey3(CdKey3::read(&mut sub, p)?), 74 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 76 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 85 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 87 => BncsServerBody::AuthAccountUpgrade(AuthAccountUpgrade::read(&mut sub, p)?), 88 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 230 => BncsServerBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), _ => BncsServerBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 5 => BncsServerBody::ClientId(ClientId::read(&mut sub, p)?), 9 => BncsServerBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsServerBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsServerBody::ChannelList(ChannelList::read(&mut sub, p)?), 15 => BncsServerBody::ChatEvent(ChatEvent::read(&mut sub, p)?), 21 => BncsServerBody::CheckAd(CheckAd::read(&mut sub, p)?), 28 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 25 => BncsServerBody::MessageBox(MessageBox::read(&mut sub, p)?), 37 => BncsServerBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsServerBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 49 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 51 => BncsServerBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsServerBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsServerBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsServerBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 64 => BncsServerBody::QueryRealms2(QueryRealms2::read(&mut sub, p)?), 65 => BncsServerBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 70 => BncsServerBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsServerBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsServerBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 83 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 101 => BncsServerBody::FriendsList(FriendsList::read(&mut sub, p)?), 102 => BncsServerBody::FriendsUpdate(FriendsUpdate::read(&mut sub, p)?), 103 => BncsServerBody::FriendsAdd(FriendsAdd::read(&mut sub, p)?), 104 => BncsServerBody::FriendsRemove(FriendsRemove::read(&mut sub, p)?), 105 => BncsServerBody::FriendsPosition(FriendsPosition::read(&mut sub, p)?), 4 => BncsServerBody::ServerList(ServerList::read(&mut sub, p)?), 6 => BncsServerBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsServerBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 29 => BncsServerBody::LogonChallengeEx(LogonChallengeEx::read(&mut sub, p)?), 32 => BncsServerBody::Announcement(Announcement::read(&mut sub, p)?), 40 => BncsServerBody::LogonChallenge(LogonChallenge::read(&mut sub, p)?), 41 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 42 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 66 => BncsServerBody::CdKey3(CdKey3::read(&mut sub, p)?), 74 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 76 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 85 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 87 => BncsServerBody::AuthAccountUpgrade(AuthAccountUpgrade::read(&mut sub, p)?), 88 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 230 => BncsServerBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 231 => BncsServerBody::EnrollCommunityNode(EnrollCommunityNode::read(&mut sub, p)?), _ => BncsServerBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -1990,5 +2008,223 @@ impl IdentityResult {
     #[allow(clippy::all)]
     pub fn write(&self, w: &mut Writer) {
         w.int(u64::from(*&self.code), 4);
+    }
+}
+
+/// 0xE7 EnrollCommunityNode, server to client, version 1: enrollment grant (status 0) or refusal (status 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnrollCommunityNode {
+    pub version: u8,
+    /// Values: [`enroll_status`].
+    pub status: u8,
+    pub payload: EnrollCommunityNodePayload,
+}
+
+/// The `payload` of [`EnrollCommunityNode`], selected by its switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollCommunityNodePayload {
+    EnrollCommunityNodeOk(EnrollCommunityNodeOk),
+    EnrollCommunityNodeErr(EnrollCommunityNodeErr),
+    /// No case matched: nothing was read.
+    NoCase,
+}
+impl Default for EnrollCommunityNodePayload {
+    fn default() -> Self {
+        Self::NoCase
+    }
+}
+#[cfg(feature = "server")]
+impl EnrollCommunityNodePayload {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::EnrollCommunityNodeOk(v) => v.write(w),
+            Self::EnrollCommunityNodeErr(v) => v.write(w),
+            Self::NoCase => {}
+        }
+    }
+}
+
+impl EnrollCommunityNode {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_status: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(enroll_status::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "status: not valid (in-enum)")); }
+            v_status = e;
+        }
+        let mut v_payload: EnrollCommunityNodePayload = Default::default();
+        {
+            let e = match (v_status as i64) { 0 => EnrollCommunityNodePayload::EnrollCommunityNodeOk(EnrollCommunityNodeOk::read(r, p)?), 1 => EnrollCommunityNodePayload::EnrollCommunityNodeErr(EnrollCommunityNodeErr::read(r, p)?), _ => EnrollCommunityNodePayload::NoCase };
+            v_payload = e;
+        }
+        Ok(Self { version: v_version, status: v_status, payload: v_payload })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.int(u64::from(*&self.status), 1);
+        (&self.payload).write(w);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EnrollCommunityNodeOk {
+    pub node_id_len: u8,
+    pub node_id: Vec<u8>,
+    pub gsid: u16,
+    pub expires_at_unix: u64,
+    pub hub_endpoint_len: u8,
+    pub hub_endpoint: Vec<u8>,
+    pub hub_fp: Vec<u8>,
+    pub ticket_verify_key: Vec<u8>,
+    pub bundle_len: u16,
+    pub bundle: Vec<u8>,
+}
+
+impl std::fmt::Debug for EnrollCommunityNodeOk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("EnrollCommunityNodeOk");
+        s.field("node_id_len", &self.node_id_len);
+        s.field("node_id", &self.node_id);
+        s.field("gsid", &self.gsid);
+        s.field("expires_at_unix", &self.expires_at_unix);
+        s.field("hub_endpoint_len", &self.hub_endpoint_len);
+        s.field("hub_endpoint", &self.hub_endpoint);
+        s.field("hub_fp_len", &self.hub_fp.len());
+        s.field("ticket_verify_key_len", &self.ticket_verify_key.len());
+        s.field("bundle_len", &self.bundle_len);
+        s.field("bundle_len", &self.bundle.len());
+        s.finish_non_exhaustive()
+    }
+}
+
+impl EnrollCommunityNodeOk {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_node_id_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "node_id_len: not valid (min)")); }
+            if !((e as i64) <= 64i64) { return Err(Error::new(ErrorKind::Invalid, "node_id_len: not valid (max)")); }
+            v_node_id_len = e;
+        }
+        let mut v_node_id: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_node_id_len as i64), "node_id")?;
+            let e = sub.rest();
+            v_node_id = e;
+        }
+        let mut v_gsid: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "gsid: not valid (min)")); }
+            v_gsid = e;
+        }
+        let mut v_expires_at_unix: u64 = Default::default();
+        {
+            let e = r.int(8)? as u64;
+            v_expires_at_unix = e;
+        }
+        let mut v_hub_endpoint_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "hub_endpoint_len: not valid (min)")); }
+            v_hub_endpoint_len = e;
+        }
+        let mut v_hub_endpoint: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_hub_endpoint_len as i64), "hub_endpoint")?;
+            let e = sub.rest();
+            v_hub_endpoint = e;
+        }
+        let mut v_hub_fp: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "hub_fp")?;
+            let e = sub.rest();
+            v_hub_fp = e;
+        }
+        let mut v_ticket_verify_key: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "ticket_verify_key")?;
+            let e = sub.rest();
+            v_ticket_verify_key = e;
+        }
+        let mut v_bundle_len: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            if !((e as i64) <= 4096i64) { return Err(Error::new(ErrorKind::Invalid, "bundle_len: not valid (max)")); }
+            v_bundle_len = e;
+        }
+        let mut v_bundle: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_bundle_len as i64), "bundle")?;
+            let e = sub.rest();
+            v_bundle = e;
+        }
+        Ok(Self { node_id_len: v_node_id_len, node_id: v_node_id, gsid: v_gsid, expires_at_unix: v_expires_at_unix, hub_endpoint_len: v_hub_endpoint_len, hub_endpoint: v_hub_endpoint, hub_fp: v_hub_fp, ticket_verify_key: v_ticket_verify_key, bundle_len: v_bundle_len, bundle: v_bundle })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.node_id_len), 1);
+        w.bytes(&self.node_id);
+        w.int(u64::from(*&self.gsid), 2);
+        w.int(u64::from(*&self.expires_at_unix), 8);
+        w.int(u64::from(*&self.hub_endpoint_len), 1);
+        w.bytes(&self.hub_endpoint);
+        w.bytes(&self.hub_fp);
+        w.bytes(&self.ticket_verify_key);
+        w.int(u64::from(*&self.bundle_len), 2);
+        w.bytes(&self.bundle);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnrollCommunityNodeErr {
+    pub code: u32,
+    pub message_len: u8,
+    pub message: Vec<u8>,
+}
+
+impl EnrollCommunityNodeErr {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_code: u32 = Default::default();
+        {
+            let e = r.int(4)? as u32;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "code: not valid (min)")); }
+            if !((e as i64) <= 10i64) { return Err(Error::new(ErrorKind::Invalid, "code: not valid (max)")); }
+            v_code = e;
+        }
+        let mut v_message_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            v_message_len = e;
+        }
+        let mut v_message: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_message_len as i64), "message")?;
+            let e = sub.rest();
+            v_message = e;
+        }
+        Ok(Self { code: v_code, message_len: v_message_len, message: v_message })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.code), 4);
+        w.int(u64::from(*&self.message_len), 1);
+        w.bytes(&self.message);
     }
 }

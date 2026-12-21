@@ -112,6 +112,10 @@ fn pem_error(path: &Path, error: rustls_pki_types::pem::Error) -> io::Error {
 }
 
 fn write_new_file(path: &Path, contents: &[u8], owner_only: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    if owner_only {
+        return write_new_file_owner_only_windows(path, contents);
+    }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -119,9 +123,150 @@ fn write_new_file(path: &Path, contents: &[u8], owner_only: bool) -> io::Result<
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = owner_only;
     let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+#[cfg(windows)]
+fn write_new_file_owner_only_windows(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+        TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, GetTokenInformation, InitializeSecurityDescriptor, NO_INHERITANCE, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    let ok = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    if ok != 0 {
+        return Err(io::Error::other("GetTokenInformation unexpectedly succeeded with zero-length buffer"));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+        return Err(err);
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>()).max(1);
+    let mut token_buf = vec![0usize; words];
+    let buf_bytes = u32::try_from(token_buf.len() * std::mem::size_of::<usize>())
+        .map_err(|_| io::Error::other("token buffer size overflow"))?;
+    if unsafe { GetTokenInformation(token, TokenUser, token_buf.as_mut_ptr().cast(), buf_bytes, &mut needed) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(io::Error::other("GetTokenInformation returned truncated TOKEN_USER"));
+    }
+    let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let user_sid = token_user.User.Sid;
+    if user_sid.is_null() {
+        return Err(io::Error::other("process token returned a null user SID"));
+    }
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_ALL_ACCESS,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: user_sid.cast(),
+        },
+    };
+
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let acl_status = unsafe { SetEntriesInAclW(1, &ea, ptr::null(), &mut dacl) };
+    if acl_status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(acl_status as i32));
+    }
+    if dacl.is_null() {
+        return Err(io::Error::other("SetEntriesInAclW returned a null DACL"));
+    }
+    let _dacl_guard = LocalMemGuard(dacl.cast());
+
+    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let sd_ptr: *mut c_void = (&raw mut sd).cast();
+    if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, dacl, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    };
+
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide_path.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"));
+    }
+    wide_path.push(0);
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_handle(handle) };
     file.write_all(contents)?;
     file.sync_all()
 }

@@ -247,6 +247,8 @@ fn check_matching(mcp: &mut McpSession) {
             reach: JoinReach::Punch,
             ticket: Some(vec![9, 8, 7]),
             player_hosted: true,
+            region_id: None,
+            host_name: None,
         })
     );
     let GameTicket { address, port, game_hash, game_token, game_name, character } = ticket;

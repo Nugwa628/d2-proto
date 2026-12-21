@@ -8,7 +8,12 @@ use std::net::SocketAddr;
 
 use d2_transport::JoinReach;
 
-use super::mcp_client::{CharacterActs as CharacterActsRequest, TerrorOp};
+use super::mcp_client::{
+    CharacterActs as CharacterActsRequest, TerrorOp, check_region_id, check_utf8_no_ctrl, read_region_id, read_utf8_u8,
+};
+pub use super::mcp_client::{
+    MAX_REGION_CATALOG_ENTRIES, MAX_REGION_ID_LEN, REALM_REGIONS_ID, REALM_REGIONS_VERSION, is_valid_region_id,
+};
 use super::wire::{
     Body, CBytes, Field, Ipv4, Reader, Rest, SockAddr, WireError, WireResult, Writer, bytes_text,
     count_u16, count_u32, count_u8, dispatch, get_count, message, put_all,
@@ -423,6 +428,225 @@ pub const JOIN_GAME_ENDPOINT_FLAG_REISSUE: u8 = 0x02;
 const JOIN_GAME_ENDPOINT_FLAGS: u8 = JOIN_GAME_ENDPOINT_FLAG_PLAYER_HOSTED | JOIN_GAME_ENDPOINT_FLAG_REISSUE;
 pub const MAX_JOIN_ENDPOINT_CANDIDATES: usize = 4;
 
+pub const MAX_REGION_LABEL_LEN: usize = 48;
+pub const MAX_HOST_NAME_LEN: usize = 32;
+pub const MAX_REGION_PROBE_ADDRS: usize = 4;
+pub const MAX_GAME_META_ENTRIES: usize = 64;
+pub const MAX_GAME_NAME_LEN: usize = 32;
+pub const REALM_REGIONS_SERVER_KIND_CATALOG: u8 = 0;
+pub const REALM_REGIONS_SERVER_KIND_GAME_META: u8 = 1;
+pub const REGION_FLAG_PLAYER_HOSTED: u8 = 0x01;
+pub const REGION_TIER_OFFICIAL: u8 = 1;
+pub const REGION_TIER_COMMUNITY: u8 = 2;
+
+/// One region entry in an 0xE5 RegionsCatalog message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionBucket {
+    pub region_id: String,
+    pub label: String,
+    pub tier: u8,
+    pub player_hosted: bool,
+    pub host_name: String,
+    pub probe_addrs: Vec<SocketAddr>,
+    pub active_games: u16,
+    pub free_seats: u16,
+}
+
+impl RegionBucket {
+    fn check(&self) -> WireResult<()> {
+        check_region_id(&self.region_id, "region_id")?;
+        check_utf8_no_ctrl(&self.label, 1, MAX_REGION_LABEL_LEN, "label")?;
+        if !matches!(self.tier, REGION_TIER_OFFICIAL | REGION_TIER_COMMUNITY) {
+            return Err(WireError::InvalidValue { field: "tier" });
+        }
+        check_utf8_no_ctrl(&self.host_name, 0, MAX_HOST_NAME_LEN, "host_name")?;
+        let distinct = self.probe_addrs.iter().enumerate().all(|(i, a)| !self.probe_addrs[..i].contains(a));
+        if self.probe_addrs.len() > MAX_REGION_PROBE_ADDRS || !distinct {
+            return Err(WireError::InvalidValue { field: "probe_addrs" });
+        }
+        Ok(())
+    }
+
+    fn encode(&self, w: &mut Writer) -> WireResult<()> {
+        self.check()?;
+        w.u8(self.region_id.len() as u8);
+        w.bytes(self.region_id.as_bytes());
+        w.u8(self.label.len() as u8);
+        w.bytes(self.label.as_bytes());
+        w.u8(self.tier);
+        w.u8(if self.player_hosted { REGION_FLAG_PLAYER_HOSTED } else { 0 });
+        w.u8(self.host_name.len() as u8);
+        w.bytes(self.host_name.as_bytes());
+        w.u8(self.probe_addrs.len() as u8);
+        for addr in &self.probe_addrs {
+            SockAddr(*addr).encode(w)?;
+        }
+        w.u16(self.active_games);
+        w.u16(self.free_seats);
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> WireResult<Self> {
+        let region_id = read_region_id(r, false, "region_id_len", "region_id")?;
+        let label = read_utf8_u8(r, 1, MAX_REGION_LABEL_LEN, true, "label_len", "label")?;
+        let tier = r.u8("tier")?;
+        if !matches!(tier, REGION_TIER_OFFICIAL | REGION_TIER_COMMUNITY) {
+            return Err(WireError::InvalidValue { field: "tier" });
+        }
+        let flags = r.u8("flags")?;
+        if flags & !REGION_FLAG_PLAYER_HOSTED != 0 {
+            return Err(WireError::InvalidValue { field: "flags" });
+        }
+        let host_name = read_utf8_u8(r, 0, MAX_HOST_NAME_LEN, true, "host_name_len", "host_name")?;
+        let num_probe_addrs = usize::from(r.u8("num_probe_addrs")?);
+        if num_probe_addrs > MAX_REGION_PROBE_ADDRS {
+            return Err(WireError::InvalidValue { field: "num_probe_addrs" });
+        }
+        let mut probe_addrs = Vec::with_capacity(num_probe_addrs);
+        for _ in 0..num_probe_addrs {
+            let addr = SockAddr::decode(r)?.0;
+            if probe_addrs.contains(&addr) {
+                return Err(WireError::InvalidValue { field: "probe_addrs" });
+            }
+            probe_addrs.push(addr);
+        }
+        let active_games = r.u16("active_games")?;
+        let free_seats = r.u16("free_seats")?;
+        Ok(Self {
+            region_id,
+            label,
+            tier,
+            player_hosted: flags & REGION_FLAG_PLAYER_HOSTED != 0,
+            host_name,
+            probe_addrs,
+            active_games,
+            free_seats,
+        })
+    }
+}
+
+/// One per-game region/host entry in an 0xE5 GameMeta message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameRegionMeta {
+    pub game_name: String,
+    pub region_id: String,
+    pub player_hosted: bool,
+    pub host_name: String,
+}
+
+impl GameRegionMeta {
+    fn check(&self) -> WireResult<()> {
+        check_utf8_no_ctrl(&self.game_name, 1, MAX_GAME_NAME_LEN, "game_name")?;
+        if !self.region_id.is_empty() {
+            check_region_id(&self.region_id, "region_id")?;
+        }
+        check_utf8_no_ctrl(&self.host_name, 0, MAX_HOST_NAME_LEN, "host_name")?;
+        Ok(())
+    }
+
+    fn encode(&self, w: &mut Writer) -> WireResult<()> {
+        self.check()?;
+        w.u8(self.game_name.len() as u8);
+        w.bytes(self.game_name.as_bytes());
+        w.u8(self.region_id.len() as u8);
+        w.bytes(self.region_id.as_bytes());
+        w.u8(if self.player_hosted { REGION_FLAG_PLAYER_HOSTED } else { 0 });
+        w.u8(self.host_name.len() as u8);
+        w.bytes(self.host_name.as_bytes());
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> WireResult<Self> {
+        let game_name = read_utf8_u8(r, 1, MAX_GAME_NAME_LEN, true, "game_name_len", "game_name")?;
+        let region_id = read_region_id(r, true, "region_id_len", "region_id")?;
+        let flags = r.u8("flags")?;
+        if flags & !REGION_FLAG_PLAYER_HOSTED != 0 {
+            return Err(WireError::InvalidValue { field: "flags" });
+        }
+        let host_name = read_utf8_u8(r, 0, MAX_HOST_NAME_LEN, true, "host_name_len", "host_name")?;
+        Ok(Self {
+            game_name,
+            region_id,
+            player_hosted: flags & REGION_FLAG_PLAYER_HOSTED != 0,
+            host_name,
+        })
+    }
+}
+
+/// 0xE5, version 1: region catalog (kind 0) or per-game region metadata (kind 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealmRegions {
+    RegionsCatalog { regions: Vec<RegionBucket> },
+    GameMeta { entries: Vec<GameRegionMeta> },
+}
+
+impl Body for RealmRegions {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        match self {
+            Self::RegionsCatalog { regions } => {
+                if regions.len() > MAX_REGION_CATALOG_ENTRIES {
+                    return Err(WireError::InvalidValue { field: "regions" });
+                }
+                for bucket in regions {
+                    bucket.check()?;
+                }
+                w.u8(REALM_REGIONS_VERSION);
+                w.u8(REALM_REGIONS_SERVER_KIND_CATALOG);
+                w.u8(regions.len() as u8);
+                for bucket in regions {
+                    bucket.encode(w)?;
+                }
+            }
+            Self::GameMeta { entries } => {
+                if entries.len() > MAX_GAME_META_ENTRIES {
+                    return Err(WireError::InvalidValue { field: "entries" });
+                }
+                for entry in entries {
+                    entry.check()?;
+                }
+                w.u8(REALM_REGIONS_VERSION);
+                w.u8(REALM_REGIONS_SERVER_KIND_GAME_META);
+                w.u8(entries.len() as u8);
+                for entry in entries {
+                    entry.encode(w)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        if r.u8("version")? != REALM_REGIONS_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        match r.u8("kind")? {
+            REALM_REGIONS_SERVER_KIND_CATALOG => {
+                let count = usize::from(r.u8("num_regions")?);
+                if count > MAX_REGION_CATALOG_ENTRIES {
+                    return Err(WireError::InvalidValue { field: "num_regions" });
+                }
+                let mut regions = Vec::with_capacity(count);
+                for _ in 0..count {
+                    regions.push(RegionBucket::decode(r)?);
+                }
+                Ok(Self::RegionsCatalog { regions })
+            }
+            REALM_REGIONS_SERVER_KIND_GAME_META => {
+                let count = usize::from(r.u8("num_entries")?);
+                if count > MAX_GAME_META_ENTRIES {
+                    return Err(WireError::InvalidValue { field: "num_entries" });
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push(GameRegionMeta::decode(r)?);
+                }
+                Ok(Self::GameMeta { entries })
+            }
+            _ => Err(WireError::InvalidValue { field: "kind" }),
+        }
+    }
+}
+
 /// 0xE4, version 1: where to dial the game node over QUIC. It precedes the successful MCP_JOINGAME
 /// (0x04) with the same `request_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,6 +825,7 @@ dispatch!(
         0xe2 => CharacterActs,
         0xe3 => TerrorZones,
         0xe4 => JoinGameEndpoint,
+        0xe5 => RealmRegions,
     }
 );
 

@@ -130,6 +130,171 @@ message!(
 
 pub const CHARACTER_ACTS_VERSION: u8 = 1;
 
+pub const REALM_REGIONS_ID: u8 = 0xe5;
+pub const REALM_REGIONS_VERSION: u8 = 1;
+pub const MAX_REGION_ID_LEN: usize = 16;
+pub const MAX_REGION_CATALOG_ENTRIES: usize = 32;
+pub const REALM_REGIONS_CLIENT_KIND_CREATE_PREF: u8 = 0;
+pub const REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG: u8 = 1;
+pub const CREATE_PREF_FLAG_ALLOW_COMMUNITY: u8 = 0x01;
+
+/// Returns true when `id` is 1..=16 ASCII lowercase letters, digits, or hyphens.
+pub fn is_valid_region_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=MAX_REGION_ID_LEN).contains(&bytes.len())
+        && bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub(crate) fn check_region_id(id: &str, field: &'static str) -> WireResult<()> {
+    if !is_valid_region_id(id) {
+        return Err(WireError::InvalidValue { field });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_utf8_no_ctrl(value: &str, min: usize, max: usize, field: &'static str) -> WireResult<()> {
+    if !(min..=max).contains(&value.len()) || value.chars().any(char::is_control) {
+        return Err(WireError::InvalidValue { field });
+    }
+    Ok(())
+}
+
+pub(crate) fn read_region_id(
+    r: &mut Reader<'_>,
+    allow_empty: bool,
+    len_field: &'static str,
+    field: &'static str,
+) -> WireResult<String> {
+    let len = usize::from(r.u8(len_field)?);
+    let min = usize::from(!allow_empty);
+    if !(min..=MAX_REGION_ID_LEN).contains(&len) {
+        return Err(WireError::InvalidValue { field: len_field });
+    }
+    let bytes = r.bytes(len, field)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| WireError::InvalidValue { field })?;
+    if !text.is_empty() {
+        check_region_id(text, field)?;
+    }
+    Ok(text.to_owned())
+}
+
+pub(crate) fn read_utf8_u8(
+    r: &mut Reader<'_>,
+    min: usize,
+    max: usize,
+    no_ctrl: bool,
+    len_field: &'static str,
+    field: &'static str,
+) -> WireResult<String> {
+    let len = usize::from(r.u8(len_field)?);
+    if !(min..=max).contains(&len) {
+        return Err(WireError::InvalidValue { field: len_field });
+    }
+    let bytes = r.bytes(len, field)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| WireError::InvalidValue { field })?;
+    if no_ctrl {
+        if text.chars().any(char::is_control) {
+            return Err(WireError::InvalidValue { field });
+        }
+    } else if bytes.contains(&0) {
+        return Err(WireError::InvalidValue { field });
+    }
+    Ok(text.to_owned())
+}
+
+/// 0xE5, version 1: game creation region preference (kind 0) or catalog request (kind 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealmRegions {
+    CreateGamePreference {
+        request_id: u16,
+        preferred_region: Option<String>,
+        allow_community: bool,
+        client_rtts: Vec<(String, u16)>,
+    },
+    RequestCatalog,
+}
+
+impl Body for RealmRegions {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        match self {
+            Self::CreateGamePreference { request_id, preferred_region, allow_community, client_rtts } => {
+                if let Some(region) = preferred_region {
+                    check_region_id(region, "preferred_region")?;
+                }
+                if client_rtts.len() > MAX_REGION_CATALOG_ENTRIES {
+                    return Err(WireError::InvalidValue { field: "client_rtts" });
+                }
+                for (i, (region_id, _)) in client_rtts.iter().enumerate() {
+                    check_region_id(region_id, "region_id")?;
+                    if client_rtts[..i].iter().any(|(prev, _)| prev == region_id) {
+                        return Err(WireError::InvalidValue { field: "client_rtts" });
+                    }
+                }
+                w.u8(REALM_REGIONS_VERSION);
+                w.u8(REALM_REGIONS_CLIENT_KIND_CREATE_PREF);
+                w.u16(*request_id);
+                w.u8(if *allow_community { CREATE_PREF_FLAG_ALLOW_COMMUNITY } else { 0 });
+                match preferred_region {
+                    Some(region) => {
+                        w.u8(region.len() as u8);
+                        w.bytes(region.as_bytes());
+                    }
+                    None => w.u8(0),
+                }
+                w.u8(client_rtts.len() as u8);
+                for (region_id, rtt_ms) in client_rtts {
+                    w.u8(region_id.len() as u8);
+                    w.bytes(region_id.as_bytes());
+                    w.u16(*rtt_ms);
+                }
+            }
+            Self::RequestCatalog => {
+                w.u8(REALM_REGIONS_VERSION);
+                w.u8(REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        if r.u8("version")? != REALM_REGIONS_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        match r.u8("kind")? {
+            REALM_REGIONS_CLIENT_KIND_CREATE_PREF => {
+                let request_id = r.u16("request_id")?;
+                let flags = r.u8("flags")?;
+                if flags & !CREATE_PREF_FLAG_ALLOW_COMMUNITY != 0 {
+                    return Err(WireError::InvalidValue { field: "flags" });
+                }
+                let preferred = read_region_id(r, true, "preferred_region_len", "preferred_region")?;
+                let preferred_region = (!preferred.is_empty()).then_some(preferred);
+                let num_rtts = usize::from(r.u8("num_rtts")?);
+                if num_rtts > MAX_REGION_CATALOG_ENTRIES {
+                    return Err(WireError::InvalidValue { field: "num_rtts" });
+                }
+                let mut client_rtts = Vec::with_capacity(num_rtts);
+                for _ in 0..num_rtts {
+                    let region_id = read_region_id(r, false, "region_id_len", "region_id")?;
+                    if client_rtts.iter().any(|(prev, _)| prev == &region_id) {
+                        return Err(WireError::InvalidValue { field: "client_rtts" });
+                    }
+                    let rtt_ms = r.u16("rtt_ms")?;
+                    client_rtts.push((region_id, rtt_ms));
+                }
+                Ok(Self::CreateGamePreference {
+                    request_id,
+                    preferred_region,
+                    allow_community: flags & CREATE_PREF_FLAG_ALLOW_COMMUNITY != 0,
+                    client_rtts,
+                })
+            }
+            REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG => Ok(Self::RequestCatalog),
+            _ => Err(WireError::InvalidValue { field: "kind" }),
+        }
+    }
+}
+
 /// Explicit private 3.4 realm requests. Only use with a known compatible gateway.
 /// The choice is part of the create itself, so a failed poll never calls for an ordinary create.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +450,7 @@ dispatch!(
         0x19 => CharList2,
         0xe2 => CharacterActs,
         0xe3 => TerrorZones,
+        0xe5 => RealmRegions,
     }
 );
 

@@ -42,6 +42,7 @@ seq:
         mcp::character_acts: character_acts
         mcp::terror_zones: terror_zones
         mcp::join_game_endpoint: join_game_endpoint
+        mcp::realm_regions: realm_regions
         mcp::unnamed08: callback_data
         mcp::unnamed09: callback_data_skip
         mcp::unnamed0b: result
@@ -361,6 +362,113 @@ types:
         size: 16
       - id: port
         type: u2be
+  realm_regions:
+    doc: 'Optional gateway extension, version 1: region catalog (kind 0) or per-game region metadata (kind 1).'
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: kind
+        type: u1
+        enum: realm_regions_server_kind
+        valid:
+          in-enum: true
+      - id: payload
+        type:
+          switch-on: kind
+          cases:
+            realm_regions_server_kind::catalog: regions_catalog
+            realm_regions_server_kind::game_meta: game_region_meta_list
+  regions_catalog:
+    seq:
+      - id: num_regions
+        type: u1
+        valid:
+          max: 32
+      - id: regions
+        type: region_bucket
+        repeat: expr
+        repeat-expr: num_regions
+  region_bucket:
+    seq:
+      - id: region_id_len
+        type: u1
+        valid:
+          min: 1
+          max: 16
+      - id: region_id
+        size: region_id_len
+      - id: label_len
+        type: u1
+        valid:
+          min: 1
+          max: 48
+      - id: label
+        size: label_len
+      - id: tier
+        type: u1
+        enum: region_tier
+        valid:
+          in-enum: true
+      - id: flags
+        type: u1
+        doc: Bit 0 player hosted; other bits reserved and zero.
+        valid:
+          max: 1
+      - id: host_name_len
+        type: u1
+        valid:
+          max: 32
+      - id: host_name
+        size: host_name_len
+      - id: num_probe_addrs
+        type: u1
+        valid:
+          max: 4
+      - id: probe_addrs
+        type: endpoint_candidate
+        repeat: expr
+        repeat-expr: num_probe_addrs
+      - id: active_games
+        type: u2
+      - id: free_seats
+        type: u2
+  game_region_meta_list:
+    seq:
+      - id: num_entries
+        type: u1
+        valid:
+          max: 64
+      - id: entries
+        type: game_region_meta
+        repeat: expr
+        repeat-expr: num_entries
+  game_region_meta:
+    seq:
+      - id: game_name_len
+        type: u1
+        valid:
+          min: 1
+          max: 32
+      - id: game_name
+        size: game_name_len
+      - id: region_id_len
+        type: u1
+        valid:
+          max: 16
+      - id: region_id
+        size: region_id_len
+      - id: flags
+        type: u1
+        doc: Bit 0 player hosted; other bits reserved and zero.
+        valid:
+          max: 1
+      - id: host_name_len
+        type: u1
+        valid:
+          max: 32
+      - id: host_name
+        size: host_name_len
 enums:
   mcp:
     0x00: no_op
@@ -389,6 +497,13 @@ enums:
     0xe2: character_acts
     0xe3: terror_zones
     0xe4: join_game_endpoint
+    0xe5: realm_regions
+  realm_regions_server_kind:
+    '0': catalog
+    '1': game_meta
+  region_tier:
+    '1': official
+    '2': community
   address_family:
     '4': ipv4
     '6': ipv6

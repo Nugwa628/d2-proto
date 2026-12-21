@@ -44,6 +44,7 @@ pub mod mcp {
     pub const CHARACTER_ACTS: i64 = 0xe2;
     pub const TERROR_ZONES: i64 = 0xe3;
     pub const JOIN_GAME_ENDPOINT: i64 = 0xe4;
+    pub const REALM_REGIONS: i64 = 0xe5;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -73,6 +74,35 @@ pub mod mcp {
             0xe2 => "character_acts",
             0xe3 => "terror_zones",
             0xe4 => "join_game_endpoint",
+            0xe5 => "realm_regions",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `realm_regions_server_kind`: the named values.
+pub mod realm_regions_server_kind {
+    pub const CATALOG: i64 = 0x0;
+    pub const GAME_META: i64 = 0x1;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x0 => "catalog",
+            0x1 => "game_meta",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `region_tier`: the named values.
+pub mod region_tier {
+    pub const OFFICIAL: i64 = 0x1;
+    pub const COMMUNITY: i64 = 0x2;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x1 => "official",
+            0x2 => "community",
             _ => return None,
         })
     }
@@ -152,6 +182,7 @@ pub enum McpServerBody {
     CharacterActs(CharacterActs),
     TerrorZones(TerrorZones),
     JoinGameEndpoint(JoinGameEndpoint),
+    RealmRegions(RealmRegions),
     CallbackData(CallbackData),
     CallbackDataSkip(CallbackDataSkip),
     GameNamePassword(GameNamePassword),
@@ -183,6 +214,7 @@ impl McpServerBody {
             Self::CharacterActs(v) => v.write(w),
             Self::TerrorZones(v) => v.write(w),
             Self::JoinGameEndpoint(v) => v.write(w),
+            Self::RealmRegions(v) => v.write(w),
             Self::CallbackData(v) => v.write(w),
             Self::CallbackDataSkip(v) => v.write(w),
             Self::GameNamePassword(v) => v.write(w),
@@ -211,7 +243,7 @@ impl McpServer {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 3i64), "body")?;
-            let e = match (v_opcode as i64) { 0 => McpServerBody::Raw(Raw::read(&mut sub, p)?), 1 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 2 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 3 => McpServerBody::CreateGame(CreateGame::read(&mut sub, p)?), 4 => McpServerBody::JoinGame(JoinGame::read(&mut sub, p)?), 5 => McpServerBody::GameList(GameList::read(&mut sub, p)?), 6 => McpServerBody::GameInfo(GameInfo::read(&mut sub, p)?), 7 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 10 => McpServerBody::CharDelete(CharDelete::read(&mut sub, p)?), 17 => McpServerBody::LadderChunk(LadderChunk::read(&mut sub, p)?), 18 => McpServerBody::Motd(Motd::read(&mut sub, p)?), 20 => McpServerBody::CreateQueue(CreateQueue::read(&mut sub, p)?), 23 => McpServerBody::CharList(CharList::read(&mut sub, p)?), 24 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 25 => McpServerBody::CharList2(CharList2::read(&mut sub, p)?), 226 => McpServerBody::CharacterActs(CharacterActs::read(&mut sub, p)?), 227 => McpServerBody::TerrorZones(TerrorZones::read(&mut sub, p)?), 228 => McpServerBody::JoinGameEndpoint(JoinGameEndpoint::read(&mut sub, p)?), 8 => McpServerBody::CallbackData(CallbackData::read(&mut sub, p)?), 9 => McpServerBody::CallbackDataSkip(CallbackDataSkip::read(&mut sub, p)?), 11 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 12 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 13 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 14 => McpServerBody::GameNamePassword(GameNamePassword::read(&mut sub, p)?), 15 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 16 => McpServerBody::GameTicket(GameTicket::read(&mut sub, p)?), _ => McpServerBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 0 => McpServerBody::Raw(Raw::read(&mut sub, p)?), 1 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 2 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 3 => McpServerBody::CreateGame(CreateGame::read(&mut sub, p)?), 4 => McpServerBody::JoinGame(JoinGame::read(&mut sub, p)?), 5 => McpServerBody::GameList(GameList::read(&mut sub, p)?), 6 => McpServerBody::GameInfo(GameInfo::read(&mut sub, p)?), 7 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 10 => McpServerBody::CharDelete(CharDelete::read(&mut sub, p)?), 17 => McpServerBody::LadderChunk(LadderChunk::read(&mut sub, p)?), 18 => McpServerBody::Motd(Motd::read(&mut sub, p)?), 20 => McpServerBody::CreateQueue(CreateQueue::read(&mut sub, p)?), 23 => McpServerBody::CharList(CharList::read(&mut sub, p)?), 24 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 25 => McpServerBody::CharList2(CharList2::read(&mut sub, p)?), 226 => McpServerBody::CharacterActs(CharacterActs::read(&mut sub, p)?), 227 => McpServerBody::TerrorZones(TerrorZones::read(&mut sub, p)?), 228 => McpServerBody::JoinGameEndpoint(JoinGameEndpoint::read(&mut sub, p)?), 229 => McpServerBody::RealmRegions(RealmRegions::read(&mut sub, p)?), 8 => McpServerBody::CallbackData(CallbackData::read(&mut sub, p)?), 9 => McpServerBody::CallbackDataSkip(CallbackDataSkip::read(&mut sub, p)?), 11 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 12 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 13 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 14 => McpServerBody::GameNamePassword(GameNamePassword::read(&mut sub, p)?), 15 => McpServerBody::ResultType(ResultType::read(&mut sub, p)?), 16 => McpServerBody::GameTicket(GameTicket::read(&mut sub, p)?), _ => McpServerBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -1418,5 +1450,337 @@ impl EndpointCandidate {
         w.int(u64::from(*&self.family), 1);
         w.bytes(&self.address);
         w.int_be(u64::from(*&self.port), 2);
+    }
+}
+
+/// Optional gateway extension, version 1: region catalog (kind 0) or per-game region metadata (kind 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RealmRegions {
+    pub version: u8,
+    /// Values: [`realm_regions_server_kind`].
+    pub kind: u8,
+    pub payload: RealmRegionsPayload,
+}
+
+/// The `payload` of [`RealmRegions`], selected by its switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RealmRegionsPayload {
+    RegionsCatalog(RegionsCatalog),
+    GameRegionMetaList(GameRegionMetaList),
+    /// No case matched: nothing was read.
+    NoCase,
+}
+impl Default for RealmRegionsPayload {
+    fn default() -> Self {
+        Self::NoCase
+    }
+}
+#[cfg(feature = "server")]
+impl RealmRegionsPayload {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::RegionsCatalog(v) => v.write(w),
+            Self::GameRegionMetaList(v) => v.write(w),
+            Self::NoCase => {}
+        }
+    }
+}
+
+impl RealmRegions {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_kind: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(realm_regions_server_kind::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "kind: not valid (in-enum)")); }
+            v_kind = e;
+        }
+        let mut v_payload: RealmRegionsPayload = Default::default();
+        {
+            let e = match (v_kind as i64) { 0 => RealmRegionsPayload::RegionsCatalog(RegionsCatalog::read(r, p)?), 1 => RealmRegionsPayload::GameRegionMetaList(GameRegionMetaList::read(r, p)?), _ => RealmRegionsPayload::NoCase };
+            v_payload = e;
+        }
+        Ok(Self { version: v_version, kind: v_kind, payload: v_payload })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.int(u64::from(*&self.kind), 1);
+        (&self.payload).write(w);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionsCatalog {
+    pub num_regions: u8,
+    pub regions: Vec<RegionBucket>,
+}
+
+impl RegionsCatalog {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_num_regions: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "num_regions: not valid (max)")); }
+            v_num_regions = e;
+        }
+        let mut v_regions: Vec<RegionBucket> = Default::default();
+        {
+            let mut items = Vec::new();
+            for _ in 0..(v_num_regions as i64) {
+                let e = RegionBucket::read(r, p)?;
+                items.push(e);
+            }
+            v_regions = items;
+        }
+        Ok(Self { num_regions: v_num_regions, regions: v_regions })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.num_regions), 1);
+        for e in (&self.regions).iter() {
+            (e).write(w);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionBucket {
+    pub region_id_len: u8,
+    pub region_id: Vec<u8>,
+    pub label_len: u8,
+    pub label: Vec<u8>,
+    /// Values: [`region_tier`].
+    pub tier: u8,
+    /// Bit 0 player hosted; other bits reserved and zero.
+    pub flags: u8,
+    pub host_name_len: u8,
+    pub host_name: Vec<u8>,
+    pub num_probe_addrs: u8,
+    pub probe_addrs: Vec<EndpointCandidate>,
+    pub active_games: u16,
+    pub free_seats: u16,
+}
+
+impl RegionBucket {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_region_id_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "region_id_len: not valid (min)")); }
+            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "region_id_len: not valid (max)")); }
+            v_region_id_len = e;
+        }
+        let mut v_region_id: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_region_id_len as i64), "region_id")?;
+            let e = sub.rest();
+            v_region_id = e;
+        }
+        let mut v_label_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "label_len: not valid (min)")); }
+            if !((e as i64) <= 48i64) { return Err(Error::new(ErrorKind::Invalid, "label_len: not valid (max)")); }
+            v_label_len = e;
+        }
+        let mut v_label: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_label_len as i64), "label")?;
+            let e = sub.rest();
+            v_label = e;
+        }
+        let mut v_tier: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(region_tier::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "tier: not valid (in-enum)")); }
+            v_tier = e;
+        }
+        let mut v_flags: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "flags: not valid (max)")); }
+            v_flags = e;
+        }
+        let mut v_host_name_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "host_name_len: not valid (max)")); }
+            v_host_name_len = e;
+        }
+        let mut v_host_name: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_host_name_len as i64), "host_name")?;
+            let e = sub.rest();
+            v_host_name = e;
+        }
+        let mut v_num_probe_addrs: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 4i64) { return Err(Error::new(ErrorKind::Invalid, "num_probe_addrs: not valid (max)")); }
+            v_num_probe_addrs = e;
+        }
+        let mut v_probe_addrs: Vec<EndpointCandidate> = Default::default();
+        {
+            let mut items = Vec::new();
+            for _ in 0..(v_num_probe_addrs as i64) {
+                let e = EndpointCandidate::read(r, p)?;
+                items.push(e);
+            }
+            v_probe_addrs = items;
+        }
+        let mut v_active_games: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            v_active_games = e;
+        }
+        let mut v_free_seats: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            v_free_seats = e;
+        }
+        Ok(Self { region_id_len: v_region_id_len, region_id: v_region_id, label_len: v_label_len, label: v_label, tier: v_tier, flags: v_flags, host_name_len: v_host_name_len, host_name: v_host_name, num_probe_addrs: v_num_probe_addrs, probe_addrs: v_probe_addrs, active_games: v_active_games, free_seats: v_free_seats })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.region_id_len), 1);
+        w.bytes(&self.region_id);
+        w.int(u64::from(*&self.label_len), 1);
+        w.bytes(&self.label);
+        w.int(u64::from(*&self.tier), 1);
+        w.int(u64::from(*&self.flags), 1);
+        w.int(u64::from(*&self.host_name_len), 1);
+        w.bytes(&self.host_name);
+        w.int(u64::from(*&self.num_probe_addrs), 1);
+        for e in (&self.probe_addrs).iter() {
+            (e).write(w);
+        }
+        w.int(u64::from(*&self.active_games), 2);
+        w.int(u64::from(*&self.free_seats), 2);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameRegionMetaList {
+    pub num_entries: u8,
+    pub entries: Vec<GameRegionMeta>,
+}
+
+impl GameRegionMetaList {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_num_entries: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 64i64) { return Err(Error::new(ErrorKind::Invalid, "num_entries: not valid (max)")); }
+            v_num_entries = e;
+        }
+        let mut v_entries: Vec<GameRegionMeta> = Default::default();
+        {
+            let mut items = Vec::new();
+            for _ in 0..(v_num_entries as i64) {
+                let e = GameRegionMeta::read(r, p)?;
+                items.push(e);
+            }
+            v_entries = items;
+        }
+        Ok(Self { num_entries: v_num_entries, entries: v_entries })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.num_entries), 1);
+        for e in (&self.entries).iter() {
+            (e).write(w);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameRegionMeta {
+    pub game_name_len: u8,
+    pub game_name: Vec<u8>,
+    pub region_id_len: u8,
+    pub region_id: Vec<u8>,
+    /// Bit 0 player hosted; other bits reserved and zero.
+    pub flags: u8,
+    pub host_name_len: u8,
+    pub host_name: Vec<u8>,
+}
+
+impl GameRegionMeta {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_game_name_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "game_name_len: not valid (min)")); }
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "game_name_len: not valid (max)")); }
+            v_game_name_len = e;
+        }
+        let mut v_game_name: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_game_name_len as i64), "game_name")?;
+            let e = sub.rest();
+            v_game_name = e;
+        }
+        let mut v_region_id_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "region_id_len: not valid (max)")); }
+            v_region_id_len = e;
+        }
+        let mut v_region_id: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_region_id_len as i64), "region_id")?;
+            let e = sub.rest();
+            v_region_id = e;
+        }
+        let mut v_flags: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "flags: not valid (max)")); }
+            v_flags = e;
+        }
+        let mut v_host_name_len: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "host_name_len: not valid (max)")); }
+            v_host_name_len = e;
+        }
+        let mut v_host_name: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_host_name_len as i64), "host_name")?;
+            let e = sub.rest();
+            v_host_name = e;
+        }
+        Ok(Self { game_name_len: v_game_name_len, game_name: v_game_name, region_id_len: v_region_id_len, region_id: v_region_id, flags: v_flags, host_name_len: v_host_name_len, host_name: v_host_name })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.game_name_len), 1);
+        w.bytes(&self.game_name);
+        w.int(u64::from(*&self.region_id_len), 1);
+        w.bytes(&self.region_id);
+        w.int(u64::from(*&self.flags), 1);
+        w.int(u64::from(*&self.host_name_len), 1);
+        w.bytes(&self.host_name);
     }
 }
