@@ -257,39 +257,47 @@ fn native_realm_negotiates_before_ticket_then_joins_without_an_upload() {
     let timeout = Duration::from_secs(5);
     let zone = Event::TerrorZone(TerrorZone { enabled: false, zone_id: 0, expires_at: 0, levels: vec![] });
     for build in [93847, 95032] {
-        let profile = Profile::new(build, d2r::ALL_CAPABILITIES);
-        let event = zone.encode().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(timeout)).unwrap();
-            d2r::negotiate_server(&mut stream, profile).unwrap();
-            stream.write_all(&open_game::GREETING).unwrap();
-            let login = read_frame(&mut stream, 37);
-            assert_eq!(&login[..8], &[0x68, 0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 7]);
-            assert_eq!(&login[21..], name16(b"NativeHero"));
-            let flags = ServerMessage::GameFlags(s2c::GameFlags {
-                difficulty: 1, arena_flags: 4, expansion: 1, ladder: 0,
+        for caps in [d2r::ALL_CAPABILITIES, d2r::EXTENDED_CAPABILITIES] {
+            let profile = Profile::new(build, caps);
+            let event = zone.encode().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                d2r::negotiate_server(&mut stream, profile).unwrap();
+                stream.write_all(&open_game::GREETING).unwrap();
+                let login = read_frame(&mut stream, 37);
+                assert_eq!(&login[..8], &[0x68, 0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 7]);
+                assert_eq!(&login[21..], name16(b"NativeHero"));
+                let flags = ServerMessage::GameFlags(s2c::GameFlags {
+                    difficulty: 1, arena_flags: 4, expansion: 1, ladder: 0,
+                });
+                let codec = Codebook::default();
+                let bootstrap = [flags.encode(), vec![0x00, 0x02]].concat();
+                stream.write_all(&codec.deflate_frame(&bootstrap).unwrap()).unwrap();
+                assert_eq!(read_frame(&mut stream, 1), [0x6B]);
+                stream.write_all(&codec.deflate_frame(&event).unwrap()).unwrap();
             });
-            let codec = Codebook::default();
-            let bootstrap = [flags.encode(), vec![0x00, 0x02]].concat();
-            stream.write_all(&codec.deflate_frame(&bootstrap).unwrap()).unwrap();
-            assert_eq!(read_frame(&mut stream, 1), [0x6B]);
-            stream.write_all(&codec.deflate_frame(&event).unwrap()).unwrap();
-        });
-        let logon = GameLogon {
-            game_hash: 0x12345678, game_token: 0x1234, character_class: 7, locale: 0, character_name: "NativeHero",
-        };
-        let partial = Profile::new(build, d2r::REQUIRED_CAPABILITIES);
-        assert!(matches!(Session::connect_realm_d2r(address, &logon, timeout, partial),
-            Err(error) if error.kind() == ErrorKind::InvalidInput));
-        let mut session = Session::connect_realm_d2r(address, &logon, timeout, profile).unwrap();
-        assert_eq!(session.d2r_profile(), Some(profile));
-        let mut packet = vec![];
-        assert_eq!(session.next_world_frame(&mut packet).unwrap(), Some(WorldEvent::Other(0xe0)));
-        assert_eq!(Event::decode(&packet).unwrap(), zone);
-        server.join().unwrap();
+            let logon = GameLogon {
+                game_hash: 0x12345678, game_token: 0x1234, character_class: 7, locale: 0, character_name: "NativeHero",
+            };
+            for rejected in [
+                Profile::new(build, d2r::REQUIRED_CAPABILITIES),
+                Profile::new(95032, d2r::STASH_CAPABILITIES),
+                Profile::new(95032, d2r::EXTENDED_STASH_CAPABILITIES),
+                Profile::new(build, caps | 0x20),
+            ] {
+                assert!(matches!(Session::connect_realm_d2r(address, &logon, timeout, rejected),
+                    Err(error) if error.kind() == ErrorKind::InvalidInput));
+            }
+            let mut session = Session::connect_realm_d2r(address, &logon, timeout, profile).unwrap();
+            assert_eq!(session.d2r_profile(), Some(profile));
+            let mut packet = vec![];
+            assert_eq!(session.next_world_frame(&mut packet).unwrap(), Some(WorldEvent::Other(0xe0)));
+            assert_eq!(Event::decode(&packet).unwrap(), zone);
+            server.join().unwrap();
+        }
     }
 }
 

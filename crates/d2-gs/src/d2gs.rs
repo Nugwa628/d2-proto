@@ -322,13 +322,7 @@ impl Session {
         profile: crate::d2r::Profile,
         installed_mods: &[crate::d2r::ClientModEntry],
     ) -> Result<Self, crate::d2r::ModNegotiationError> {
-        if profile.capabilities != crate::d2r::ALL_CAPABILITIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected the native realm profile",
-            )
-            .into());
-        }
+        require_native_realm_profile(profile)?;
         Self::connect_uploading_with_mods(address, logon, &[], timeout, Some(profile), installed_mods)
     }
 
@@ -484,9 +478,7 @@ impl Session {
         profile: crate::d2r::Profile,
         installed_mods: &[crate::d2r::ClientModEntry],
     ) -> Result<Self, crate::d2r::ModNegotiationError> {
-        if profile.capabilities != crate::d2r::ALL_CAPABILITIES {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected the native realm profile").into());
-        }
+        require_native_realm_profile(profile)?;
         Self::connect_uploading_over(stream, logon, &[], timeout, Some(profile), installed_mods)
     }
 
@@ -1730,6 +1722,24 @@ pub fn probe_open(address: SocketAddr, timeout: Duration) -> io::Result<()> {
 #[cfg(feature = "client")]
 pub fn probe_open_d2r(address: SocketAddr, timeout: Duration, profile: crate::d2r::Profile) -> io::Result<()> {
     probe_greeting(connect_socket(address, timeout, Some(profile))?)
+}
+
+#[cfg(feature = "client")]
+fn require_native_realm_profile(
+    profile: crate::d2r::Profile,
+) -> Result<(), crate::d2r::ModNegotiationError> {
+    if !matches!(
+        profile.capabilities,
+        crate::d2r::ALL_CAPABILITIES | crate::d2r::EXTENDED_CAPABILITIES
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected the native realm profile",
+        )
+        .into());
+    }
+    profile.validate()?;
+    Ok(())
 }
 
 #[cfg(feature = "client")]
@@ -3092,6 +3102,123 @@ fn connect_realm_d2r_with_mods_exposes_manifest_and_preserves_rejection() {
         &installed,
     )
     .expect("matching mod must succeed");
+    assert_eq!(session.mod_manifest(), Some(&server_manifest));
+    server.join().unwrap();
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+fn native_realm_profile_check_accepts_vanilla_and_extended_and_rejects_others() {
+    use crate::d2r::*;
+    use d2_tables::DataProfile;
+
+    for build in [93847, 95032] {
+        for profile in [
+            Profile::new(build, ALL_CAPABILITIES),
+            Profile::new(build, EXTENDED_CAPABILITIES),
+            Profile::for_data_profile(build, ALL_CAPABILITIES, DataProfile::D2r34Vanilla),
+            Profile::for_data_profile(build, ALL_CAPABILITIES, DataProfile::D2r34Extended),
+        ] {
+            require_native_realm_profile(profile).unwrap();
+        }
+    }
+
+    for rejected in [
+        Profile::new(95032, STASH_CAPABILITIES),
+        Profile::new(95032, EXTENDED_STASH_CAPABILITIES),
+        Profile::new(95032, REQUIRED_CAPABILITIES),
+        Profile::new(95032, REQUIRED_CAPABILITIES | CAP_WIDE_STATS),
+        Profile::new(95032, ALL_CAPABILITIES & !CAP_MOD_PROTOCOL),
+        Profile::new(95032, EXTENDED_CAPABILITIES & !CAP_MOD_PROTOCOL),
+        Profile::new(95032, 0),
+        Profile::new(95032, CAP_WIDE_STATS),
+        Profile::new(95032, ALL_CAPABILITIES).with_realm_proof(),
+        Profile::new(95032, EXTENDED_CAPABILITIES).with_realm_proof(),
+        Profile::new(95032, ALL_CAPABILITIES | 0x20),
+        Profile::new(95032, EXTENDED_CAPABILITIES | (1 << 12)),
+        Profile::new(95032, u32::MAX),
+        Profile::new(95031, EXTENDED_CAPABILITIES),
+    ] {
+        match require_native_realm_profile(rejected) {
+            Err(ModNegotiationError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rejected:?}"),
+            other => panic!("expected InvalidInput for {rejected:?}, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+fn connect_realm_d2r_with_mods_accepts_extended_profile_and_rejects_invalid_masks() {
+    use crate::d2r::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let logon = GameLogon {
+        game_hash: 0x1122_3344,
+        game_token: 0x5566,
+        character_class: 4,
+        locale: 0,
+        character_name: "ExtendedHero",
+    };
+
+    let profile = Profile::new(95032, EXTENDED_CAPABILITIES);
+    let server_manifest = ModManifest {
+        mods: vec![ModManifestEntry {
+            channel_id: 1,
+            mod_id: "example-mod".into(),
+            min_version: "1.0.0".into(),
+            required: true,
+        }],
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    for rejected in [
+        Profile::new(95032, STASH_CAPABILITIES),
+        Profile::new(95032, EXTENDED_STASH_CAPABILITIES),
+        Profile::new(95032, REQUIRED_CAPABILITIES),
+        Profile::new(95032, EXTENDED_CAPABILITIES | 0x20),
+    ] {
+        match Session::connect_realm_d2r_with_mods(addr, &logon, Duration::from_secs(1), rejected, &[]) {
+            Err(ModNegotiationError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rejected:?}"),
+            Err(ModNegotiationError::Rejected(rej)) => panic!("expected Io(InvalidInput) for {rejected:?}, got {rej:?}"),
+            Ok(_) => panic!("expected InvalidInput for {rejected:?}"),
+        }
+    }
+
+    let manifest_clone = server_manifest.clone();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let hs = negotiate_server_with_mods(&mut sock, profile, &manifest_clone).unwrap();
+        assert_eq!(hs.mods.len(), 1);
+        assert_eq!(hs.mods[0].mod_id, "example-mod");
+        sock.write_all(&[Bootstrap::Greeting.opcode(), 0x00]).unwrap();
+        let mut req = [0u8; 37];
+        sock.read_exact(&mut req).unwrap();
+        let mut flags = [0u8; d2gs_s2c_lengths::GAME_FLAGS_LEN];
+        flags[0] = Bootstrap::GameFlags.opcode();
+        sock.write_all(&flags).unwrap();
+        sock.write_all(&[Bootstrap::Ready.opcode()]).unwrap();
+        sock.flush().unwrap();
+        let mut enter = [0u8; 1];
+        sock.read_exact(&mut enter).unwrap();
+        assert_eq!(enter[0], 0x6b);
+        sock.write_all(&[Bootstrap::LoadSuccess.opcode()]).unwrap();
+        sock.flush().unwrap();
+    });
+    let installed = [ClientModEntry {
+        mod_id: "example-mod".into(),
+        version: "1.0.0".into(),
+    }];
+    let session = Session::connect_realm_d2r_with_mods(
+        addr,
+        &logon,
+        Duration::from_secs(2),
+        profile,
+        &installed,
+    )
+    .expect("extended non-stash profile must succeed");
+    assert_eq!(session.d2r_profile(), Some(profile));
     assert_eq!(session.mod_manifest(), Some(&server_manifest));
     server.join().unwrap();
 }

@@ -70,10 +70,34 @@ fn connect_realm_d2r_over_negotiates_profile_and_mods_before_the_login() {
 
 #[test]
 fn connect_realm_d2r_over_refuses_a_partial_profile_before_any_io() {
-    let (client, _server) = PeerStream::test_pair().unwrap();
-    let partial = Profile::new(95032, d2r::REQUIRED_CAPABILITIES);
-    let error = Session::connect_realm_d2r_over(client, &logon(), TIMEOUT, partial).err().unwrap();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    for rejected in [
+        Profile::new(95032, d2r::REQUIRED_CAPABILITIES),
+        Profile::new(95032, d2r::STASH_CAPABILITIES),
+        Profile::new(95032, d2r::EXTENDED_STASH_CAPABILITIES),
+        Profile::new(95032, d2r::EXTENDED_CAPABILITIES | 0x20),
+        Profile::new(95032, d2r::ALL_CAPABILITIES).with_realm_proof(),
+    ] {
+        let (client, _server) = PeerStream::test_pair().unwrap();
+        let error = Session::connect_realm_d2r_over(client, &logon(), TIMEOUT, rejected).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{rejected:?}");
+    }
+}
+
+#[test]
+fn connect_realm_d2r_over_accepts_extended_profile_before_the_login() {
+    let profile = Profile::new(95032, d2r::EXTENDED_CAPABILITIES);
+    let (client, mut server) = PeerStream::test_pair().unwrap();
+    let served = thread::spawn(move || {
+        d2r::negotiate_server_with_mods(&mut server, profile, &ModManifest::default()).unwrap();
+        server.write_all(&open_game::GREETING).unwrap();
+        let login = read_frame(&mut server, 37);
+        assert_eq!(login[0], 0x68);
+        finish_join(&mut server);
+    });
+    let session = Session::connect_realm_d2r_with_mods_over(client, &logon(), TIMEOUT, profile, &[]).unwrap();
+    assert_eq!(session.d2r_profile(), Some(profile));
+    assert_eq!(session.mod_manifest(), Some(&ModManifest::default()));
+    served.join().unwrap();
 }
 
 #[test]
