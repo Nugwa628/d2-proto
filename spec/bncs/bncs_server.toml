@@ -80,6 +80,7 @@ switch-on = "opcode"
 "sid::auth_account_change_proof" = "auth_account_logon_proof"
 "sid::auth_account_upgrade" = "auth_account_upgrade"
 "sid::auth_account_upgrade_proof" = "auth_account_logon_proof"
+"sid::realm_identity_proof" = "realm_identity_proof"
 
 [enums.sid]
 0x00 = "keep_alive"
@@ -128,6 +129,11 @@ switch-on = "opcode"
 0x67 = "friends_add"
 0x68 = "friends_remove"
 0x69 = "friends_position"
+0xe6 = "realm_identity_proof"
+
+[enums.identity_kind]
+0 = "challenge"
+2 = "result"
 
 [enums.chat_event_id]
 0x01 = "show_user"
@@ -692,3 +698,50 @@ type = "u4"
 [[types.auth_account_upgrade.seq]]
 id = "server_token"
 type = "u4"
+
+[types.realm_identity_proof]
+doc = """
+0xE6 RealmIdentityProof, server to client, version 1: the identity challenge (kind 0) or the verdict on the client's
+proof (kind 2). Optional gateway extension; the client's proof is kind 1 (bncs_client).
+"""
+
+[[types.realm_identity_proof.seq]]
+id = "version"
+type = "u1"
+valid = 1
+
+[[types.realm_identity_proof.seq]]
+id = "kind"
+type = "u1"
+enum = "identity_kind"
+
+[types.realm_identity_proof.seq.valid]
+in-enum = true
+
+[[types.realm_identity_proof.seq]]
+id = "payload"
+
+[types.realm_identity_proof.seq.type]
+switch-on = "kind"
+
+[types.realm_identity_proof.seq.type.cases]
+"identity_kind::challenge" = "identity_challenge"
+"identity_kind::result" = "identity_result"
+
+[[types.identity_challenge.seq]]
+id = "len_challenge"
+type = "u2"
+
+[types.identity_challenge.seq.valid]
+max = 65527
+
+[[types.identity_challenge.seq]]
+id = "challenge"
+size = "len_challenge"
+
+[[types.identity_result.seq]]
+id = "code"
+type = "u4"
+
+[types.identity_result.seq.valid]
+max = 4

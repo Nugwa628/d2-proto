@@ -69,6 +69,7 @@ seq:
         sid::auth_account_change_proof: auth_account_logon_proof
         sid::auth_account_upgrade: auth_account_upgrade
         sid::auth_account_upgrade_proof: auth_account_logon_proof
+        sid::realm_identity_proof: realm_identity_proof
 types:
   status_only:
     seq:
@@ -425,6 +426,39 @@ types:
         type: u4
       - id: server_token
         type: u4
+  realm_identity_proof:
+    doc: |
+      0xE6 RealmIdentityProof, server to client, version 1: the identity challenge (kind 0) or the verdict on the client's
+      proof (kind 2). Optional gateway extension; the client's proof is kind 1 (bncs_client).
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: kind
+        type: u1
+        enum: identity_kind
+        valid:
+          in-enum: true
+      - id: payload
+        type:
+          switch-on: kind
+          cases:
+            identity_kind::challenge: identity_challenge
+            identity_kind::result: identity_result
+  identity_challenge:
+    seq:
+      - id: len_challenge
+        type: u2
+        valid:
+          max: 65527
+      - id: challenge
+        size: len_challenge
+  identity_result:
+    seq:
+      - id: code
+        type: u4
+        valid:
+          max: 4
 enums:
   sid:
     0x00: keep_alive
@@ -473,6 +507,10 @@ enums:
     0x67: friends_add
     0x68: friends_remove
     0x69: friends_position
+    0xe6: realm_identity_proof
+  identity_kind:
+    '0': challenge
+    '2': result
   chat_event_id:
     0x01: show_user
     0x02: join

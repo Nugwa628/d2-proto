@@ -35,5 +35,9 @@ name = "bnet_wire"
 required-features = ["client", "server"]
 
 [[test]]
+name = "bnet_identity_wire"
+required-features = ["client", "server"]
+
+[[test]]
 name = "realm_wire"
 required-features = ["client", "server"]

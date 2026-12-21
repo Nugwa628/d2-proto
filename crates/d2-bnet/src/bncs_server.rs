@@ -6,7 +6,7 @@
 
 use super::wire::{
     Body, CBytes, Field, Ipv4, PortBe, Reader, Rest, WireError, WireResult, Writer, count_u8,
-    count_u32, dispatch, get_count, message, put_all,
+    count_u16, count_u32, dispatch, get_count, message, put_all,
 };
 
 message!(
@@ -510,6 +510,95 @@ message!(
     AuthAccountUpgradeProof { status: u32, server_proof: [u8; 20] }
 );
 
+pub const REALM_IDENTITY_PROOF_ID: u8 = 0xe6;
+pub const REALM_IDENTITY_PROOF_VERSION: u8 = 1;
+/// Server to client: the challenge the proof must be bound to.
+pub const REALM_IDENTITY_KIND_CHALLENGE: u8 = 0;
+/// Client to server: the proof (`bncs_client::RealmIdentityProof`).
+pub const REALM_IDENTITY_KIND_PROOF: u8 = 1;
+/// Server to client: the verdict on the proof.
+pub const REALM_IDENTITY_KIND_RESULT: u8 = 2;
+/// A challenge is bounded only by the BNCS frame: `u16::MAX` less the 4-byte frame header and the 4-byte 0xE6 prefix.
+pub const MAX_IDENTITY_CHALLENGE_LEN: usize = u16::MAX as usize - 4 - 4;
+
+/// The verdict of an 0xE6 identity proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RealmIdentityResult {
+    Ok = 0,
+    BadProof = 1,
+    BoundToAnotherIdentity = 2,
+    Expired = 3,
+    NotRequired = 4,
+}
+
+impl RealmIdentityResult {
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn from_u32(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Ok,
+            1 => Self::BadProof,
+            2 => Self::BoundToAnotherIdentity,
+            3 => Self::Expired,
+            4 => Self::NotRequired,
+            _ => return None,
+        })
+    }
+}
+
+/// 0xE6, version 1, server to client: the identity challenge (kind 0) the client answers with
+/// `bncs_client::RealmIdentityProof`, or the verdict on that proof (kind 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealmIdentityProof {
+    /// Up to `MAX_IDENTITY_CHALLENGE_LEN` bytes.
+    Challenge { challenge: Vec<u8> },
+    Result { code: RealmIdentityResult },
+}
+
+impl Body for RealmIdentityProof {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        w.u8(REALM_IDENTITY_PROOF_VERSION);
+        match self {
+            Self::Challenge { challenge } => {
+                if challenge.len() > MAX_IDENTITY_CHALLENGE_LEN {
+                    return Err(WireError::InvalidValue { field: "challenge" });
+                }
+                w.u8(REALM_IDENTITY_KIND_CHALLENGE);
+                w.u16(count_u16(challenge.len(), "challenge")?);
+                w.bytes(challenge);
+            }
+            Self::Result { code } => {
+                w.u8(REALM_IDENTITY_KIND_RESULT);
+                w.u32(code.as_u32());
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        if r.u8("version")? != REALM_IDENTITY_PROOF_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        match r.u8("kind")? {
+            REALM_IDENTITY_KIND_CHALLENGE => {
+                let len = usize::from(r.u16("len_challenge")?);
+                if len > MAX_IDENTITY_CHALLENGE_LEN {
+                    return Err(WireError::InvalidValue { field: "len_challenge" });
+                }
+                Ok(Self::Challenge { challenge: r.bytes(len, "challenge")?.to_vec() })
+            }
+            REALM_IDENTITY_KIND_RESULT => {
+                let code = RealmIdentityResult::from_u32(r.u32("code")?).ok_or(WireError::InvalidValue { field: "code" })?;
+                Ok(Self::Result { code })
+            }
+            _ => Err(WireError::InvalidValue { field: "kind" }),
+        }
+    }
+}
+
 dispatch!(
     /// Every server-to-client BNCS message this codec models.
     BncsServer {
@@ -559,5 +648,6 @@ dispatch!(
         0x67 => FriendsAdd,
         0x68 => FriendsRemove,
         0x69 => FriendsPosition,
+        0xe6 => RealmIdentityProof,
     }
 );

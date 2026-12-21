@@ -4,8 +4,10 @@
 //! realmd apps/realmd/bncs.zig reads (open-source server implementation). The empty messages
 //! (0x00, 0x02, 0x10, 0x1f, 0x40, 0x57, 0x65) have no schema case: their body is empty.
 
+use std::fmt;
+
 use super::wire::{
-    Body, CBytes, Field, Reader, WireError, WireResult, Writer, count_u32, dispatch, get_count,
+    Body, CBytes, Field, Reader, WireError, WireResult, Writer, count_u16, count_u32, dispatch, get_count,
     message, put_all,
 };
 
@@ -468,6 +470,72 @@ message!(
     ReportCrash { dump: super::wire::Rest }
 );
 
+pub use super::bncs_server::{
+    REALM_IDENTITY_KIND_CHALLENGE, REALM_IDENTITY_KIND_PROOF, REALM_IDENTITY_KIND_RESULT, REALM_IDENTITY_PROOF_ID,
+    REALM_IDENTITY_PROOF_VERSION,
+};
+/// A token holds at most this many bytes.
+pub const MAX_IDENTITY_TOKEN_LEN: usize = 4096;
+/// A proof holds at most this many bytes.
+pub const MAX_IDENTITY_PROOF_LEN: usize = 1024;
+
+/// 0xE6, version 1, kind 1, client to server: the Battle.net identity presentation answering the server's challenge
+/// (`bncs_server::RealmIdentityProof`). `token` and `proof` are secrets: `Debug` prints their lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RealmIdentityProof {
+    /// Up to `MAX_IDENTITY_TOKEN_LEN` bytes.
+    pub token: Vec<u8>,
+    pub machine_hash: [u8; 32],
+    /// Up to `MAX_IDENTITY_PROOF_LEN` bytes.
+    pub proof: Vec<u8>,
+}
+
+impl fmt::Debug for RealmIdentityProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealmIdentityProof")
+            .field("token_len", &self.token.len())
+            .field("proof_len", &self.proof.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn check_identity_len(len: usize, max: usize, field: &'static str) -> WireResult<u16> {
+    if len > max {
+        return Err(WireError::InvalidValue { field });
+    }
+    count_u16(len, field)
+}
+
+impl Body for RealmIdentityProof {
+    fn encode_body(&self, w: &mut Writer) -> WireResult<()> {
+        let token_len = check_identity_len(self.token.len(), MAX_IDENTITY_TOKEN_LEN, "token")?;
+        let proof_len = check_identity_len(self.proof.len(), MAX_IDENTITY_PROOF_LEN, "proof")?;
+        w.u8(REALM_IDENTITY_PROOF_VERSION);
+        w.u8(REALM_IDENTITY_KIND_PROOF);
+        w.u16(token_len);
+        w.bytes(&self.token);
+        w.bytes(&self.machine_hash);
+        w.u16(proof_len);
+        w.bytes(&self.proof);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> WireResult<Self> {
+        if r.u8("version")? != REALM_IDENTITY_PROOF_VERSION {
+            return Err(WireError::InvalidValue { field: "version" });
+        }
+        if r.u8("kind")? != REALM_IDENTITY_KIND_PROOF {
+            return Err(WireError::InvalidValue { field: "kind" });
+        }
+        let token_len = check_identity_len(usize::from(r.u16("len_token")?), MAX_IDENTITY_TOKEN_LEN, "len_token")?;
+        let token = r.bytes(usize::from(token_len), "token")?.to_vec();
+        let machine_hash = r.array("machine_hash")?;
+        let proof_len = check_identity_len(usize::from(r.u16("len_proof")?), MAX_IDENTITY_PROOF_LEN, "len_proof")?;
+        let proof = r.bytes(usize::from(proof_len), "proof")?.to_vec();
+        Ok(Self { token, machine_hash, proof })
+    }
+}
+
 dispatch!(
     /// Every client-to-server BNCS message this codec models.
     BncsClient {
@@ -520,5 +588,6 @@ dispatch!(
         0x5b => ChangeEmail,
         0x5d => ReportCrash,
         0x65 => FriendsList,
+        0xe6 => RealmIdentityProof,
     }
 );

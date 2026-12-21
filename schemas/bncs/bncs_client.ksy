@@ -67,6 +67,7 @@ seq:
         sid::auth_account_change_proof: auth_account_change_proof
         sid::auth_account_upgrade_proof: auth_account_upgrade_proof
         sid::report_crash: report_crash
+        sid::realm_identity_proof: realm_identity_proof
         sid::extra_work: extra_work
 types:
   get_adv_list_ex:
@@ -490,6 +491,32 @@ types:
         type: u2
       - id: work
         size: len_work
+  realm_identity_proof:
+    doc: |
+      0xE6 RealmIdentityProof, client to server, version 1, kind 1: the Battle.net identity presentation (token, machine
+      hash, proof) bound to this connection's channel, answering the server's challenge (bncs_server). Optional gateway
+      extension. The token is a secret and is never logged.
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: kind
+        type: u1
+        valid: 1
+      - id: len_token
+        type: u2
+        valid:
+          max: 4096
+      - id: token
+        size: len_token
+      - id: machine_hash
+        size: 32
+      - id: len_proof
+        type: u2
+        valid:
+          max: 1024
+      - id: proof
+        size: len_proof
 enums:
   sid:
     0x00: keep_alive
@@ -541,3 +568,4 @@ enums:
     0x5b: change_email
     0x5d: report_crash
     0x65: friends_list
+    0xe6: realm_identity_proof

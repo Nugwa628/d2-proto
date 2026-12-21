@@ -1,0 +1,3 @@
+# Generic-check false positives in pre-existing BNCS NLS opcode dispatch tables (see tools/check_public.py).
+spec/bncs/bncs_client.toml :: ^"sid::auth_account_[a-z_]+" = "auth_account_[a-z_]+"$
+spec/bncs/bncs_server.toml :: ^"sid::auth_account_[a-z_]+" = "auth_account_[a-z_]+"$
