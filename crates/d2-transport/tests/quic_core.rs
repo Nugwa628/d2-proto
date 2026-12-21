@@ -14,8 +14,9 @@ use d2_transport::quic::stream::TX_HIGH;
 use d2_transport::quic::{
     ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, CANDIDATE_PING_TIMEOUT, CHANNEL_BINDING_LABEL, ClientEndpointConfig,
     DEFAULT_REBIND_COOLDOWN, FIRST_STREAM_DEADLINE, Identity, MAX_REJECTED_STREAMS, MCP_BUSY_ERROR_CODE,
-    PRIMARY_CLOSE_TIMEOUT, PingClient, QuicConn, QuicEndpoint, QuicListener, QuicStream, STREAM_ROLE_ERROR_CODE,
-    ServerEndpointConfig, build_client_tls_config, build_client_tls_config_with_counter, compute_spki_sha256,
+    NodeCertAllowlist, PRIMARY_CLOSE_TIMEOUT, PingClient, QuicConn, QuicEndpoint, QuicListener, QuicStream,
+    STREAM_ROLE_ERROR_CODE, ServerEndpointConfig, build_client_tls_config, build_client_tls_config_with_client_auth,
+    build_client_tls_config_with_counter, compute_spki_sha256,
 };
 use d2_transport::{PeerStream, ServerTrust};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -467,11 +468,21 @@ fn gateway_stream_roles_mcp_reopen_and_busy() {
 #[test]
 fn single_stream_roles_reject_second_bidi_stream() {
     let identity = node_identity();
-    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS, ALPN_NODE]);
+    let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);
     let trust = pinned(&identity);
+    let node_client = node_identity();
+    let hub_identity = node_identity();
+    let allowlist = NodeCertAllowlist::from_fingerprints([node_client.fingerprint()]);
+    let (hub, hub_listener) =
+        QuicEndpoint::server(ServerEndpointConfig::node(addr("127.0.0.1:0"), hub_identity.clone(), allowlist)).unwrap();
+    let (hub_addr, hub_trust) = (hub.local_addr().unwrap(), pinned(&hub_identity));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     for alpn in [ALPN_GS, ALPN_NODE] {
-        let tls = build_client_tls_config(&trust, alpn).unwrap();
+        let (listener, server_addr, trust) =
+            if alpn == ALPN_NODE { (&hub_listener, hub_addr, &hub_trust) } else { (&listener, server_addr, &trust) };
+        let tls =
+            build_client_tls_config_with_client_auth(trust, alpn, (alpn == ALPN_NODE).then_some(&node_client), None)
+                .unwrap();
         let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let (_endpoint, raw, _first) = runtime.block_on(async {
             let endpoint = quinn::Endpoint::client(addr("127.0.0.1:0")).unwrap();
@@ -833,7 +844,7 @@ fn watchdog_failed_rebind_and_driver_exit_are_fatal_until_recreate() {
 #[test]
 fn ping_rtt_and_node_window_promotion() {
     let identity = node_identity();
-    let (server, listener, server_addr) = server(&identity, &[ALPN_GS, ALPN_NODE, ALPN_PING]);
+    let (server, listener, server_addr) = server(&identity, &[ALPN_GS, ALPN_PING]);
     let trust = pinned(&identity);
     let client = client();
 
@@ -859,10 +870,15 @@ fn ping_rtt_and_node_window_promotion() {
     let gs_conn = listener.accept_conn().unwrap();
     assert_eq!(gs_conn.promote_authenticated_node().unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
-    let node = client.connect(server_addr, ALPN_NODE, &trust, None).unwrap();
+    let node_id = node_identity();
+    let hub_id = node_identity();
+    let allowlist = NodeCertAllowlist::from_fingerprints([node_id.fingerprint()]);
+    let (hub, hub_listener) =
+        QuicEndpoint::server(ServerEndpointConfig::node(addr("127.0.0.1:0"), hub_id.clone(), allowlist)).unwrap();
+    let node = client.connect_node(hub.local_addr().unwrap(), &pinned(&hub_id), &node_id).unwrap();
     let mut stream = node.open_bi().unwrap();
     stream.write_all(b"n").unwrap();
-    let node_conn = listener.accept_conn().unwrap();
+    let node_conn = hub_listener.accept_conn().unwrap();
     assert_eq!(node_conn.alpn().as_deref(), Some(ALPN_NODE));
     let mut server_stream = node_conn.accept_bi().unwrap();
     server_stream.read_exact(&mut [0; 1]).unwrap();

@@ -1,18 +1,21 @@
 //! rustls configurations for the trust model: a realm CA with optional SPKI pins, or a pinned self-signed leaf.
 
+use std::collections::HashSet;
+use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::server::NoServerSessionStorage;
-use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 
-use super::{CHANNEL_BINDING_LABEL, Identity};
+use super::{ALPN_NODE, CHANNEL_BINDING_LABEL, Identity};
 use crate::ServerTrust;
 
 // The transport is specified on ring; rustls deprecates its ring provider only for lacking post-quantum groups.
@@ -36,7 +39,20 @@ pub fn build_client_tls_config_with_counter(
     alpn: &[u8],
     verifications: Option<Arc<AtomicUsize>>,
 ) -> io::Result<Arc<rustls::ClientConfig>> {
+    build_client_tls_config_with_client_auth(trust, alpn, None, verifications)
+}
+
+/// [`build_client_tls_config_with_counter`] presenting `client_identity`, for [`ALPN_NODE`] only (else `InvalidInput`).
+pub fn build_client_tls_config_with_client_auth(
+    trust: &ServerTrust,
+    alpn: &[u8],
+    client_identity: Option<&Identity>,
+    verifications: Option<Arc<AtomicUsize>>,
+) -> io::Result<Arc<rustls::ClientConfig>> {
     trust.validate()?;
+    if client_identity.is_some() && alpn != ALPN_NODE {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a client certificate is offered only for d2-node/1"));
+    }
     let provider = provider();
     let check = match trust {
         ServerTrust::RealmCa { roots_der, spki_pins, .. } => {
@@ -53,33 +69,195 @@ pub fn build_client_tls_config_with_counter(
     };
     let verifier =
         Arc::new(TrustVerifier { check, algorithms: provider.signature_verification_algorithms, verifications });
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let mut config = match client_identity {
+        Some(identity) => builder.with_client_auth_cert(der_chain(identity), der_key(identity)).map_err(tls_error)?,
+        None => builder.with_no_client_auth(),
+    };
     config.alpn_protocols = vec![alpn.to_vec()];
     config.enable_early_data = false;
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
 
+fn der_chain(identity: &Identity) -> Vec<CertificateDer<'static>> {
+    identity.cert_chain_der().iter().map(|cert| CertificateDer::from(cert.clone())).collect()
+}
+
+fn der_key(identity: &Identity) -> PrivateKeyDer<'static> {
+    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der().to_vec()))
+}
+
 /// A server config presenting `identity` for `alpns`; 0-RTT, tickets and session storage off.
 pub fn build_server_tls_config(identity: &Identity, alpns: &[Vec<u8>]) -> io::Result<Arc<rustls::ServerConfig>> {
-    let chain = identity.cert_chain_der().iter().map(|cert| CertificateDer::from(cert.clone())).collect();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der().to_vec()));
-    let mut config = rustls::ServerConfig::builder_with_provider(provider())
+    let builder = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(tls_error)?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
         .map_err(tls_error)?;
+    finish_server_config(builder.with_no_client_auth().with_single_cert(der_chain(identity), der_key(identity)), alpns)
+}
+
+/// [`build_server_tls_config`] that also requires every client to present a certificate enrolled in `allowlist`.
+pub fn build_server_tls_config_with_client_auth(
+    identity: &Identity,
+    alpns: &[Vec<u8>],
+    allowlist: NodeCertAllowlist,
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    let provider = provider();
+    let verifier = Arc::new(NodeClientVerifier::new(allowlist, provider.signature_verification_algorithms));
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_error)?;
+    finish_server_config(
+        builder.with_client_cert_verifier(verifier).with_single_cert(der_chain(identity), der_key(identity)),
+        alpns,
+    )
+}
+
+fn finish_server_config(
+    config: Result<rustls::ServerConfig, rustls::Error>,
+    alpns: &[Vec<u8>],
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    let mut config = config.map_err(tls_error)?;
     config.alpn_protocols = alpns.to_vec();
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(NoServerSessionStorage {});
     Ok(Arc::new(config))
+}
+
+/// The enrolled node certificates, as SHA-256 fingerprints of their DER; clones share one live set.
+#[derive(Clone, Default)]
+pub struct NodeCertAllowlist {
+    fingerprints: Arc<RwLock<HashSet<[u8; 32]>>>,
+}
+
+impl NodeCertAllowlist {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_fingerprints(fingerprints: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        Self { fingerprints: Arc::new(RwLock::new(fingerprints.into_iter().collect())) }
+    }
+
+    /// Swaps the whole set, for a snapshot reload.
+    pub fn replace(&self, fingerprints: impl IntoIterator<Item = [u8; 32]>) {
+        let next: HashSet<_> = fingerprints.into_iter().collect();
+        *self.write() = next;
+    }
+
+    /// Returns false when `fingerprint` was already enrolled.
+    pub fn insert(&self, fingerprint: [u8; 32]) -> bool {
+        self.write().insert(fingerprint)
+    }
+
+    /// Returns false when `fingerprint` was not enrolled.
+    pub fn remove(&self, fingerprint: &[u8; 32]) -> bool {
+        self.write().remove(fingerprint)
+    }
+
+    pub fn contains(&self, fingerprint: &[u8; 32]) -> bool {
+        self.read().contains(fingerprint)
+    }
+
+    pub fn len(&self) -> usize {
+        self.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read().is_empty()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashSet<[u8; 32]>> {
+        self.fingerprints.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashSet<[u8; 32]>> {
+        self.fingerprints.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl fmt::Debug for NodeCertAllowlist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeCertAllowlist").field("len", &self.len()).finish()
+    }
+}
+
+impl FromIterator<[u8; 32]> for NodeCertAllowlist {
+    fn from_iter<T: IntoIterator<Item = [u8; 32]>>(iter: T) -> Self {
+        Self::from_fingerprints(iter)
+    }
+}
+
+/// Mandatory client auth: a bare end-entity certificate with an enrolled SHA-256; the TLS 1.3 signature proves it.
+#[derive(Debug)]
+pub struct NodeClientVerifier {
+    allowlist: NodeCertAllowlist,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl NodeClientVerifier {
+    pub fn new(allowlist: NodeCertAllowlist, algorithms: WebPkiSupportedAlgorithms) -> Self {
+        Self { allowlist, algorithms }
+    }
+}
+
+impl ClientCertVerifier for NodeClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        if !intermediates.is_empty() {
+            return Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer));
+        }
+        webpki::EndEntityCert::try_from(end_entity)
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let fingerprint: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        if !self.allowlist.contains(&fingerprint) {
+            return Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOffered))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 /// The 32-byte TLS exporter under [`CHANNEL_BINDING_LABEL`] with an empty context.
@@ -266,5 +444,188 @@ mod tests {
             build_client_tls_config(&ServerTrust::Pinned { fingerprint: identity.fingerprint() }, b"d2-gs/1").unwrap();
         assert!(!client.enable_early_data);
         assert_eq!(client.alpn_protocols, vec![b"d2-gs/1".to_vec()]);
+    }
+
+    fn verifier_for(identities: &[&Identity]) -> (NodeClientVerifier, NodeCertAllowlist) {
+        let allowlist = NodeCertAllowlist::from_fingerprints(identities.iter().map(|identity| identity.fingerprint()));
+        (NodeClientVerifier::new(allowlist.clone(), provider().signature_verification_algorithms), allowlist)
+    }
+
+    fn node_identity() -> Identity {
+        Identity::generate_self_signed(&["node.test".to_owned()]).unwrap()
+    }
+
+    #[test]
+    fn allowlist_is_live_and_shared_between_clones() {
+        let list = NodeCertAllowlist::new();
+        assert!(list.is_empty());
+        let clone = list.clone();
+        assert!(list.insert([1; 32]));
+        assert!(!list.insert([1; 32]));
+        assert!(clone.contains(&[1; 32]) && clone.len() == 1 && !clone.is_empty());
+        clone.replace([[2; 32], [3; 32]]);
+        assert!(!list.contains(&[1; 32]) && list.contains(&[2; 32]) && list.len() == 2);
+        assert!(list.remove(&[2; 32]));
+        assert!(!clone.remove(&[2; 32]));
+        assert_eq!(clone.len(), 1);
+        let collected: NodeCertAllowlist = [[9; 32]].into_iter().collect();
+        assert!(collected.contains(&[9; 32]));
+        assert_eq!(format!("{list:?}"), "NodeCertAllowlist { len: 1 }");
+    }
+
+    #[test]
+    fn node_verifier_accepts_only_an_enrolled_bare_end_entity() {
+        let node = node_identity();
+        let other = node_identity();
+        let (verifier, allowlist) = verifier_for(&[&node]);
+        let now = UnixTime::now();
+        let der = |identity: &Identity| CertificateDer::from(identity.leaf_der().to_vec());
+
+        assert!(verifier.offer_client_auth() && verifier.client_auth_mandatory());
+        assert!(verifier.root_hint_subjects().is_empty());
+        assert!(verifier.verify_client_cert(&der(&node), &[], now).is_ok());
+
+        let unenrolled = verifier.verify_client_cert(&der(&other), &[], now).unwrap_err();
+        assert_eq!(unenrolled, rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure));
+
+        let intermediates = verifier.verify_client_cert(&der(&node), &[der(&other)], now).unwrap_err();
+        assert_eq!(intermediates, rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer));
+
+        // Enrolled by fingerprint, but not a certificate: only the strict parse can refuse it.
+        let junk = CertificateDer::from(vec![0x30, 0x03, 0x01, 0x02, 0x03]);
+        allowlist.insert(Sha256::digest(junk.as_ref()).into());
+        let malformed = verifier.verify_client_cert(&junk, &[], now).unwrap_err();
+        assert_eq!(malformed, rustls::Error::InvalidCertificate(CertificateError::BadEncoding));
+        let mut truncated = node.leaf_der().to_vec();
+        truncated.truncate(truncated.len() - 3);
+        allowlist.insert(Sha256::digest(&truncated).into());
+        assert!(verifier.verify_client_cert(&CertificateDer::from(truncated), &[], now).is_err());
+
+        // Live revocation: the very next handshake sees it.
+        allowlist.remove(&node.fingerprint());
+        assert!(verifier.verify_client_cert(&der(&node), &[], now).is_err());
+    }
+
+    /// A genuine `(handshake transcript, certificate, signature)` triple: `identity` signing a TLS 1.3 handshake.
+    fn captured_signature(identity: &Identity) -> (Vec<u8>, CertificateDer<'static>, DigitallySignedStruct) {
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct Capture(Mutex<Option<(Vec<u8>, CertificateDer<'static>, DigitallySignedStruct)>>);
+
+        impl ServerCertVerifier for Capture {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                Err(rustls::Error::General("TLS 1.2".into()))
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                *self.0.lock().unwrap() = Some((message.to_vec(), cert.clone().into_owned(), dss.clone()));
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                provider().signature_verification_algorithms.supported_schemes()
+            }
+        }
+
+        let capture = Arc::new(Capture::default());
+        let client_config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(capture.clone())
+            .with_no_client_auth();
+        let server_config = build_server_tls_config(identity, &[]).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(client_config), ServerName::try_from("node.test").unwrap()).unwrap();
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+        while capture.0.lock().unwrap().is_none() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut &bytes[..]).unwrap();
+            server.process_new_packets().unwrap();
+            let mut bytes = Vec::new();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut &bytes[..]).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        let captured = capture.0.lock().unwrap().take();
+        captured.unwrap()
+    }
+
+    #[test]
+    fn node_verifier_checks_the_tls13_signature_and_refuses_tls12() {
+        let node = node_identity();
+        let (verifier, _) = verifier_for(&[&node]);
+        let (message, cert, dss) = captured_signature(&node);
+        assert!(verifier.verify_tls13_signature(&message, &cert, &dss).is_ok(), "the proof of possession verifies");
+        let mut tampered = message.clone();
+        tampered[0] ^= 1;
+        assert!(verifier.verify_tls13_signature(&tampered, &cert, &dss).is_err());
+        let stranger = node_identity();
+        let stranger_cert = CertificateDer::from(stranger.leaf_der().to_vec());
+        assert!(
+            verifier.verify_tls13_signature(&message, &stranger_cert, &dss).is_err(),
+            "another key cannot claim it"
+        );
+        assert!(verifier.verify_tls12_signature(&message, &cert, &dss).is_err(), "TLS 1.2 is refused outright");
+        let schemes = verifier.supported_verify_schemes();
+        assert!(
+            schemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) && schemes.contains(&SignatureScheme::ED25519)
+        );
+        assert_eq!(schemes, provider().signature_verification_algorithms.supported_schemes());
+    }
+
+    #[test]
+    fn client_certificate_is_offered_for_the_node_alpn_only() {
+        let node = node_identity();
+        let trust = ServerTrust::Pinned { fingerprint: [7; 32] };
+        let plain = build_client_tls_config(&trust, ALPN_NODE).unwrap();
+        assert!(!plain.client_auth_cert_resolver.has_certs());
+        let node_config = build_client_tls_config_with_client_auth(&trust, ALPN_NODE, Some(&node), None).unwrap();
+        assert!(node_config.client_auth_cert_resolver.has_certs());
+        assert_eq!(node_config.alpn_protocols, vec![ALPN_NODE.to_vec()]);
+        assert!(!node_config.enable_early_data);
+        for alpn in [&b"d2-gs/1"[..], b"d2-gateway/1", b"d2-ping/1", b"h3"] {
+            let error = build_client_tls_config_with_client_auth(&trust, alpn, Some(&node), None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{:?}", String::from_utf8_lossy(alpn));
+            assert!(
+                !build_client_tls_config_with_client_auth(&trust, alpn, None, None)
+                    .unwrap()
+                    .client_auth_cert_resolver
+                    .has_certs()
+            );
+        }
+    }
+
+    #[test]
+    fn server_client_auth_config_keeps_the_hardening() {
+        let hub = node_identity();
+        let config =
+            build_server_tls_config_with_client_auth(&hub, &[ALPN_NODE.to_vec()], NodeCertAllowlist::new()).unwrap();
+        assert_eq!(config.max_early_data_size, 0);
+        assert_eq!(config.send_tls13_tickets, 0);
+        assert_eq!(config.alpn_protocols, vec![ALPN_NODE.to_vec()]);
     }
 }

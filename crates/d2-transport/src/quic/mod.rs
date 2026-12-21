@@ -7,7 +7,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,11 @@ pub use config::{
 pub use identity::Identity;
 pub use ping::{PingClient, PingServer};
 pub use socket::WatchedUdpSocket;
-pub use stream::QuicStream;
+pub use stream::{QuicRecvStream, QuicSendStream, QuicStream};
 pub use trust::{
-    build_client_tls_config, build_client_tls_config_with_counter, build_server_tls_config, compute_spki_sha256,
-    export_channel_binding,
+    NodeCertAllowlist, NodeClientVerifier, build_client_tls_config, build_client_tls_config_with_client_auth,
+    build_client_tls_config_with_counter, build_server_tls_config, build_server_tls_config_with_client_auth,
+    compute_spki_sha256, export_channel_binding,
 };
 
 pub const ALPN_GATEWAY: &[u8] = b"d2-gateway/1";
@@ -54,6 +55,18 @@ pub const MCP_BUSY_ERROR_CODE: u32 = 0x4D43_5042;
 pub const STREAM_ROLE_ERROR_CODE: u32 = 0x524F_4C45;
 /// Application error code closing a connection the listener had no room for (`"BUSY"`).
 pub const LISTENER_BUSY_ERROR_CODE: u32 = 0x4255_5359;
+/// Application error code closing a node link whose certificate or proof was refused (`"NAUT"`).
+pub const LINK_AUTH_ERROR_CODE: u32 = u32::from_be_bytes(*b"NAUT");
+/// Application error code closing a node link that broke the link protocol (`"LPRO"`).
+pub const LINK_PROTOCOL_ERROR_CODE: u32 = u32::from_be_bytes(*b"LPRO");
+/// Application error code closing a node link replaced by a newer session (`"LSUP"`).
+pub const LINK_SUPERSEDED_ERROR_CODE: u32 = u32::from_be_bytes(*b"LSUP");
+/// Application error code closing a node link whose enrollment was revoked (`"LREV"`).
+pub const LINK_REVOKED_ERROR_CODE: u32 = u32::from_be_bytes(*b"LREV");
+/// Application error code closing a node link at a clean goodbye (`"LBYE"`).
+pub const LINK_BYE_ERROR_CODE: u32 = u32::from_be_bytes(*b"LBYE");
+/// Application error code refusing a node link the hub has no room for (`"LREF"`).
+pub const LINK_REFUSED_ERROR_CODE: u32 = u32::from_be_bytes(*b"LREF");
 /// How long a server connection may take to open its first bidirectional stream.
 pub const FIRST_STREAM_DEADLINE: Duration = Duration::from_secs(5);
 /// The default flush budget of a primary stream after it ends, and of any stream after its final drop.
@@ -168,6 +181,10 @@ pub struct ServerStats {
     pub handshakes_refused: u64,
     pub handshakes_timed_out: u64,
     pub pings: u64,
+    /// Authenticated node connections closed with `LREF` because the unwelcomed caps were full.
+    pub unwelcomed_refused: u64,
+    /// Authenticated node connections not yet promoted, now.
+    pub unwelcomed: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +246,61 @@ struct ServerCounters {
     handshakes_refused: AtomicU64,
     handshakes_timed_out: AtomicU64,
     pings: AtomicU64,
+    unwelcomed_refused: AtomicU64,
+}
+
+/// Authenticated-but-unwelcomed `d2-node/1` connections, in total and per client fingerprint.
+struct UnwelcomedSlots {
+    per_fingerprint: usize,
+    total: usize,
+    state: Mutex<UnwelcomedState>,
+}
+
+#[derive(Default)]
+struct UnwelcomedState {
+    total: usize,
+    per_fingerprint: HashMap<[u8; 32], usize>,
+}
+
+impl UnwelcomedSlots {
+    fn new(per_fingerprint: usize, total: usize) -> Self {
+        Self { per_fingerprint: per_fingerprint.max(1), total: total.max(1), state: Mutex::new(Default::default()) }
+    }
+
+    fn active(&self) -> usize {
+        lock(&self.state).total
+    }
+
+    fn try_acquire(self: &Arc<Self>, shared: &Arc<EndpointShared>, fingerprint: [u8; 32]) -> Option<UnwelcomedGuard> {
+        let mut state = lock(&self.state);
+        if state.total >= self.total
+            || state.per_fingerprint.get(&fingerprint).copied().unwrap_or(0) >= self.per_fingerprint
+        {
+            return None;
+        }
+        state.total += 1;
+        *state.per_fingerprint.entry(fingerprint).or_default() += 1;
+        drop(state);
+        shared.notify_stats();
+        Some(UnwelcomedGuard { slots: Arc::clone(self), shared: Arc::clone(shared), fingerprint })
+    }
+}
+
+/// Holds one unwelcomed slot; released by promotion, by the connection closing, or by the last drop.
+struct UnwelcomedGuard {
+    slots: Arc<UnwelcomedSlots>,
+    shared: Arc<EndpointShared>,
+    fingerprint: [u8; 32],
+}
+
+impl Drop for UnwelcomedGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.slots.state);
+        state.total -= 1;
+        release_count(&mut state.per_fingerprint, &self.fingerprint);
+        drop(state);
+        self.shared.notify_stats();
+    }
 }
 
 /// State the endpoint's tasks share; never owns the runtime.
@@ -251,6 +323,8 @@ pub(crate) struct EndpointShared {
     last_recv_failure: Mutex<Option<String>>,
     tracked: Mutex<Vec<Tracked>>,
     server: ServerCounters,
+    /// Set on node endpoints (those with an allowlist).
+    unwelcomed: OnceLock<Arc<UnwelcomedSlots>>,
 }
 
 impl EndpointShared {
@@ -312,10 +386,7 @@ impl EndpointShared {
     }
 
     fn record_driver_stopped(&self) {
-        let detail = self
-            .current_socket()
-            .take_recv_failure()
-            .or_else(|| lock(&self.last_recv_failure).take());
+        let detail = self.current_socket().take_recv_failure().or_else(|| lock(&self.last_recv_failure).take());
         let message = match detail {
             Some(error) => format!("QUIC endpoint driver stopped: {error}"),
             None => "QUIC endpoint driver stopped".to_string(),
@@ -350,7 +421,9 @@ impl EndpointShared {
         let mut stalled = 0;
         let mut tracked = lock(&self.tracked);
         tracked.retain_mut(|entry| {
-            let Some(info) = entry.info.upgrade() else { return false };
+            let Some(info) = entry.info.upgrade() else {
+                return false;
+            };
             if info.conn.close_reason().is_some() {
                 return false;
             }
@@ -412,6 +485,10 @@ impl EndpointShared {
     /// Bumps a server counter and wakes [`QuicEndpoint::wait_server_stats`] callers.
     fn count(&self, counter: impl Fn(&ServerCounters) -> &AtomicU64) {
         counter(&self.server).fetch_add(1, Ordering::Release);
+        self.notify_stats();
+    }
+
+    fn notify_stats(&self) {
         lock(&self.stats).0 += 1;
         self.stats_changed.notify_all();
     }
@@ -452,7 +529,8 @@ pub(crate) struct ConnInfo {
     released: Notify,
     /// Set once an authenticated `d2-node/1` peer may open unidirectional streams.
     uni_allowed: AtomicBool,
-    uni_allowed_changed: Notify,
+    /// The unwelcomed slot of an authenticated node connection, until promotion or close.
+    unwelcomed: Mutex<Option<UnwelcomedGuard>>,
     _runtime: Arc<RuntimeHolder>,
 }
 
@@ -482,7 +560,7 @@ impl ConnInfo {
             endpoint,
             released: Notify::new(),
             uni_allowed: AtomicBool::new(false),
-            uni_allowed_changed: Notify::new(),
+            unwelcomed: Mutex::new(None),
             _runtime: runtime,
         }
     }
@@ -497,9 +575,14 @@ struct IncomingStreams {
     rest: tokio_mpsc::UnboundedReceiver<QuicStream>,
 }
 
+/// The unidirectional streams a server connection's pump forwarded; bounded by the node's uni credit.
+type UniStreams = tokio::sync::Mutex<tokio_mpsc::Receiver<quinn::RecvStream>>;
+
 struct ConnHandle {
     info: Arc<ConnInfo>,
     incoming: Option<Mutex<IncomingStreams>>,
+    /// `Some` on server connections.
+    uni: Option<UniStreams>,
 }
 
 impl Drop for ConnHandle {
@@ -677,6 +760,7 @@ impl QuicEndpoint {
             last_recv_failure: Mutex::new(None),
             tracked: Mutex::new(Vec::new()),
             server: ServerCounters::default(),
+            unwelcomed: OnceLock::new(),
         });
         handle.spawn(watchdog(Arc::clone(&shared)));
         if !is_server {
@@ -724,7 +808,13 @@ impl QuicEndpoint {
     }
 
     pub fn server(config: ServerEndpointConfig) -> io::Result<(Arc<Self>, QuicListener)> {
-        let tls = build_server_tls_config(&config.identity, &config.alpns)?;
+        config.validate()?;
+        let tls = match &config.node_allowlist {
+            Some(allowlist) => {
+                build_server_tls_config_with_client_auth(&config.identity, &config.alpns, allowlist.clone())?
+            }
+            None => build_server_tls_config(&config.identity, &config.alpns)?,
+        };
         let crypto =
             QuicServerConfig::try_from(tls).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -743,6 +833,10 @@ impl QuicEndpoint {
             config.congestion,
         )?;
         endpoint.close_timeout = config.primary_close_timeout;
+        if config.node_allowlist.is_some() {
+            let slots = UnwelcomedSlots::new(config.max_unwelcomed_per_fingerprint, config.max_unwelcomed_total);
+            let _ = endpoint.shared.unwelcomed.set(Arc::new(slots));
+        }
         let (sender, receiver) = mpsc::sync_channel(config.max_incoming.max(1));
         let per_sec = config.retry_per_sec.max(1);
         let parts = Arc::new(ServerParts {
@@ -777,9 +871,15 @@ impl QuicEndpoint {
         &self,
         role: AlpnRole,
         trust: &ServerTrust,
+        client_identity: Option<&Identity>,
         initial_rtt: Option<Duration>,
     ) -> io::Result<quinn::ClientConfig> {
-        let tls = build_client_tls_config_with_counter(trust, role.alpn(), Some(Arc::clone(&self.verifications)))?;
+        let tls = build_client_tls_config_with_client_auth(
+            trust,
+            role.alpn(),
+            client_identity,
+            Some(Arc::clone(&self.verifications)),
+        )?;
         let crypto =
             QuicClientConfig::try_from(tls).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -794,9 +894,10 @@ impl QuicEndpoint {
         addr: SocketAddr,
         role: AlpnRole,
         trust: &ServerTrust,
+        client_identity: Option<&Identity>,
         initial_rtt: Option<Duration>,
     ) -> io::Result<quinn::Connecting> {
-        let config = self.client_config(role, trust, initial_rtt)?;
+        let config = self.client_config(role, trust, client_identity, initial_rtt)?;
         let _entered = self.handle.enter();
         self.shared
             .endpoint
@@ -828,12 +929,30 @@ impl QuicEndpoint {
         initial_rtt: Option<Duration>,
         timeout: Duration,
     ) -> io::Result<QuicConn> {
+        self.connect_timeout_with_identity(addr, alpn, trust, None, initial_rtt, timeout)
+    }
+
+    /// Dials `d2-node/1` presenting `identity` as the TLS client certificate; works on client and server endpoints.
+    pub fn connect_node(&self, addr: SocketAddr, trust: &ServerTrust, identity: &Identity) -> io::Result<QuicConn> {
+        self.connect_timeout_with_identity(addr, ALPN_NODE, trust, Some(identity), None, self.connect_timeout)
+    }
+
+    /// [`connect_timeout`](Self::connect_timeout) presenting `client_identity`, which only `d2-node/1` accepts.
+    pub fn connect_timeout_with_identity(
+        &self,
+        addr: SocketAddr,
+        alpn: &[u8],
+        trust: &ServerTrust,
+        client_identity: Option<&Identity>,
+        initial_rtt: Option<Duration>,
+        timeout: Duration,
+    ) -> io::Result<QuicConn> {
         trust.validate()?;
         let role = Self::role(alpn)?;
         if role == AlpnRole::Ping {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "d2-ping/1 is dialed through ping()"));
         }
-        let connecting = self.start_connect(addr, role, trust, initial_rtt)?;
+        let connecting = self.start_connect(addr, role, trust, client_identity, initial_rtt)?;
         let conn = self
             .handle
             .block_on(async { tokio::time::timeout(timeout, connecting).await })
@@ -847,7 +966,7 @@ impl QuicEndpoint {
             Arc::clone(&self.runtime),
         ));
         self.shared.track(&info);
-        Ok(QuicConn { inner: Arc::new(ConnHandle { info, incoming: None }) })
+        Ok(QuicConn { inner: Arc::new(ConnHandle { info, incoming: None, uni: None }) })
     }
 
     /// Pings the candidates, then dials them in preference order, each within the connect timeout.
@@ -879,7 +998,7 @@ impl QuicEndpoint {
         trust: &ServerTrust,
         timeout: Duration,
     ) -> impl Future<Output = io::Result<Duration>> + Send + 'static {
-        let connecting = self.start_connect(addr, AlpnRole::Ping, trust, None);
+        let connecting = self.start_connect(addr, AlpnRole::Ping, trust, None, None);
         async move {
             let deadline = tokio::time::Instant::now() + timeout;
             let connecting = connecting?;
@@ -1001,6 +1120,8 @@ impl QuicEndpoint {
             handshakes_refused: get(&counters.handshakes_refused),
             handshakes_timed_out: get(&counters.handshakes_timed_out),
             pings: get(&counters.pings),
+            unwelcomed_refused: get(&counters.unwelcomed_refused),
+            unwelcomed: self.shared.unwelcomed.get().map_or(0, |slots| slots.active()),
         }
     }
 
@@ -1102,7 +1223,9 @@ async fn handshake(
     incoming: Incoming,
     slots: (HandshakeSlot, tokio::sync::OwnedSemaphorePermit),
 ) {
-    let Ok(connecting) = incoming.accept() else { return };
+    let Ok(connecting) = incoming.accept() else {
+        return;
+    };
     // Dropping a timed-out `Connecting` closes the connection.
     let conn = match tokio::time::timeout(parts.handshake_timeout, connecting).await {
         Ok(Ok(conn)) => conn,
@@ -1130,17 +1253,28 @@ async fn handshake(
             return;
         }
     };
-    if role == AlpnRole::Gs {
-        conn.set_max_concurrent_bi_streams(VarInt::from_u32(config::GS_MAX_BIDI_STREAMS));
+    match role {
+        AlpnRole::Gs => conn.set_max_concurrent_bi_streams(VarInt::from_u32(config::GS_MAX_BIDI_STREAMS)),
+        AlpnRole::Node => conn.set_max_concurrent_bi_streams(VarInt::from_u32(config::NODE_MAX_BIDI_STREAMS)),
+        _ => {}
     }
-    let Some(runtime) = parts.runtime.upgrade() else { return };
+    let Some(runtime) = parts.runtime.upgrade() else {
+        return;
+    };
     let info = Arc::new(ConnInfo::new(conn, role, parts.primary_close_timeout, Arc::clone(&shared), runtime));
+    if role == AlpnRole::Node && !hold_unwelcomed_slot(&shared, &info) {
+        return;
+    }
     let (sender, mut receiver) = tokio_mpsc::unbounded_channel();
     let roles = match role {
         AlpnRole::Gateway if parts.enforce_gateway_roles => StreamRoles::Gateway(parts.primary_close_timeout),
         AlpnRole::Gateway => StreamRoles::Open,
         _ => StreamRoles::Single(parts.primary_close_timeout),
     };
+    let (uni_sender, uni_receiver) = tokio_mpsc::channel(config::NODE_MAX_UNI_STREAMS as usize);
+    if matches!(roles, StreamRoles::Single(_)) {
+        shared.runtime.spawn(uni_pump(Arc::clone(&info), uni_sender));
+    }
     shared.runtime.spawn(accept_streams(Arc::clone(&info), sender, roles));
     let first = match tokio::time::timeout(FIRST_STREAM_DEADLINE, receiver.recv()).await {
         Ok(Some(first)) => first,
@@ -1151,11 +1285,43 @@ async fn handshake(
         }
     };
     let incoming = IncomingStreams { first: Some(first), rest: receiver };
-    let conn = QuicConn { inner: Arc::new(ConnHandle { info, incoming: Some(Mutex::new(incoming)) }) };
+    let conn = QuicConn {
+        inner: Arc::new(ConnHandle {
+            info,
+            incoming: Some(Mutex::new(incoming)),
+            uni: Some(tokio::sync::Mutex::new(uni_receiver)),
+        }),
+    };
     if let Err(mpsc::TrySendError::Full(conn) | mpsc::TrySendError::Disconnected(conn)) = parts.listener.try_send(conn)
     {
         conn.close(LISTENER_BUSY_ERROR_CODE, b"listener busy");
     }
+}
+
+/// Takes the connection's unwelcomed slot, or closes it with `LREF` (`NAUT` without a certificate).
+fn hold_unwelcomed_slot(shared: &Arc<EndpointShared>, info: &Arc<ConnInfo>) -> bool {
+    let Some(slots) = shared.unwelcomed.get() else {
+        return true;
+    };
+    let Some(fingerprint) = info.peer_fingerprint else {
+        info.conn.close(LINK_AUTH_ERROR_CODE.into(), b"no client certificate");
+        return false;
+    };
+    let Some(guard) = slots.try_acquire(shared, fingerprint) else {
+        shared.count(|counters| &counters.unwelcomed_refused);
+        info.conn.close(LINK_REFUSED_ERROR_CODE.into(), b"too many unwelcomed connections");
+        return false;
+    };
+    *lock(&info.unwelcomed) = Some(guard);
+    let conn = info.conn.clone();
+    let info = Arc::downgrade(info);
+    shared.runtime.spawn(async move {
+        conn.closed().await;
+        if let Some(info) = info.upgrade() {
+            lock(&info.unwelcomed).take();
+        }
+    });
+    true
 }
 
 /// The stream roles a server connection's peer must keep; checked before a stream reaches the application.
@@ -1166,14 +1332,30 @@ enum StreamRoles {
     /// Bidi 0 is BNCS and ends the connection (flushing at most this long), then one MCP stream at a time; no uni.
     Gateway(Duration),
     /// `d2-gs/1` and `d2-node/1`: bidi 0 only; dropping the final stream 0 handle closes the connection
-    /// (flushing at most this long); uni streams only on a promoted node.
+    /// (flushing at most this long); uni streams only on a promoted node, taken by [`uni_pump`].
     Single(Duration),
 }
 
 enum UniGuard {
     Opened,
     Lost,
-    Allowed,
+}
+
+/// Forwards a single-stream server connection's uni streams to `accept_uni`; before promotion they close it.
+async fn uni_pump(info: Arc<ConnInfo>, sender: tokio_mpsc::Sender<quinn::RecvStream>) {
+    loop {
+        let Ok(recv) = info.conn.accept_uni().await else {
+            return;
+        };
+        // Promotion stores the flag before raising the credit, so this read cannot miss a racing promotion.
+        if !info.uni_allowed.load(Ordering::Acquire) {
+            info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"unidirectional stream not allowed");
+            return;
+        }
+        if sender.send(recv).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Accepts a server connection's peer-opened streams and enforces its [`StreamRoles`].
@@ -1181,19 +1363,13 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
     let mcp_active = Arc::new(AtomicBool::new(false));
     let mut rejected = 0u32;
     loop {
-        let guard_uni = match roles {
-            StreamRoles::Open => false,
-            StreamRoles::Gateway(_) => true,
-            StreamRoles::Single(_) => !info.uni_allowed.load(Ordering::Acquire),
-        };
         let uni = async {
-            if !guard_uni {
+            if !matches!(roles, StreamRoles::Gateway(_)) {
                 return std::future::pending().await;
             }
-            match race(info.conn.accept_uni(), info.uni_allowed_changed.notified()).await {
-                Either::Left(Ok(_)) => UniGuard::Opened,
-                Either::Left(Err(_)) => UniGuard::Lost,
-                Either::Right(()) => UniGuard::Allowed,
+            match info.conn.accept_uni().await {
+                Ok(_) => UniGuard::Opened,
+                Err(_) => UniGuard::Lost,
             }
         };
         // Single-stream connections (d2-gs/1, d2-node/1) keep the guard alive after `QuicListener::accept()` drops
@@ -1214,7 +1390,6 @@ async fn accept_streams(info: Arc<ConnInfo>, sender: tokio_mpsc::UnboundedSender
                 info.conn.close(STREAM_ROLE_ERROR_CODE.into(), b"unidirectional stream not allowed");
                 return;
             }
-            Either::Right(Either::Right(UniGuard::Allowed)) => continue,
         };
         if matches!(roles, StreamRoles::Single(_)) && u64::from(send.id()) != 0 {
             let _ = recv.stop(STREAM_ROLE_ERROR_CODE.into());
@@ -1321,8 +1496,22 @@ impl QuicConn {
         export_channel_binding(&self.info().conn)
     }
 
+    /// SHA-256 of the peer's leaf certificate DER: the server's, or on a node endpoint the client's.
     pub fn peer_fingerprint(&self) -> Option<[u8; 32]> {
         self.info().peer_fingerprint
+    }
+
+    /// The largest datagram the peer accepts; `None` when it advertised no datagram support.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.info().conn.max_datagram_size()
+    }
+
+    /// The application error code the peer closed the connection with, once it has.
+    pub fn close_code(&self) -> Option<u32> {
+        match self.info().conn.close_reason()? {
+            ConnectionError::ApplicationClosed(close) => u32::try_from(close.error_code.into_inner()).ok(),
+            _ => None,
+        }
     }
 
     /// The peer's current address; observational only.
@@ -1350,14 +1539,83 @@ impl QuicConn {
         self.info().conn.close(code.into(), reason);
     }
 
-    /// Grants an authenticated `d2-node/1` peer its uni-stream credit and large windows.
+    fn node_info(&self) -> io::Result<&ConnInfo> {
+        let info = self.info();
+        if info.alpn.as_deref() != Some(ALPN_NODE) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unidirectional streams are for d2-node/1"));
+        }
+        Ok(info)
+    }
+
+    /// Opens a unidirectional stream, waiting at most `timeout` for the peer's stream credit.
+    pub fn open_uni(&self, timeout: Duration) -> io::Result<QuicSendStream> {
+        let info = self.node_info()?;
+        let send = info
+            .runtime
+            .block_on(async { tokio::time::timeout(timeout, info.conn.open_uni()).await })
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for QUIC stream credit"))?
+            .map_err(|error| io_connection_error(&error))?;
+        Ok(QuicSendStream::new(Arc::clone(&self.inner.info), send))
+    }
+
+    /// The next uni stream the peer opened; `PermissionDenied` on a server connection before promotion.
+    pub fn accept_uni(&self) -> io::Result<QuicRecvStream> {
+        self.accept_uni_within(None)
+    }
+
+    /// [`accept_uni`](Self::accept_uni) giving up with `TimedOut` after `timeout`.
+    pub fn accept_uni_timeout(&self, timeout: Duration) -> io::Result<QuicRecvStream> {
+        self.accept_uni_within(Some(timeout))
+    }
+
+    fn accept_uni_within(&self, timeout: Option<Duration>) -> io::Result<QuicRecvStream> {
+        let info = self.node_info()?;
+        let accept = async {
+            let received = match &self.inner.uni {
+                Some(uni) => {
+                    if !info.uni_allowed.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "unidirectional streams wait for the node to be promoted",
+                        ));
+                    }
+                    uni.lock().await.recv().await.ok_or(())
+                }
+                None => info.conn.accept_uni().await.map_err(|_| ()),
+            };
+            received.map_err(|()| match info.conn.close_reason() {
+                Some(error) => io_connection_error(&error),
+                None => io::Error::new(io::ErrorKind::NotConnected, "QUIC connection accepts no more streams"),
+            })
+        };
+        let recv = match timeout {
+            Some(timeout) => info
+                .runtime
+                .block_on(async { tokio::time::timeout(timeout, accept).await })
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for a QUIC uni stream"))??,
+            None => info.runtime.block_on(accept)?,
+        };
+        Ok(QuicRecvStream::new(Arc::clone(&self.inner.info), recv))
+    }
+
+    /// Welcomes an authenticated node: frees its unwelcomed slot, then grants uni credit and large windows; idempotent.
     pub fn promote_authenticated_node(&self) -> io::Result<()> {
-        if self.info().alpn.as_deref() != Some(ALPN_NODE) {
+        let info = self.info();
+        if info.alpn.as_deref() != Some(ALPN_NODE) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "only d2-node/1 connections are promoted"));
         }
-        let info = self.info();
+        if self.inner.incoming.is_none() || info.peer_fingerprint.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "only an authenticated server-side node connection is promoted",
+            ));
+        }
+        if let Some(error) = info.conn.close_reason() {
+            return Err(io_connection_error(&error));
+        }
+        drop(lock(&info.unwelcomed).take());
+        // Before the credit: the pump re-reads it for every stream the raised credit lets in.
         info.uni_allowed.store(true, Ordering::Release);
-        info.uni_allowed_changed.notify_one();
         let conn = &info.conn;
         conn.set_max_concurrent_uni_streams(VarInt::from_u32(config::NODE_MAX_UNI_STREAMS));
         conn.set_receive_window(VarInt::from_u32(config::NODE_RECEIVE_WINDOW));
@@ -1457,7 +1715,9 @@ mod tests {
         drop((g1, g2, g3, g4, g5, g6, g7, g8, other));
         {
             let active = lock(&slots.active);
-            assert!(active.v4.is_empty() && active.v6_64.is_empty() && active.v6_56.is_empty() && active.v6_48.is_empty());
+            assert!(
+                active.v4.is_empty() && active.v6_64.is_empty() && active.v6_56.is_empty() && active.v6_48.is_empty()
+            );
         }
 
         // IPv4-mapped IPv6 folds onto the IPv4 /32 cap.

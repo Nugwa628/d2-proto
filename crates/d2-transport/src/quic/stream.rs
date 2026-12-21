@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
-use quinn::{ReadError, RecvStream, SendStream, StoppedError, WriteError};
+use quinn::{ReadError, RecvStream, SendStream, StoppedError, VarInt, WriteError};
 use tokio::sync::Notify;
 
 use super::{ConnInfo, Either, connection_error, race};
@@ -127,7 +127,9 @@ impl StreamShared {
 
     /// Bounds a primary stream's graceful flush: a peer withholding credit cannot keep the connection alive.
     fn arm_primary_teardown(&self) {
-        let Some(&timeout) = self.primary_close.get() else { return };
+        let Some(&timeout) = self.primary_close.get() else {
+            return;
+        };
         if self.teardown_armed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -572,7 +574,9 @@ impl Read for QuicStream {
                 let was_full = rx.len >= RX_HIGH;
                 let mut copied = 0;
                 while copied < buf.len() {
-                    let Some(front) = rx.chunks.front_mut() else { break };
+                    let Some(front) = rx.chunks.front_mut() else {
+                        break;
+                    };
                     let take = front.len().min(buf.len() - copied);
                     buf[copied..copied + take].copy_from_slice(&front[..take]);
                     front.advance(take);
@@ -590,7 +594,9 @@ impl Read for QuicStream {
             }
             match &rx.end {
                 Some(End::Eof | End::Stopped) => return Ok(0),
-                Some(End::Failed(kind, message)) => return Err(io::Error::new(*kind, message.clone())),
+                Some(End::Failed(kind, message)) => {
+                    return Err(io::Error::new(*kind, message.clone()));
+                }
                 None => {}
             }
             if opts.nonblocking {
@@ -667,6 +673,227 @@ impl Write for QuicStream {
             tx = wait_until(&shared.tx_ready, tx, deadline, |tx| {
                 tx.sent_total < target && tx.failed.is_none() && !tx.done
             })?;
+        }
+    }
+}
+
+/// The largest chunk [`QuicRecvStream::read_to_end`] asks quinn for at once.
+const UNI_READ_CHUNK: usize = 64 * 1024;
+
+fn read_error(error: ReadError) -> io::Error {
+    match error {
+        ReadError::Reset(code) => {
+            io::Error::new(io::ErrorKind::ConnectionReset, format!("stream reset by peer (code {code})"))
+        }
+        ReadError::ConnectionLost(error) => {
+            let (kind, message) = connection_error(&error);
+            io::Error::new(kind, message)
+        }
+        other => io::Error::new(io::ErrorKind::NotConnected, other.to_string()),
+    }
+}
+
+fn write_error(error: WriteError) -> io::Error {
+    match error {
+        WriteError::Stopped(code) => {
+            io::Error::new(io::ErrorKind::ConnectionReset, format!("stream stopped by peer (code {code})"))
+        }
+        WriteError::ConnectionLost(error) => {
+            let (kind, message) = connection_error(&error);
+            io::Error::new(kind, message)
+        }
+        other => io::Error::new(io::ErrorKind::NotConnected, other.to_string()),
+    }
+}
+
+fn timed_out(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("QUIC uni stream {what} timed out"))
+}
+
+/// The receive half of a peer-opened unidirectional stream, read with blocking calls on the endpoint's runtime.
+pub struct QuicRecvStream {
+    info: Arc<ConnInfo>,
+    recv: RecvStream,
+    read_timeout: Option<Duration>,
+}
+
+impl fmt::Debug for QuicRecvStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicRecvStream").field("stream_id", &self.stream_id()).finish_non_exhaustive()
+    }
+}
+
+impl QuicRecvStream {
+    pub(crate) fn new(info: Arc<ConnInfo>, recv: RecvStream) -> Self {
+        Self { info, recv, read_timeout: None }
+    }
+
+    pub fn stream_id(&self) -> u64 {
+        u64::from(self.recv.id())
+    }
+
+    /// Bounds every [`Read::read`]; `None` waits forever.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
+    /// Reads to the end; over `max_bytes` is `InvalidData`, open at `deadline` is `TimedOut`; both stop the stream.
+    pub fn read_to_end(&mut self, max_bytes: usize, deadline: Duration) -> io::Result<Vec<u8>> {
+        let info = Arc::clone(&self.info);
+        let recv = &mut self.recv;
+        let outcome = info.runtime.block_on(async {
+            tokio::time::timeout(deadline, async {
+                let mut out = Vec::new();
+                loop {
+                    let room = max_bytes.saturating_add(1) - out.len();
+                    match recv.read_chunk(room.min(UNI_READ_CHUNK), true).await.map_err(read_error)? {
+                        Some(chunk) => out.extend_from_slice(&chunk.bytes),
+                        None => return Ok(out),
+                    }
+                    if out.len() > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("QUIC uni stream longer than {max_bytes} bytes"),
+                        ));
+                    }
+                }
+            })
+            .await
+        });
+        let result = outcome.unwrap_or_else(|_| Err(timed_out("read")));
+        if matches!(&result, Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::TimedOut))
+        {
+            let _ = self.recv.stop(VarInt::from_u32(super::LINK_PROTOCOL_ERROR_CODE));
+        }
+        result
+    }
+
+    /// Tells the sender to stop; later reads fail.
+    pub fn stop(&mut self, code: u32) {
+        let _ = self.recv.stop(VarInt::from_u32(code));
+    }
+}
+
+impl Read for QuicRecvStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let info = Arc::clone(&self.info);
+        let read = self.recv.read(buf);
+        let outcome = info.runtime.block_on(async {
+            match self.read_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|_| timed_out("read")),
+                None => Ok(read.await),
+            }
+        })?;
+        Ok(outcome.map_err(read_error)?.unwrap_or(0))
+    }
+}
+
+/// The send half of a uni stream this side opened; dropped without `finish_and_drain` it resets the stream.
+pub struct QuicSendStream {
+    info: Arc<ConnInfo>,
+    send: SendStream,
+    write_timeout: Option<Duration>,
+    ended: bool,
+}
+
+impl fmt::Debug for QuicSendStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicSendStream").field("stream_id", &self.stream_id()).finish_non_exhaustive()
+    }
+}
+
+impl QuicSendStream {
+    pub(crate) fn new(info: Arc<ConnInfo>, send: SendStream) -> Self {
+        Self { info, send, write_timeout: None, ended: false }
+    }
+
+    pub fn stream_id(&self) -> u64 {
+        u64::from(self.send.id())
+    }
+
+    /// Bounds every write; `None` waits forever.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.write_timeout = timeout;
+    }
+
+    fn ended_error() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "QUIC uni stream already finished or reset")
+    }
+
+    /// Writes all of `data`, waiting for flow control.
+    pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.ended {
+            return Err(Self::ended_error());
+        }
+        let info = Arc::clone(&self.info);
+        let write = self.send.write_all(data);
+        info.runtime.block_on(async {
+            match self.write_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, write).await.map_err(|_| timed_out("write"))?,
+                None => write.await,
+            }
+            .map_err(write_error)
+        })
+    }
+
+    /// Finishes the stream and waits for the peer's ack within `timeout`; a stopped stream is `ConnectionReset`.
+    pub fn finish_and_drain(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.ended {
+            return Err(Self::ended_error());
+        }
+        self.ended = true;
+        self.send.finish().map_err(|_| Self::ended_error())?;
+        let info = Arc::clone(&self.info);
+        let stopped = info.runtime.block_on(async { tokio::time::timeout(timeout, self.send.stopped()).await });
+        match stopped {
+            Err(_) => {
+                let _ = self.send.reset(VarInt::from_u32(super::LINK_PROTOCOL_ERROR_CODE));
+                Err(timed_out("drain"))
+            }
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(code))) => {
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, format!("stream stopped by peer (code {code})")))
+            }
+            Ok(Err(StoppedError::ConnectionLost(error))) => {
+                let (kind, message) = connection_error(&error);
+                Err(io::Error::new(kind, message))
+            }
+            Ok(Err(other)) => Err(io::Error::new(io::ErrorKind::NotConnected, other.to_string())),
+        }
+    }
+
+    /// Abandons the stream; the peer sees a reset with `code`.
+    pub fn reset(&mut self, code: u32) {
+        self.ended = true;
+        let _ = self.send.reset(VarInt::from_u32(code));
+    }
+}
+
+impl Write for QuicSendStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.ended {
+            return Err(Self::ended_error());
+        }
+        let info = Arc::clone(&self.info);
+        let write = self.send.write(buf);
+        info.runtime.block_on(async {
+            match self.write_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, write).await.map_err(|_| timed_out("write"))?,
+                None => write.await,
+            }
+            .map_err(write_error)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for QuicSendStream {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.send.reset(VarInt::from_u32(super::LINK_PROTOCOL_ERROR_CODE));
         }
     }
 }

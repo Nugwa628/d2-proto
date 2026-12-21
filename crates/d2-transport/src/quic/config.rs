@@ -1,6 +1,7 @@
 //! Endpoint configuration.
 
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use quinn::congestion::{BbrConfig, CubicConfig};
 use quinn::{IdleTimeout, TransportConfig, VarInt};
 
+use super::trust::NodeCertAllowlist;
 use super::{ALPN_GATEWAY, ALPN_GS, ALPN_NODE, ALPN_PING, Identity, PRIMARY_CLOSE_TIMEOUT};
 use crate::limits::AddrGate;
 
@@ -24,8 +26,12 @@ pub const SERVER_SEND_WINDOW: u64 = MIB as u64;
 pub const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `d2-gs/1` narrows to its single game stream after dispatch.
 pub const GS_MAX_BIDI_STREAMS: u32 = 1;
+/// `d2-node/1` narrows to its single control stream after dispatch.
+pub const NODE_MAX_BIDI_STREAMS: u32 = 1;
 /// `d2-node/1` credit and windows once the node is authenticated.
 pub const NODE_MAX_UNI_STREAMS: u32 = 16;
+/// The per-stream receive window a node client advertises.
+pub const NODE_STREAM_RECEIVE_WINDOW: u32 = 2 * MIB;
 pub const NODE_RECEIVE_WINDOW: u32 = 8 * MIB;
 pub const NODE_SEND_WINDOW: u64 = 8 * MIB as u64;
 /// The handshake RTT guess when the client has no ping sample.
@@ -57,12 +63,13 @@ pub fn server_transport_config(congestion: CongestionControl) -> TransportConfig
         .stream_receive_window(VarInt::from_u32(SERVER_STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(SERVER_RECEIVE_WINDOW))
         .send_window(SERVER_SEND_WINDOW)
+        .datagram_receive_buffer_size(None)
         .max_idle_timeout(idle_timeout(SERVER_IDLE_TIMEOUT));
     apply_congestion(&mut transport, congestion);
     transport
 }
 
-/// A client connection's transport: the role's keepalive and idle timeout, and the initial RTT.
+/// A client connection's transport: the role's keepalive, idle timeout and initial RTT; datagrams off, node limits.
 pub fn client_transport_config(
     role: AlpnRole,
     initial_rtt: Option<Duration>,
@@ -73,7 +80,16 @@ pub fn client_transport_config(
     transport
         .keep_alive_interval(Some(keepalive))
         .max_idle_timeout(idle_timeout(idle))
-        .initial_rtt(initial_rtt.unwrap_or(DEFAULT_INITIAL_RTT));
+        .initial_rtt(initial_rtt.unwrap_or(DEFAULT_INITIAL_RTT))
+        .datagram_receive_buffer_size(None);
+    if role == AlpnRole::Node {
+        transport
+            .max_concurrent_bidi_streams(VarInt::from_u32(0))
+            .max_concurrent_uni_streams(VarInt::from_u32(NODE_MAX_UNI_STREAMS))
+            .stream_receive_window(VarInt::from_u32(NODE_STREAM_RECEIVE_WINDOW))
+            .receive_window(VarInt::from_u32(NODE_RECEIVE_WINDOW))
+            .send_window(NODE_SEND_WINDOW);
+    }
     apply_congestion(&mut transport, congestion);
     transport
 }
@@ -179,6 +195,12 @@ pub struct ServerEndpointConfig {
     pub primary_close_timeout: Duration,
     /// Rebind on OS send errors; otherwise the watchdog only logs.
     pub watchdog_rebind: bool,
+    /// Requires every client of this endpoint to present a certificate enrolled here (mandatory mTLS).
+    pub node_allowlist: Option<NodeCertAllowlist>,
+    /// Authenticated `d2-node/1` connections per client fingerprint that have not been promoted yet.
+    pub max_unwelcomed_per_fingerprint: usize,
+    /// Authenticated `d2-node/1` connections in total that have not been promoted yet.
+    pub max_unwelcomed_total: usize,
 }
 
 impl ServerEndpointConfig {
@@ -190,6 +212,9 @@ impl ServerEndpointConfig {
     pub const DEFAULT_MAX_HANDSHAKES_PER_V6_56: usize = 4;
     pub const DEFAULT_MAX_HANDSHAKES_PER_V6_48: usize = 8;
     pub const DEFAULT_RETRY_PER_SEC: u32 = 20_000;
+    pub const DEFAULT_MAX_UNWELCOMED_PER_FINGERPRINT: usize = 1;
+    pub const DEFAULT_MAX_UNWELCOMED_TOTAL: usize = 8;
+    pub const NODE_MAX_CONCURRENT_HANDSHAKES: usize = 8;
 
     /// The defaults for everything but the address, identity and ALPNs.
     pub fn new(bind_addr: SocketAddr, identity: Identity, alpns: Vec<Vec<u8>>) -> Self {
@@ -211,6 +236,31 @@ impl ServerEndpointConfig {
             enforce_gateway_stream_roles: true,
             primary_close_timeout: PRIMARY_CLOSE_TIMEOUT,
             watchdog_rebind: false,
+            node_allowlist: None,
+            max_unwelcomed_per_fingerprint: Self::DEFAULT_MAX_UNWELCOMED_PER_FINGERPRINT,
+            max_unwelcomed_total: Self::DEFAULT_MAX_UNWELCOMED_TOTAL,
+        }
+    }
+
+    /// A hub endpoint serving `d2-node/1` alone with mandatory mTLS (Rev 6 §3.2: no ping ALPN, nodes use `rtt`).
+    pub fn node(bind_addr: SocketAddr, identity: Identity, allowlist: NodeCertAllowlist) -> Self {
+        Self {
+            max_concurrent_handshakes: Self::NODE_MAX_CONCURRENT_HANDSHAKES,
+            node_allowlist: Some(allowlist),
+            ..Self::new(bind_addr, identity, vec![ALPN_NODE.to_vec()])
+        }
+    }
+
+    /// Refuses a config that would serve `d2-node/1` without mandatory mTLS or next to an unauthenticated ALPN.
+    pub fn validate(&self) -> io::Result<()> {
+        let invalid = |message: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, message.to_owned()));
+        let node_only = self.alpns.len() == 1 && self.alpns[0] == ALPN_NODE;
+        match &self.node_allowlist {
+            None if self.alpns.iter().any(|alpn| alpn == ALPN_NODE) => {
+                invalid("d2-node/1 requires a node_allowlist (mandatory client certificates)")
+            }
+            Some(_) if !node_only => invalid("a node endpoint with an allowlist serves d2-node/1 and nothing else"),
+            _ => Ok(()),
         }
     }
 }
@@ -258,5 +308,59 @@ mod tests {
         assert_eq!(AlpnRole::Gs.client_timing(), (Duration::from_secs(5), Duration::from_secs(30)));
         assert_eq!(AlpnRole::Gateway.client_timing(), (Duration::from_secs(15), Duration::from_secs(120)));
         assert_eq!(AlpnRole::Ping.client_timing(), (Duration::from_secs(2), Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn transport_limits_and_datagrams_follow_the_role() {
+        let debug = |transport: &TransportConfig| format!("{transport:?}");
+        let server = debug(&server_transport_config(CongestionControl::Cubic));
+        assert!(server.contains("datagram_receive_buffer_size: None"), "{server}");
+        for role in AlpnRole::ALL {
+            let client = debug(&client_transport_config(role, None, CongestionControl::Cubic));
+            assert!(client.contains("datagram_receive_buffer_size: None"), "{role:?}: {client}");
+        }
+        let node = debug(&client_transport_config(AlpnRole::Node, None, CongestionControl::Cubic));
+        assert!(node.contains("max_concurrent_bidi_streams: 0"), "{node}");
+        assert!(node.contains("max_concurrent_uni_streams: 16"), "{node}");
+        assert!(node.contains(&format!("stream_receive_window: {}", 2 * MIB)), "{node}");
+        assert!(node.contains(&format!("receive_window: {}", 8 * MIB)), "{node}");
+        assert!(node.contains(&format!("send_window: {}", 8 * MIB)), "{node}");
+        let gs = debug(&client_transport_config(AlpnRole::Gs, None, CongestionControl::Cubic));
+        assert!(!gs.contains("max_concurrent_bidi_streams: 0"), "{gs}");
+    }
+
+    #[test]
+    fn node_endpoint_config_defaults() {
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let allowlist = NodeCertAllowlist::new();
+        let config = ServerEndpointConfig::node("127.0.0.1:0".parse().unwrap(), identity.clone(), allowlist.clone());
+        assert_eq!(config.alpns, vec![ALPN_NODE.to_vec()]);
+        config.validate().unwrap();
+        assert_eq!(config.max_concurrent_handshakes, 8);
+        assert_eq!((config.max_unwelcomed_per_fingerprint, config.max_unwelcomed_total), (1, 8));
+        allowlist.insert([5; 32]);
+        assert!(config.node_allowlist.as_ref().unwrap().contains(&[5; 32]), "the config shares the live allowlist");
+        let plain = ServerEndpointConfig::new("127.0.0.1:0".parse().unwrap(), identity, vec![ALPN_GS.to_vec()]);
+        assert!(plain.node_allowlist.is_none());
+    }
+
+    #[test]
+    fn node_alpn_requires_a_node_only_allowlisted_endpoint() {
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let with = |alpns: &[&[u8]], allowlist: bool| {
+            let mut config =
+                ServerEndpointConfig::new(bind, identity.clone(), alpns.iter().map(|a| a.to_vec()).collect());
+            config.node_allowlist = allowlist.then(NodeCertAllowlist::new);
+            config.validate()
+        };
+        assert!(with(&[ALPN_NODE], true).is_ok());
+        assert!(with(&[ALPN_GS, ALPN_PING], false).is_ok());
+        for alpns in [&[ALPN_NODE][..], &[ALPN_NODE, ALPN_PING], &[ALPN_GS, ALPN_NODE]] {
+            assert_eq!(with(alpns, false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        for alpns in [&[ALPN_NODE, ALPN_PING][..], &[ALPN_NODE, ALPN_GS], &[ALPN_NODE, ALPN_GATEWAY], &[ALPN_GS], &[]] {
+            assert_eq!(with(alpns, true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }
