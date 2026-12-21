@@ -30,6 +30,8 @@ pub(crate) const TAG_DOMAIN: &[u8] = b"d2-tickets/tag/v1\0";
 pub const FLAG_HARDCORE: u8 = 0x01;
 pub const FLAG_ASSERTION: u8 = 0x02;
 pub const FLAG_LADDER: u8 = 0x04;
+/// The issuer verified the account may use the server's developer menu; unset on every other ticket.
+pub const FLAG_DEV_MENU: u8 = 0x08;
 pub const TICKET_TTL_MS: u32 = 30_000;
 pub const DEFAULT_CLOCK_SKEW_MS: u64 = 5_000;
 pub const MAX_REPLAY_ENTRIES: usize = 4096;

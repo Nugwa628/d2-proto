@@ -6,6 +6,7 @@ fn body() -> TicketBody {
     TicketBody {
         hardcore: true,
         ladder: false,
+        dev_menu: false,
         edition: 3,
         issued_ms: NOW,
         ttl_ms: TICKET_TTL_MS,
@@ -329,7 +330,7 @@ fn strict_decode_rejects_malformed() {
     let mut x = t.clone();
     x[0] = 2;
     assert_eq!(DecodedTicket::decode(&x), Err(TicketError::BadVersion));
-    for bit in [0x02u8, 0x08, 0x10, 0x20, 0x40, 0x80] {
+    for bit in [0x02u8, 0x10, 0x20, 0x40, 0x80] {
         let mut x = t.clone();
         x[2] |= bit;
         assert_eq!(
@@ -351,16 +352,53 @@ fn strict_decode_rejects_malformed() {
 
 #[test]
 fn flags_round_trip_and_assertion_bit_is_never_emitted() {
-    for (hc, ld) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (hc, ld, dm) in [false, true].into_iter().flat_map(|hc| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |ld| [(hc, ld, false), (hc, ld, true)])
+    }) {
         let mut b = body();
         b.hardcore = hc;
         b.ladder = ld;
+        b.dev_menu = dm;
         let t = signer().sign(&b).unwrap();
         let f = t.as_bytes()[2];
         assert_eq!(f & FLAG_ASSERTION, 0);
+        assert_eq!(f & FLAG_DEV_MENU != 0, dm);
         let d = DecodedTicket::decode(t.as_bytes()).unwrap();
-        assert_eq!((d.body.hardcore, d.body.ladder), (hc, ld));
+        assert_eq!(
+            (d.body.hardcore, d.body.ladder, d.body.dev_menu),
+            (hc, ld, dm)
+        );
     }
+}
+
+#[test]
+fn dev_menu_flag_round_trips_and_is_signed() {
+    let s = signer();
+    let k = keys_for(&s);
+    let c = ctx();
+
+    let mut b = body();
+    b.dev_menu = true;
+    let t = s.sign(&b).unwrap().to_vec();
+    assert_eq!(t.len(), TICKET_LEN);
+    assert_eq!(t[2], FLAG_HARDCORE | FLAG_DEV_MENU);
+    assert!(DecodedTicket::decode(&t).unwrap().body.dev_menu);
+    assert!(verify(&t, &k, &c).unwrap().body().dev_menu);
+
+    let plain = s.sign(&body()).unwrap().to_vec();
+    assert_eq!(plain[2] & FLAG_DEV_MENU, 0);
+    assert!(!DecodedTicket::decode(&plain).unwrap().body.dev_menu);
+    assert!(!verify(&plain, &k, &c).unwrap().body().dev_menu);
+
+    let mut forged = plain.clone();
+    forged[2] ^= FLAG_DEV_MENU;
+    assert!(DecodedTicket::decode(&forged).unwrap().body.dev_menu);
+    assert_eq!(
+        verify(&forged, &k, &c).unwrap_err(),
+        TicketError::BadSignature
+    );
 }
 
 #[test]

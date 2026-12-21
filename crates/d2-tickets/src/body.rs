@@ -2,8 +2,8 @@ use subtle::ConstantTimeEq;
 
 use crate::crypto::{identity_ref_from_user_hash, nonce_hash, ticket_tag};
 use crate::{
-    FLAG_HARDCORE, FLAG_LADDER, TICKET_BODY_LEN, TICKET_LEN, TICKET_SIG_LEN, TICKET_TTL_MS,
-    TICKET_VERSION, TicketError,
+    FLAG_DEV_MENU, FLAG_HARDCORE, FLAG_LADDER, TICKET_BODY_LEN, TICKET_LEN, TICKET_SIG_LEN,
+    TICKET_TTL_MS, TICKET_VERSION, TicketError,
 };
 
 const MAX_NAME_LEN: usize = 15;
@@ -76,6 +76,8 @@ pub fn decode_character_name(raw: &[u8; 16]) -> Result<&str, TicketError> {
 pub struct TicketBody {
     pub hardcore: bool,
     pub ladder: bool,
+    /// The issuer verified the account may use the server's developer menu; signed with the rest of the body.
+    pub dev_menu: bool,
     pub edition: u8,
     pub issued_ms: u64,
     pub ttl_ms: u32,
@@ -99,6 +101,7 @@ impl std::fmt::Debug for TicketBody {
         f.debug_struct("TicketBody")
             .field("hardcore", &self.hardcore)
             .field("ladder", &self.ladder)
+            .field("dev_menu", &self.dev_menu)
             .field("edition", &self.edition)
             .field("issued_ms", &self.issued_ms)
             .field("ttl_ms", &self.ttl_ms)
@@ -142,6 +145,7 @@ impl TicketBody {
     pub fn flags(&self) -> u8 {
         (if self.hardcore { FLAG_HARDCORE } else { 0 })
             | (if self.ladder { FLAG_LADDER } else { 0 })
+            | (if self.dev_menu { FLAG_DEV_MENU } else { 0 })
     }
 
     /// `issued_ms + ttl_ms`, saturating.
@@ -293,12 +297,13 @@ impl DecodedTicket {
         }
         let key_id = c.u8();
         let flags = c.u8();
-        if flags & !(FLAG_HARDCORE | FLAG_LADDER) != 0 {
+        if flags & !(FLAG_HARDCORE | FLAG_LADDER | FLAG_DEV_MENU) != 0 {
             return Err(TicketError::BadFlags);
         }
         let body = TicketBody {
             hardcore: flags & FLAG_HARDCORE != 0,
             ladder: flags & FLAG_LADDER != 0,
+            dev_menu: flags & FLAG_DEV_MENU != 0,
             edition: c.u8(),
             issued_ms: u64::from_le_bytes(c.take()),
             ttl_ms: u32::from_le_bytes(c.take()),
