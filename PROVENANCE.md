@@ -29,7 +29,7 @@ and algorithms need an MIT-compatible source.
 | [BNETDocs](https://bnetdocs.org) | no explicit content licence; its legal page calls the content "owned by the general public" | public protocol documentation | message layouts, CheckRevision (document 47), NLS/SRP (document 24), status codes | ok (facts) |
 | [BNETDocs/bncsutil](https://github.com/BNETDocs/bncsutil) (whole library) | LGPL-2.1-or-later | client library | test oracle only: `crates/d2-bnet/tests/support/auth_vectors` builds it in a separate container and records its outputs as vectors; nothing of it is linked or copied | ok (black box) |
 | [pvpgn/pvpgn-server](https://github.com/pvpgn/pvpgn-server) | GPL-2.0-or-later | open-source server | test harness only: `crates/d2-bnet/tests/support/pvpgn` patches and builds a separate server container; `d2-bnet` describes how PvPGN behaves on the wire (interoperability), with no PvPGN code, struct or function names | ok (black box, facts) |
-| D2Gamma (commit `46764a4`, Copyright (c) 2026 Nugwa, MIT License — MIT provenance grant recorded by the author for upstream inclusion) | MIT (`Copyright (c) 2026 Nugwa`) | multiplayer server project | rate-limit code: `crates/d2-limits/*` ported to `crates/d2-transport/src/limits.rs`; QUIC transport design (identity, ping, config patterns) from `crates/d2-quic/*` into `crates/d2-transport/src/quic/*` | ok |
+| D2Gamma (commit `46764a4`, Copyright (c) 2026 Nugwa, MIT License — MIT provenance grant recorded by the author for upstream inclusion) | MIT (`Copyright (c) 2026 Nugwa`) | multiplayer server project | rate-limit code: `crates/d2-limits/*` ported to `crates/d2-transport/src/limits.rs`; QUIC transport design (identity, ping, config patterns) from `crates/d2-quic/*` into `crates/d2-transport/src/quic/*`; ticket design: replay cache and key-file handling from `crates/d2-tickets/src/{replay,keys}.rs` (commit `4165cf5`) into `crates/d2-tickets/src/{replay,keys}.rs` | ok |
 | zlib `contrib/blast/blast.c` (Mark Adler, version 1.3) | zlib | decompressor | PKWARE DCL explode algorithm (`crates/d2-mpq/src/explode.rs`) | ok |
 | StormLib MPQ format notes (Ladislav Zezula) and the community MPQ format page | documentation (StormLib itself is MIT) | format documentation | `crates/d2-mpq/src/mpq.rs` | ok (facts) |
 | The Phrozen Keep forum threads, the Arreat Summit, Trevin Beattie's save notes, Skywing's Lockdown documentation | public documentation | documentation | facts | ok (facts) |
@@ -58,3 +58,9 @@ is not included; tests read an installed game.
 - `quic/*`: own code on quinn, rustls and ring (MIT or Apache-2.0); the transport design, peer identity, ping and
   config patterns follow D2Gamma `crates/d2-quic` (MIT, `46764a4`).
 - `preface.rs`, `udp.rs`, `lib.rs`: own code; the preface layout is a protocol of this project.
+
+## Tickets (`crates/d2-tickets`)
+
+- `replay.rs`: based on D2Gamma `crates/d2-tickets/src/replay.rs` (MIT, `4165cf5`): the nonce map ordered by expiry with its prune. The admission rule is own: a full cache answers `Busy` and never evicts an unexpired nonce. The MIT notice is at the top of the file.
+- `keys.rs`: the owner-only, never-replaced key file and the id-unique public key set follow D2Gamma `crates/d2-tickets/src/keys.rs` (MIT, `4165cf5`). The Ed25519 signing on `ed25519-dalek` (D2Gamma uses ring), PKCS#8 DER and PEM, the key states and the rotating key ring are own code. The MIT notice is at the top of the file.
+- `body.rs`, `verify.rs`, `crypto.rs`, `error.rs`: own code; the 280-byte ticket layout, its strict decode and the check order are a protocol of this project (D2Gamma's ticket carries strings and differs).
