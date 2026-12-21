@@ -1,0 +1,2406 @@
+//! `d2-node/1` control frames: `u16 type · u32 len (<= 64 KiB) · body`, little-endian, strict decode (spec §3.5, §R4, §R5).
+
+use std::io::{Read, Write};
+
+use d2_realm::{GsEndpoint, decode_gs_endpoint, encode_gs_endpoint};
+use d2_tickets::{KeyState, PublicKeyEntry, encode_node_id};
+
+use crate::wire::{Reader, Writer, invalid, wire_enum};
+use crate::{LINK_PROTOCOL_VERSION, LinkError, LinkResult, MAX_CONTROL_FRAME_LEN, ZERO_GROUP_ID};
+
+const FRAME_HEADER_LEN: usize = 6;
+
+/// The frame type codes; the high bit marks hub-to-node frames.
+pub mod frame_type {
+    pub const HELLO: u16 = 0x0001;
+    pub const HEARTBEAT: u16 = 0x0002;
+    pub const EVENTS: u16 = 0x0003;
+    pub const REPLY: u16 = 0x0004;
+    pub const SEAT_OFFER_ACK: u16 = 0x0005;
+    pub const SEAT_TAKE: u16 = 0x0006;
+    pub const GAME_OPEN: u16 = 0x0008;
+    pub const GAME_CLOSED: u16 = 0x0009;
+    pub const SOJ_ENROLL: u16 = 0x000A;
+    pub const SOJ_POLL: u16 = 0x000B;
+    pub const ENTITLEMENTS: u16 = 0x000C;
+    pub const KEYS_ACK: u16 = 0x000D;
+    pub const GOODBYE: u16 = 0x000E;
+    pub const GAMES_SNAPSHOT: u16 = 0x000F;
+    pub const GAME_ABORT: u16 = 0x0010;
+    pub const SEAT_CLAIM: u16 = 0x0011;
+    pub const SEAT_ABORT: u16 = 0x0012;
+    pub const WELCOME: u16 = 0x0081;
+    pub const REFUSED: u16 = 0x0082;
+    pub const HEARTBEAT_ACK: u16 = 0x0083;
+    pub const REQUEST: u16 = 0x0084;
+    pub const SEAT_OFFER: u16 = 0x0085;
+    pub const SEAT_TAKE_ACK: u16 = 0x0086;
+    pub const SAVE_RECEIPT: u16 = 0x0087;
+    pub const LEASE_REVOKED: u16 = 0x0088;
+    pub const SOJ_ANSWER: u16 = 0x0089;
+    pub const KEYS_UPDATE: u16 = 0x008A;
+    pub const DRAIN: u16 = 0x008B;
+    pub const GOODBYE_ACK: u16 = 0x008C;
+    pub const GAMES_VERDICT: u16 = 0x008F;
+    pub const GAME_OPENED: u16 = 0x0090;
+    pub const SEAT_CLAIM_ACK: u16 = 0x0091;
+    pub const SEAT_ABORT_ACK: u16 = 0x0092;
+}
+
+/// The `Request.kind` the gateway uses to ask a node to create a game; the payload is a [`CreateGameRequest`].
+pub const REQUEST_KIND_CREATE_GAME: u16 = 1;
+
+wire_enum! {
+    /// A node's view of one seat (§R4.5).
+    pub enum LocalSeatState {
+        Offered = 0,
+        Admitting = 1,
+        Attached = 2,
+        PendingFinal = 3,
+        Aborting = 4,
+        Taking = 5,
+    }
+}
+
+wire_enum! {
+    pub enum WelcomeVerdictKind {
+        Kept = 0,
+        Lost = 1,
+        ReleasedByFinal = 2,
+    }
+}
+
+wire_enum! {
+    pub enum HeartbeatVerdictKind {
+        /// Also the `active` answer for a `Taking` seat.
+        Renewed = 0,
+        Revoked = 1,
+        Expired = 2,
+        Unknown = 3,
+        ReleasedByFinal = 4,
+        Admitting = 5,
+    }
+}
+
+impl HeartbeatVerdictKind {
+    /// The verdict a `Taking` seat gets once its take committed.
+    pub const ACTIVE: Self = Self::Renewed;
+}
+
+wire_enum! {
+    pub enum GameVerdictKind {
+        Keep = 0,
+        Abort = 1,
+    }
+}
+
+wire_enum! {
+    pub enum SeatClaimVerdict {
+        Admitting = 0,
+        Lost = 1,
+    }
+}
+
+wire_enum! {
+    pub enum SeatTakeVerdict {
+        Active = 0,
+        Lost = 1,
+        IdentityMismatch = 2,
+    }
+}
+
+wire_enum! {
+    pub enum SaveOutcome {
+        Committed = 0,
+        DuplicateOfCommitted = 1,
+        Stale = 2,
+        Rejected = 3,
+        Busy = 4,
+    }
+}
+
+wire_enum! {
+    pub enum SaveRejectReason {
+        None = 0,
+        Fenced = 1,
+        Membership = 2,
+        Order = 3,
+        Shape = 4,
+        Terminal = 5,
+    }
+}
+
+fn check_node_id(node_id: &str) -> LinkResult<()> {
+    match encode_node_id(node_id) {
+        Ok(_) => Ok(()),
+        Err(_) => invalid("node_id does not match [a-z0-9-]{1,15}"),
+    }
+}
+
+fn check_nonzero(id: &[u8; 16], why: &'static str) -> LinkResult<()> {
+    if *id == [0u8; 16] {
+        invalid(why)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_local_id(local_id: u16) -> LinkResult<()> {
+    if (1..=u16::MAX - 1).contains(&local_id) {
+        Ok(())
+    } else {
+        invalid("local_id outside 1..=65534")
+    }
+}
+
+fn check_final_fields(
+    local: LocalSeatState,
+    attached_mgen: u64,
+    final_group_id: &[u8; 16],
+) -> LinkResult<()> {
+    if local == LocalSeatState::PendingFinal {
+        if attached_mgen == 0 {
+            return invalid("pending_final seat has attached_mgen zero");
+        }
+        if *final_group_id == ZERO_GROUP_ID {
+            return invalid("pending_final seat has a zero final_group_id");
+        }
+    } else if *final_group_id != ZERO_GROUP_ID {
+        return invalid("final_group_id is set on a seat that is not pending_final");
+    }
+    Ok(())
+}
+
+fn put_endpoint(w: &mut Writer, endpoint: &GsEndpoint) -> LinkResult<()> {
+    let Ok(bytes) = encode_gs_endpoint(endpoint) else {
+        return invalid("invalid gs endpoint");
+    };
+    w.u16(u16::try_from(bytes.len()).or_else(|_| invalid("gs endpoint too long"))?);
+    w.raw(&bytes);
+    Ok(())
+}
+
+fn get_endpoint(r: &mut Reader<'_>) -> LinkResult<GsEndpoint> {
+    let len = usize::from(r.u16()?);
+    match decode_gs_endpoint(r.take(len)?) {
+        Ok(endpoint) => Ok(endpoint),
+        Err(_) => invalid("invalid gs endpoint"),
+    }
+}
+
+fn put_keys(w: &mut Writer, keys: &[PublicKeyEntry]) -> LinkResult<()> {
+    w.count16(keys.len())?;
+    for key in keys {
+        w.u8(key.key_id);
+        w.raw(&key.verifying_key);
+        w.u8(key.state.code());
+    }
+    Ok(())
+}
+
+fn get_keys(r: &mut Reader<'_>) -> LinkResult<Vec<PublicKeyEntry>> {
+    let n = usize::from(r.u16()?);
+    r.list(n, |r| {
+        let key_id = r.u8()?;
+        let verifying_key = r.array()?;
+        let Some(state) = KeyState::from_code(r.u8()?) else {
+            return invalid("unknown key state");
+        };
+        Ok(PublicKeyEntry {
+            key_id,
+            verifying_key,
+            state,
+        })
+    })
+}
+
+/// A lease the node still holds when it (re)connects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldLease {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub last_acked_seq: u64,
+    pub local: LocalSeatState,
+    /// Zero means the seat never attached (§R5.5).
+    pub attached_mgen: u64,
+    /// Zero unless `local` is `PendingFinal`.
+    pub final_group_id: [u8; 16],
+}
+
+impl HeldLease {
+    fn check(&self) -> LinkResult<()> {
+        check_final_fields(self.local, self.attached_mgen, &self.final_group_id)
+    }
+
+    fn put(&self, w: &mut Writer) -> LinkResult<()> {
+        self.check()?;
+        w.u64(self.lease_id);
+        w.u64(self.lease_epoch);
+        w.u64(self.last_acked_seq);
+        w.u8(self.local.code());
+        w.u64(self.attached_mgen);
+        w.raw(&self.final_group_id);
+        Ok(())
+    }
+
+    fn get(r: &mut Reader<'_>) -> LinkResult<Self> {
+        let held = Self {
+            lease_id: r.u64()?,
+            lease_epoch: r.u64()?,
+            last_acked_seq: r.u64()?,
+            local: LocalSeatState::from_code(r.u8()?)?,
+            attached_mgen: r.u64()?,
+            final_group_id: r.array()?,
+        };
+        held.check()?;
+        Ok(held)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hello {
+    pub version: u16,
+    pub node_id: String,
+    pub build: String,
+    pub protocol: u32,
+    pub data_hash: [u8; 32],
+    pub manifest: [u8; 32],
+    pub edition_mask: u16,
+    pub boot_id: [u8; 16],
+    pub hello_nonce: [u8; 16],
+    pub attempt_no: u32,
+    /// All zero on a fresh boot.
+    pub incarnation: [u8; 16],
+    pub resume_gen: u64,
+    pub max_seats: u16,
+    pub endpoint: GsEndpoint,
+    pub held: Vec<HeldLease>,
+}
+
+impl Hello {
+    fn put(&self, w: &mut Writer) -> LinkResult<()> {
+        if self.version != LINK_PROTOCOL_VERSION {
+            return invalid("unsupported hello version");
+        }
+        check_node_id(&self.node_id)?;
+        check_nonzero(&self.boot_id, "boot_id is zero")?;
+        check_nonzero(&self.hello_nonce, "hello_nonce is zero")?;
+        w.u16(self.version);
+        w.str8(&self.node_id)?;
+        w.str8(&self.build)?;
+        w.u32(self.protocol);
+        w.raw(&self.data_hash);
+        w.raw(&self.manifest);
+        w.u16(self.edition_mask);
+        w.raw(&self.boot_id);
+        w.raw(&self.hello_nonce);
+        w.u32(self.attempt_no);
+        w.raw(&self.incarnation);
+        w.u64(self.resume_gen);
+        w.u16(self.max_seats);
+        put_endpoint(w, &self.endpoint)?;
+        w.count16(self.held.len())?;
+        self.held.iter().try_for_each(|held| held.put(w))
+    }
+
+    fn get(r: &mut Reader<'_>) -> LinkResult<Self> {
+        let version = r.u16()?;
+        if version != LINK_PROTOCOL_VERSION {
+            return invalid("unsupported hello version");
+        }
+        let node_id = r.str8()?;
+        check_node_id(&node_id)?;
+        let build = r.str8()?;
+        let protocol = r.u32()?;
+        let data_hash = r.array()?;
+        let manifest = r.array()?;
+        let edition_mask = r.u16()?;
+        let boot_id = r.array()?;
+        let hello_nonce = r.array()?;
+        check_nonzero(&boot_id, "boot_id is zero")?;
+        check_nonzero(&hello_nonce, "hello_nonce is zero")?;
+        let attempt_no = r.u32()?;
+        let incarnation = r.array()?;
+        let resume_gen = r.u64()?;
+        let max_seats = r.u16()?;
+        let endpoint = get_endpoint(r)?;
+        let n = usize::from(r.u16()?);
+        let held = r.list(n, HeldLease::get)?;
+        Ok(Self {
+            version,
+            node_id,
+            build,
+            protocol,
+            data_hash,
+            manifest,
+            edition_mask,
+            boot_id,
+            hello_nonce,
+            attempt_no,
+            incarnation,
+            resume_gen,
+            max_seats,
+            endpoint,
+            held,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WelcomeVerdict {
+    pub lease_id: u64,
+    pub verdict: WelcomeVerdictKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Welcome {
+    pub hello_nonce: [u8; 16],
+    pub attempt_no: u32,
+    pub gen_: u64,
+    pub incarnation: [u8; 16],
+    pub hub_unix_ms: u64,
+    pub heartbeat_ms: u32,
+    pub ttl_ms: u32,
+    pub margin_ms: u32,
+    pub keys: Vec<PublicKeyEntry>,
+    pub verdicts: Vec<WelcomeVerdict>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub hello_nonce: [u8; 16],
+    pub attempt_no: u32,
+    pub code: u32,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotSeat {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub local: LocalSeatState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotGame {
+    pub game_uid: u64,
+    pub local_id: u16,
+    pub mgen: u64,
+    pub name: String,
+    /// All zero for no password.
+    pub password_digest: [u8; 32],
+    pub difficulty: u8,
+    pub game_flags: u32,
+    pub creator_level: u8,
+    pub level_difference: u8,
+    pub max_players: u8,
+    pub seats: Vec<SnapshotSeat>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameVerdict {
+    pub local_id: u16,
+    pub game_uid: u64,
+    pub verdict: GameVerdictKind,
+}
+
+/// A game the node opened for a gateway-reserved `game_uid`; it carries no password digest (§R4.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameOpen {
+    pub game_uid: u64,
+    pub local_id: u16,
+    pub mgen: u64,
+    pub name: String,
+    pub difficulty: u8,
+    pub game_flags: u32,
+    pub creator_level: u8,
+    pub level_difference: u8,
+    pub max_players: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatGame {
+    pub game_uid: u64,
+    pub mgen: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatSeat {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    /// Only `Attached`, `PendingFinal` and `Taking` are listed.
+    pub local: LocalSeatState,
+    pub attached_mgen: u64,
+    pub final_group_id: [u8; 16],
+}
+
+impl HeartbeatSeat {
+    fn check(&self) -> LinkResult<()> {
+        if !matches!(
+            self.local,
+            LocalSeatState::Attached | LocalSeatState::PendingFinal | LocalSeatState::Taking
+        ) {
+            return invalid("heartbeat seat is not attached, pending_final or taking");
+        }
+        check_final_fields(self.local, self.attached_mgen, &self.final_group_id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub hb_seq: u64,
+    pub flags: u32,
+    pub games: Vec<HeartbeatGame>,
+    pub seats: Vec<HeartbeatSeat>,
+    pub endpoint: GsEndpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatVerdict {
+    pub lease_id: u64,
+    pub verdict: HeartbeatVerdictKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeartbeatAck {
+    pub hb_seq: u64,
+    pub hub_unix_ms: u64,
+    pub granted_ttl_ms: u32,
+    pub verdicts: Vec<HeartbeatVerdict>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkEvent {
+    pub kind: u16,
+    pub payload: Vec<u8>,
+}
+
+/// The body of both `Request` and `Reply`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpcBody {
+    pub request_id: u64,
+    pub kind: u16,
+    pub payload: Vec<u8>,
+}
+
+/// The typed payload of a [`REQUEST_KIND_CREATE_GAME`] request; the password itself never crosses the link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateGameRequest {
+    pub game_uid: u64,
+    pub name: String,
+    pub difficulty: u8,
+    pub game_flags: u32,
+    pub creator_level: u8,
+    pub level_difference: u8,
+    pub max_players: u8,
+    pub password_present: bool,
+}
+
+impl CreateGameRequest {
+    pub fn encode_payload(&self) -> LinkResult<Vec<u8>> {
+        let mut w = Writer::new();
+        w.u64(self.game_uid);
+        w.str8(&self.name)?;
+        w.u8(self.difficulty);
+        w.u32(self.game_flags);
+        w.u8(self.creator_level);
+        w.u8(self.level_difference);
+        w.u8(self.max_players);
+        w.bool(self.password_present);
+        Ok(w.into_inner())
+    }
+
+    pub fn decode_payload(bytes: &[u8]) -> LinkResult<Self> {
+        let mut r = Reader::new(bytes);
+        let request = Self {
+            game_uid: r.u64()?,
+            name: r.str8()?,
+            difficulty: r.u8()?,
+            game_flags: r.u32()?,
+            creator_level: r.u8()?,
+            level_difference: r.u8()?,
+            max_players: r.u8()?,
+            password_present: r.bool()?,
+        };
+        r.finish()?;
+        Ok(request)
+    }
+}
+
+/// A seat the hub offers; the character image follows on a `D2SR` stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatOffer {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub game_uid: u64,
+    pub request_id: u16,
+    pub offer_expires_hub_ms: u64,
+    pub account_ref: [u8; 16],
+    pub identity_ref: [u8; 16],
+    pub account: String,
+    pub character: String,
+    pub edition: u8,
+    pub mode_flags: u8,
+    pub requires_stash: bool,
+    pub ticket_nonce_hash: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatSaveRevision {
+    pub lease_id: u64,
+    pub save_seq: u64,
+    pub char_rev: u64,
+    pub stash_rev: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveReceipt {
+    pub group_id: [u8; 16],
+    pub outcome: SaveOutcome,
+    pub reject_reason: SaveRejectReason,
+    pub revisions: Vec<SeatSaveRevision>,
+}
+
+/// Every `d2-node/1` control frame. There is deliberately no `SeatLeft`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlFrame {
+    Hello(Hello),
+    Welcome(Welcome),
+    Refused(Refused),
+    GamesSnapshot {
+        games: Vec<SnapshotGame>,
+    },
+    GamesVerdict {
+        entries: Vec<GameVerdict>,
+    },
+    GameOpen(GameOpen),
+    GameOpened {
+        local_id: u16,
+        game_uid: u64,
+    },
+    GameClosed {
+        game_uid: u64,
+    },
+    GameAbort {
+        game_uid: u64,
+    },
+    Heartbeat(Heartbeat),
+    HeartbeatAck(HeartbeatAck),
+    Events {
+        events: Vec<LinkEvent>,
+    },
+    Request(RpcBody),
+    Reply(RpcBody),
+    SeatOffer(SeatOffer),
+    SeatOfferAck {
+        lease_id: u64,
+        lease_epoch: u64,
+        ok: bool,
+    },
+    SeatClaim {
+        lease_id: u64,
+        lease_epoch: u64,
+        nonce: [u8; 16],
+        attempt_id: [u8; 16],
+    },
+    SeatClaimAck {
+        lease_id: u64,
+        lease_epoch: u64,
+        attempt_id: [u8; 16],
+        verdict: SeatClaimVerdict,
+    },
+    SeatTake {
+        lease_id: u64,
+        lease_epoch: u64,
+        attempt_id: [u8; 16],
+        user_hash: [u8; 32],
+        entitlements: u32,
+        negotiated_manifest: [u8; 32],
+    },
+    SeatTakeAck {
+        lease_id: u64,
+        lease_epoch: u64,
+        attempt_id: [u8; 16],
+        verdict: SeatTakeVerdict,
+    },
+    SeatAbort {
+        lease_id: u64,
+        lease_epoch: u64,
+        attempt_id: [u8; 16],
+        reason: u8,
+    },
+    SeatAbortAck {
+        lease_id: u64,
+        lease_epoch: u64,
+        attempt_id: [u8; 16],
+        ok: bool,
+    },
+    SaveReceipt(SaveReceipt),
+    LeaseRevoked {
+        lease_id: u64,
+        lease_epoch: u64,
+        reason: u8,
+    },
+    SojEnroll {
+        lease_id: u64,
+        lease_epoch: u64,
+        game_uid: u64,
+        count: u32,
+    },
+    SojPoll {
+        game_uid: u64,
+        since_seq: u64,
+    },
+    SojAnswer {
+        game_uid: u64,
+        seq: u64,
+        sold_total: u64,
+        spawned: bool,
+    },
+    Entitlements {
+        lease_id: u64,
+        lease_epoch: u64,
+        bits: u32,
+    },
+    KeysUpdate {
+        keys: Vec<PublicKeyEntry>,
+    },
+    KeysAck {
+        active_key_id: u8,
+    },
+    Drain {
+        reason: u32,
+        message: String,
+    },
+    Goodbye {
+        reason: u8,
+    },
+    GoodbyeAck,
+}
+
+impl ControlFrame {
+    pub fn frame_type(&self) -> u16 {
+        use frame_type as t;
+        match self {
+            Self::Hello(_) => t::HELLO,
+            Self::Welcome(_) => t::WELCOME,
+            Self::Refused(_) => t::REFUSED,
+            Self::GamesSnapshot { .. } => t::GAMES_SNAPSHOT,
+            Self::GamesVerdict { .. } => t::GAMES_VERDICT,
+            Self::GameOpen(_) => t::GAME_OPEN,
+            Self::GameOpened { .. } => t::GAME_OPENED,
+            Self::GameClosed { .. } => t::GAME_CLOSED,
+            Self::GameAbort { .. } => t::GAME_ABORT,
+            Self::Heartbeat(_) => t::HEARTBEAT,
+            Self::HeartbeatAck(_) => t::HEARTBEAT_ACK,
+            Self::Events { .. } => t::EVENTS,
+            Self::Request(_) => t::REQUEST,
+            Self::Reply(_) => t::REPLY,
+            Self::SeatOffer(_) => t::SEAT_OFFER,
+            Self::SeatOfferAck { .. } => t::SEAT_OFFER_ACK,
+            Self::SeatClaim { .. } => t::SEAT_CLAIM,
+            Self::SeatClaimAck { .. } => t::SEAT_CLAIM_ACK,
+            Self::SeatTake { .. } => t::SEAT_TAKE,
+            Self::SeatTakeAck { .. } => t::SEAT_TAKE_ACK,
+            Self::SeatAbort { .. } => t::SEAT_ABORT,
+            Self::SeatAbortAck { .. } => t::SEAT_ABORT_ACK,
+            Self::SaveReceipt(_) => t::SAVE_RECEIPT,
+            Self::LeaseRevoked { .. } => t::LEASE_REVOKED,
+            Self::SojEnroll { .. } => t::SOJ_ENROLL,
+            Self::SojPoll { .. } => t::SOJ_POLL,
+            Self::SojAnswer { .. } => t::SOJ_ANSWER,
+            Self::Entitlements { .. } => t::ENTITLEMENTS,
+            Self::KeysUpdate { .. } => t::KEYS_UPDATE,
+            Self::KeysAck { .. } => t::KEYS_ACK,
+            Self::Drain { .. } => t::DRAIN,
+            Self::Goodbye { .. } => t::GOODBYE,
+            Self::GoodbyeAck => t::GOODBYE_ACK,
+        }
+    }
+
+    fn put_body(&self, w: &mut Writer) -> LinkResult<()> {
+        match self {
+            Self::Hello(hello) => hello.put(w)?,
+            Self::Welcome(m) => {
+                w.raw(&m.hello_nonce);
+                w.u32(m.attempt_no);
+                w.u64(m.gen_);
+                w.raw(&m.incarnation);
+                w.u64(m.hub_unix_ms);
+                w.u32(m.heartbeat_ms);
+                w.u32(m.ttl_ms);
+                w.u32(m.margin_ms);
+                put_keys(w, &m.keys)?;
+                w.count16(m.verdicts.len())?;
+                for v in &m.verdicts {
+                    w.u64(v.lease_id);
+                    w.u8(v.verdict.code());
+                }
+            }
+            Self::Refused(m) => {
+                w.raw(&m.hello_nonce);
+                w.u32(m.attempt_no);
+                w.u32(m.code);
+                w.str8(&m.reason)?;
+            }
+            Self::GamesSnapshot { games } => {
+                w.count16(games.len())?;
+                for g in games {
+                    check_local_id(g.local_id)?;
+                    w.u64(g.game_uid);
+                    w.u16(g.local_id);
+                    w.u64(g.mgen);
+                    w.str8(&g.name)?;
+                    w.raw(&g.password_digest);
+                    w.u8(g.difficulty);
+                    w.u32(g.game_flags);
+                    w.u8(g.creator_level);
+                    w.u8(g.level_difference);
+                    w.u8(g.max_players);
+                    w.count16(g.seats.len())?;
+                    for s in &g.seats {
+                        w.u64(s.lease_id);
+                        w.u64(s.lease_epoch);
+                        w.u8(s.local.code());
+                    }
+                }
+            }
+            Self::GamesVerdict { entries } => {
+                w.count16(entries.len())?;
+                for e in entries {
+                    check_local_id(e.local_id)?;
+                    w.u16(e.local_id);
+                    w.u64(e.game_uid);
+                    w.u8(e.verdict.code());
+                }
+            }
+            Self::GameOpen(g) => {
+                check_local_id(g.local_id)?;
+                w.u64(g.game_uid);
+                w.u16(g.local_id);
+                w.u64(g.mgen);
+                w.str8(&g.name)?;
+                w.u8(g.difficulty);
+                w.u32(g.game_flags);
+                w.u8(g.creator_level);
+                w.u8(g.level_difference);
+                w.u8(g.max_players);
+            }
+            Self::GameOpened { local_id, game_uid } => {
+                check_local_id(*local_id)?;
+                w.u16(*local_id);
+                w.u64(*game_uid);
+            }
+            Self::GameClosed { game_uid } | Self::GameAbort { game_uid } => w.u64(*game_uid),
+            Self::Heartbeat(m) => {
+                w.u64(m.hb_seq);
+                w.u32(m.flags);
+                w.count16(m.games.len())?;
+                for g in &m.games {
+                    w.u64(g.game_uid);
+                    w.u64(g.mgen);
+                }
+                w.count16(m.seats.len())?;
+                for s in &m.seats {
+                    s.check()?;
+                    w.u64(s.lease_id);
+                    w.u64(s.lease_epoch);
+                    w.u8(s.local.code());
+                    w.u64(s.attached_mgen);
+                    w.raw(&s.final_group_id);
+                }
+                put_endpoint(w, &m.endpoint)?;
+            }
+            Self::HeartbeatAck(m) => {
+                w.u64(m.hb_seq);
+                w.u64(m.hub_unix_ms);
+                w.u32(m.granted_ttl_ms);
+                w.count16(m.verdicts.len())?;
+                for v in &m.verdicts {
+                    w.u64(v.lease_id);
+                    w.u8(v.verdict.code());
+                }
+            }
+            Self::Events { events } => {
+                w.count16(events.len())?;
+                for e in events {
+                    w.u16(e.kind);
+                    w.bytes32(&e.payload, MAX_CONTROL_FRAME_LEN)?;
+                }
+            }
+            Self::Request(m) | Self::Reply(m) => {
+                w.u64(m.request_id);
+                w.u16(m.kind);
+                w.bytes32(&m.payload, MAX_CONTROL_FRAME_LEN)?;
+            }
+            Self::SeatOffer(m) => {
+                w.u64(m.lease_id);
+                w.u64(m.lease_epoch);
+                w.u64(m.game_uid);
+                w.u16(m.request_id);
+                w.u64(m.offer_expires_hub_ms);
+                w.raw(&m.account_ref);
+                w.raw(&m.identity_ref);
+                w.str8(&m.account)?;
+                w.str8(&m.character)?;
+                w.u8(m.edition);
+                w.u8(m.mode_flags);
+                w.bool(m.requires_stash);
+                w.raw(&m.ticket_nonce_hash);
+            }
+            Self::SeatOfferAck {
+                lease_id,
+                lease_epoch,
+                ok,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.bool(*ok);
+            }
+            Self::SeatClaim {
+                lease_id,
+                lease_epoch,
+                nonce,
+                attempt_id,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.raw(nonce);
+                w.raw(attempt_id);
+            }
+            Self::SeatClaimAck {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                verdict,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.raw(attempt_id);
+                w.u8(verdict.code());
+            }
+            Self::SeatTake {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                user_hash,
+                entitlements,
+                negotiated_manifest,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.raw(attempt_id);
+                w.raw(user_hash);
+                w.u32(*entitlements);
+                w.raw(negotiated_manifest);
+            }
+            Self::SeatTakeAck {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                verdict,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.raw(attempt_id);
+                w.u8(verdict.code());
+            }
+            Self::SeatAbort {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                reason,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.raw(attempt_id);
+                w.u8(*reason);
+            }
+            Self::SeatAbortAck {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                ok,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.raw(attempt_id);
+                w.bool(*ok);
+            }
+            Self::SaveReceipt(m) => {
+                w.raw(&m.group_id);
+                w.u8(m.outcome.code());
+                w.u8(m.reject_reason.code());
+                w.count16(m.revisions.len())?;
+                for rev in &m.revisions {
+                    w.u64(rev.lease_id);
+                    w.u64(rev.save_seq);
+                    w.u64(rev.char_rev);
+                    match rev.stash_rev {
+                        Some(stash_rev) => {
+                            w.u8(1);
+                            w.u64(stash_rev);
+                        }
+                        None => w.u8(0),
+                    }
+                }
+            }
+            Self::LeaseRevoked {
+                lease_id,
+                lease_epoch,
+                reason,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.u8(*reason);
+            }
+            Self::SojEnroll {
+                lease_id,
+                lease_epoch,
+                game_uid,
+                count,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.u64(*game_uid);
+                w.u32(*count);
+            }
+            Self::SojPoll {
+                game_uid,
+                since_seq,
+            } => {
+                w.u64(*game_uid);
+                w.u64(*since_seq);
+            }
+            Self::SojAnswer {
+                game_uid,
+                seq,
+                sold_total,
+                spawned,
+            } => {
+                w.u64(*game_uid);
+                w.u64(*seq);
+                w.u64(*sold_total);
+                w.bool(*spawned);
+            }
+            Self::Entitlements {
+                lease_id,
+                lease_epoch,
+                bits,
+            } => {
+                w.u64(*lease_id);
+                w.u64(*lease_epoch);
+                w.u32(*bits);
+            }
+            Self::KeysUpdate { keys } => put_keys(w, keys)?,
+            Self::KeysAck { active_key_id } => w.u8(*active_key_id),
+            Self::Drain { reason, message } => {
+                w.u32(*reason);
+                w.str8(message)?;
+            }
+            Self::Goodbye { reason } => w.u8(*reason),
+            Self::GoodbyeAck => {}
+        }
+        Ok(())
+    }
+
+    fn get_body(ty: u16, r: &mut Reader<'_>) -> LinkResult<Self> {
+        use frame_type as t;
+        Ok(match ty {
+            t::HELLO => Self::Hello(Hello::get(r)?),
+            t::WELCOME => {
+                let hello_nonce = r.array()?;
+                let attempt_no = r.u32()?;
+                let gen_ = r.u64()?;
+                let incarnation = r.array()?;
+                let hub_unix_ms = r.u64()?;
+                let heartbeat_ms = r.u32()?;
+                let ttl_ms = r.u32()?;
+                let margin_ms = r.u32()?;
+                let keys = get_keys(r)?;
+                let n = usize::from(r.u16()?);
+                let verdicts = r.list(n, |r| {
+                    Ok(WelcomeVerdict {
+                        lease_id: r.u64()?,
+                        verdict: WelcomeVerdictKind::from_code(r.u8()?)?,
+                    })
+                })?;
+                Self::Welcome(Welcome {
+                    hello_nonce,
+                    attempt_no,
+                    gen_,
+                    incarnation,
+                    hub_unix_ms,
+                    heartbeat_ms,
+                    ttl_ms,
+                    margin_ms,
+                    keys,
+                    verdicts,
+                })
+            }
+            t::REFUSED => Self::Refused(Refused {
+                hello_nonce: r.array()?,
+                attempt_no: r.u32()?,
+                code: r.u32()?,
+                reason: r.str8()?,
+            }),
+            t::GAMES_SNAPSHOT => {
+                let n = usize::from(r.u16()?);
+                let games = r.list(n, |r| {
+                    let game_uid = r.u64()?;
+                    let local_id = r.u16()?;
+                    check_local_id(local_id)?;
+                    let mgen = r.u64()?;
+                    let name = r.str8()?;
+                    let password_digest = r.array()?;
+                    let difficulty = r.u8()?;
+                    let game_flags = r.u32()?;
+                    let creator_level = r.u8()?;
+                    let level_difference = r.u8()?;
+                    let max_players = r.u8()?;
+                    let seat_count = usize::from(r.u16()?);
+                    let seats = r.list(seat_count, |r| {
+                        Ok(SnapshotSeat {
+                            lease_id: r.u64()?,
+                            lease_epoch: r.u64()?,
+                            local: LocalSeatState::from_code(r.u8()?)?,
+                        })
+                    })?;
+                    Ok(SnapshotGame {
+                        game_uid,
+                        local_id,
+                        mgen,
+                        name,
+                        password_digest,
+                        difficulty,
+                        game_flags,
+                        creator_level,
+                        level_difference,
+                        max_players,
+                        seats,
+                    })
+                })?;
+                Self::GamesSnapshot { games }
+            }
+            t::GAMES_VERDICT => {
+                let n = usize::from(r.u16()?);
+                let entries = r.list(n, |r| {
+                    let local_id = r.u16()?;
+                    check_local_id(local_id)?;
+                    Ok(GameVerdict {
+                        local_id,
+                        game_uid: r.u64()?,
+                        verdict: GameVerdictKind::from_code(r.u8()?)?,
+                    })
+                })?;
+                Self::GamesVerdict { entries }
+            }
+            t::GAME_OPEN => {
+                let game_uid = r.u64()?;
+                let local_id = r.u16()?;
+                check_local_id(local_id)?;
+                Self::GameOpen(GameOpen {
+                    game_uid,
+                    local_id,
+                    mgen: r.u64()?,
+                    name: r.str8()?,
+                    difficulty: r.u8()?,
+                    game_flags: r.u32()?,
+                    creator_level: r.u8()?,
+                    level_difference: r.u8()?,
+                    max_players: r.u8()?,
+                })
+            }
+            t::GAME_OPENED => {
+                let local_id = r.u16()?;
+                check_local_id(local_id)?;
+                Self::GameOpened {
+                    local_id,
+                    game_uid: r.u64()?,
+                }
+            }
+            t::GAME_CLOSED => Self::GameClosed { game_uid: r.u64()? },
+            t::GAME_ABORT => Self::GameAbort { game_uid: r.u64()? },
+            t::HEARTBEAT => {
+                let hb_seq = r.u64()?;
+                let flags = r.u32()?;
+                let game_count = usize::from(r.u16()?);
+                let games = r.list(game_count, |r| {
+                    Ok(HeartbeatGame {
+                        game_uid: r.u64()?,
+                        mgen: r.u64()?,
+                    })
+                })?;
+                let seat_count = usize::from(r.u16()?);
+                let seats = r.list(seat_count, |r| {
+                    let seat = HeartbeatSeat {
+                        lease_id: r.u64()?,
+                        lease_epoch: r.u64()?,
+                        local: LocalSeatState::from_code(r.u8()?)?,
+                        attached_mgen: r.u64()?,
+                        final_group_id: r.array()?,
+                    };
+                    seat.check()?;
+                    Ok(seat)
+                })?;
+                Self::Heartbeat(Heartbeat {
+                    hb_seq,
+                    flags,
+                    games,
+                    seats,
+                    endpoint: get_endpoint(r)?,
+                })
+            }
+            t::HEARTBEAT_ACK => {
+                let hb_seq = r.u64()?;
+                let hub_unix_ms = r.u64()?;
+                let granted_ttl_ms = r.u32()?;
+                let n = usize::from(r.u16()?);
+                let verdicts = r.list(n, |r| {
+                    Ok(HeartbeatVerdict {
+                        lease_id: r.u64()?,
+                        verdict: HeartbeatVerdictKind::from_code(r.u8()?)?,
+                    })
+                })?;
+                Self::HeartbeatAck(HeartbeatAck {
+                    hb_seq,
+                    hub_unix_ms,
+                    granted_ttl_ms,
+                    verdicts,
+                })
+            }
+            t::EVENTS => {
+                let n = usize::from(r.u16()?);
+                let events = r.list(n, |r| {
+                    Ok(LinkEvent {
+                        kind: r.u16()?,
+                        payload: r.bytes32(MAX_CONTROL_FRAME_LEN)?.to_vec(),
+                    })
+                })?;
+                Self::Events { events }
+            }
+            t::REQUEST | t::REPLY => {
+                let body = RpcBody {
+                    request_id: r.u64()?,
+                    kind: r.u16()?,
+                    payload: r.bytes32(MAX_CONTROL_FRAME_LEN)?.to_vec(),
+                };
+                if ty == t::REQUEST {
+                    Self::Request(body)
+                } else {
+                    Self::Reply(body)
+                }
+            }
+            t::SEAT_OFFER => Self::SeatOffer(SeatOffer {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                game_uid: r.u64()?,
+                request_id: r.u16()?,
+                offer_expires_hub_ms: r.u64()?,
+                account_ref: r.array()?,
+                identity_ref: r.array()?,
+                account: r.str8()?,
+                character: r.str8()?,
+                edition: r.u8()?,
+                mode_flags: r.u8()?,
+                requires_stash: r.bool()?,
+                ticket_nonce_hash: r.array()?,
+            }),
+            t::SEAT_OFFER_ACK => Self::SeatOfferAck {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                ok: r.bool()?,
+            },
+            t::SEAT_CLAIM => Self::SeatClaim {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                nonce: r.array()?,
+                attempt_id: r.array()?,
+            },
+            t::SEAT_CLAIM_ACK => Self::SeatClaimAck {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                attempt_id: r.array()?,
+                verdict: SeatClaimVerdict::from_code(r.u8()?)?,
+            },
+            t::SEAT_TAKE => Self::SeatTake {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                attempt_id: r.array()?,
+                user_hash: r.array()?,
+                entitlements: r.u32()?,
+                negotiated_manifest: r.array()?,
+            },
+            t::SEAT_TAKE_ACK => Self::SeatTakeAck {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                attempt_id: r.array()?,
+                verdict: SeatTakeVerdict::from_code(r.u8()?)?,
+            },
+            t::SEAT_ABORT => Self::SeatAbort {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                attempt_id: r.array()?,
+                reason: r.u8()?,
+            },
+            t::SEAT_ABORT_ACK => Self::SeatAbortAck {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                attempt_id: r.array()?,
+                ok: r.bool()?,
+            },
+            t::SAVE_RECEIPT => {
+                let group_id = r.array()?;
+                let outcome = SaveOutcome::from_code(r.u8()?)?;
+                let reject_reason = SaveRejectReason::from_code(r.u8()?)?;
+                let n = usize::from(r.u16()?);
+                let revisions = r.list(n, |r| {
+                    let lease_id = r.u64()?;
+                    let save_seq = r.u64()?;
+                    let char_rev = r.u64()?;
+                    let stash_rev = if r.bool()? { Some(r.u64()?) } else { None };
+                    Ok(SeatSaveRevision {
+                        lease_id,
+                        save_seq,
+                        char_rev,
+                        stash_rev,
+                    })
+                })?;
+                Self::SaveReceipt(SaveReceipt {
+                    group_id,
+                    outcome,
+                    reject_reason,
+                    revisions,
+                })
+            }
+            t::LEASE_REVOKED => Self::LeaseRevoked {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                reason: r.u8()?,
+            },
+            t::SOJ_ENROLL => Self::SojEnroll {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                game_uid: r.u64()?,
+                count: r.u32()?,
+            },
+            t::SOJ_POLL => Self::SojPoll {
+                game_uid: r.u64()?,
+                since_seq: r.u64()?,
+            },
+            t::SOJ_ANSWER => Self::SojAnswer {
+                game_uid: r.u64()?,
+                seq: r.u64()?,
+                sold_total: r.u64()?,
+                spawned: r.bool()?,
+            },
+            t::ENTITLEMENTS => Self::Entitlements {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                bits: r.u32()?,
+            },
+            t::KEYS_UPDATE => Self::KeysUpdate { keys: get_keys(r)? },
+            t::KEYS_ACK => Self::KeysAck {
+                active_key_id: r.u8()?,
+            },
+            t::DRAIN => Self::Drain {
+                reason: r.u32()?,
+                message: r.str8()?,
+            },
+            t::GOODBYE => Self::Goodbye { reason: r.u8()? },
+            t::GOODBYE_ACK => Self::GoodbyeAck,
+            _ => return invalid("unknown frame type"),
+        })
+    }
+
+    fn decode_body(ty: u16, body: &[u8]) -> LinkResult<Self> {
+        let mut r = Reader::new(body);
+        let frame = Self::get_body(ty, &mut r)?;
+        r.finish()?;
+        Ok(frame)
+    }
+
+    /// The whole frame: header and body.
+    pub fn encode(&self) -> LinkResult<Vec<u8>> {
+        let mut body = Writer::new();
+        self.put_body(&mut body)?;
+        if body.len() > MAX_CONTROL_FRAME_LEN {
+            return invalid("control frame body exceeds 64 KiB");
+        }
+        let len =
+            u32::try_from(body.len()).or_else(|_| invalid("control frame body exceeds 64 KiB"))?;
+        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
+        out.extend_from_slice(&self.frame_type().to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&body.into_inner());
+        Ok(out)
+    }
+
+    /// Decodes exactly one frame; truncated input and trailing bytes are both violations.
+    pub fn decode(bytes: &[u8]) -> LinkResult<Self> {
+        if bytes.len() < FRAME_HEADER_LEN {
+            return invalid("truncated frame header");
+        }
+        let frame_type = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let len = usize::try_from(u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]))
+            .or_else(|_| invalid("control frame body exceeds 64 KiB"))?;
+        if len > MAX_CONTROL_FRAME_LEN {
+            return invalid("control frame body exceeds 64 KiB");
+        }
+        let body = &bytes[FRAME_HEADER_LEN..];
+        if body.len() < len {
+            return invalid("truncated frame body");
+        }
+        if body.len() > len {
+            return invalid("trailing bytes after frame");
+        }
+        Self::decode_body(frame_type, body)
+    }
+}
+
+/// Writes one frame. The caller flushes.
+pub fn write_control_frame<W: Write>(writer: &mut W, frame: &ControlFrame) -> LinkResult<()> {
+    writer.write_all(&frame.encode()?)?;
+    Ok(())
+}
+
+/// Reads one frame. End of stream before a header is an `Io` error (the peer closed); a cut-off frame is a violation.
+pub fn read_control_frame<R: Read>(reader: &mut R) -> LinkResult<ControlFrame> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    reader.read_exact(&mut header)?;
+    let frame_type = u16::from_le_bytes([header[0], header[1]]);
+    let len = usize::try_from(u32::from_le_bytes([
+        header[2], header[3], header[4], header[5],
+    ]))
+    .or_else(|_| invalid("control frame body exceeds 64 KiB"))?;
+    if len > MAX_CONTROL_FRAME_LEN {
+        return invalid("control frame body exceeds 64 KiB");
+    }
+    let mut body = vec![0u8; len];
+    if let Err(err) = reader.read_exact(&mut body) {
+        return Err(match err.kind() {
+            std::io::ErrorKind::UnexpectedEof => LinkError::Protocol("truncated frame body"),
+            _ => LinkError::Io(err),
+        });
+    }
+    ControlFrame::decode_body(frame_type, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint() -> GsEndpoint {
+        GsEndpoint {
+            player_hosted: false,
+            candidates: vec![
+                "203.0.113.7:4000".parse().unwrap(),
+                "[2001:db8::7]:4000".parse().unwrap(),
+            ],
+            node_cert_sha256: [0x77; 32],
+        }
+    }
+
+    const ALL_LOCAL: [LocalSeatState; 6] = [
+        LocalSeatState::Offered,
+        LocalSeatState::Admitting,
+        LocalSeatState::Attached,
+        LocalSeatState::PendingFinal,
+        LocalSeatState::Aborting,
+        LocalSeatState::Taking,
+    ];
+
+    fn held(local: LocalSeatState, n: u64) -> HeldLease {
+        let pending = local == LocalSeatState::PendingFinal;
+        HeldLease {
+            lease_id: 100 + n,
+            lease_epoch: 7,
+            last_acked_seq: 3,
+            local,
+            attached_mgen: if matches!(local, LocalSeatState::Offered | LocalSeatState::Admitting) {
+                0
+            } else {
+                4
+            },
+            final_group_id: if pending { [0xF1; 16] } else { [0; 16] },
+        }
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            version: 1,
+            node_id: "node-a1".into(),
+            build: "0.1.0-test".into(),
+            protocol: 9,
+            data_hash: [1; 32],
+            manifest: [2; 32],
+            edition_mask: 0b101,
+            boot_id: [3; 16],
+            hello_nonce: [4; 16],
+            attempt_no: 12,
+            incarnation: [5; 16],
+            resume_gen: 77,
+            max_seats: 16,
+            endpoint: endpoint(),
+            held: ALL_LOCAL
+                .iter()
+                .zip(0..)
+                .map(|(l, n)| held(*l, n))
+                .collect(),
+        }
+    }
+
+    fn game_open() -> GameOpen {
+        GameOpen {
+            game_uid: 900,
+            local_id: 5,
+            mgen: 2,
+            name: "game one".into(),
+            difficulty: 2,
+            game_flags: 0x1234,
+            creator_level: 40,
+            level_difference: 5,
+            max_players: 8,
+        }
+    }
+
+    fn samples() -> Vec<ControlFrame> {
+        let keys = vec![
+            PublicKeyEntry {
+                key_id: 1,
+                verifying_key: [9; 32],
+                state: KeyState::Active,
+            },
+            PublicKeyEntry {
+                key_id: 2,
+                verifying_key: [8; 32],
+                state: KeyState::Next,
+            },
+            PublicKeyEntry {
+                key_id: 3,
+                verifying_key: [7; 32],
+                state: KeyState::Compromised,
+            },
+        ];
+        vec![
+            ControlFrame::Hello(hello()),
+            ControlFrame::Hello(Hello {
+                held: vec![],
+                incarnation: [0; 16],
+                resume_gen: 0,
+                ..hello()
+            }),
+            ControlFrame::Welcome(Welcome {
+                hello_nonce: [4; 16],
+                attempt_no: 12,
+                gen_: 78,
+                incarnation: [5; 16],
+                hub_unix_ms: 1_700_000_000_000,
+                heartbeat_ms: 2_000,
+                ttl_ms: 30_000,
+                margin_ms: 5_000,
+                keys: keys.clone(),
+                verdicts: vec![
+                    WelcomeVerdict {
+                        lease_id: 1,
+                        verdict: WelcomeVerdictKind::Kept,
+                    },
+                    WelcomeVerdict {
+                        lease_id: 2,
+                        verdict: WelcomeVerdictKind::Lost,
+                    },
+                    WelcomeVerdict {
+                        lease_id: 3,
+                        verdict: WelcomeVerdictKind::ReleasedByFinal,
+                    },
+                ],
+            }),
+            ControlFrame::Refused(Refused {
+                hello_nonce: [4; 16],
+                attempt_no: 12,
+                code: 0x4C53_5550,
+                reason: "superseded".into(),
+            }),
+            ControlFrame::GamesSnapshot {
+                games: vec![
+                    SnapshotGame {
+                        game_uid: 900,
+                        local_id: 5,
+                        mgen: 2,
+                        name: "passworded".into(),
+                        password_digest: crate::game_password_digest(900, "secret"),
+                        difficulty: 1,
+                        game_flags: 3,
+                        creator_level: 30,
+                        level_difference: 2,
+                        max_players: 4,
+                        seats: ALL_LOCAL
+                            .iter()
+                            .zip(0..)
+                            .map(|(l, n)| SnapshotSeat {
+                                lease_id: n,
+                                lease_epoch: 1,
+                                local: *l,
+                            })
+                            .collect(),
+                    },
+                    SnapshotGame {
+                        game_uid: 901,
+                        local_id: 65_534,
+                        mgen: 0,
+                        name: String::new(),
+                        password_digest: [0; 32],
+                        difficulty: 0,
+                        game_flags: 0,
+                        creator_level: 1,
+                        level_difference: 0,
+                        max_players: 8,
+                        seats: vec![],
+                    },
+                ],
+            },
+            ControlFrame::GamesVerdict {
+                entries: vec![
+                    GameVerdict {
+                        local_id: 5,
+                        game_uid: 900,
+                        verdict: GameVerdictKind::Keep,
+                    },
+                    GameVerdict {
+                        local_id: 6,
+                        game_uid: 901,
+                        verdict: GameVerdictKind::Abort,
+                    },
+                ],
+            },
+            ControlFrame::GameOpen(game_open()),
+            ControlFrame::GameOpened {
+                local_id: 5,
+                game_uid: 900,
+            },
+            ControlFrame::GameClosed { game_uid: 900 },
+            ControlFrame::GameAbort { game_uid: 900 },
+            ControlFrame::Heartbeat(Heartbeat {
+                hb_seq: 55,
+                flags: 1,
+                games: vec![HeartbeatGame {
+                    game_uid: 900,
+                    mgen: 2,
+                }],
+                seats: vec![
+                    HeartbeatSeat {
+                        lease_id: 1,
+                        lease_epoch: 7,
+                        local: LocalSeatState::Attached,
+                        attached_mgen: 2,
+                        final_group_id: [0; 16],
+                    },
+                    HeartbeatSeat {
+                        lease_id: 2,
+                        lease_epoch: 7,
+                        local: LocalSeatState::PendingFinal,
+                        attached_mgen: 2,
+                        final_group_id: [0xA; 16],
+                    },
+                    HeartbeatSeat {
+                        lease_id: 3,
+                        lease_epoch: 7,
+                        local: LocalSeatState::Taking,
+                        attached_mgen: 0,
+                        final_group_id: [0; 16],
+                    },
+                ],
+                endpoint: endpoint(),
+            }),
+            ControlFrame::HeartbeatAck(HeartbeatAck {
+                hb_seq: 55,
+                hub_unix_ms: 1_700_000_001_000,
+                granted_ttl_ms: 30_000,
+                verdicts: [
+                    HeartbeatVerdictKind::Renewed,
+                    HeartbeatVerdictKind::Revoked,
+                    HeartbeatVerdictKind::Expired,
+                    HeartbeatVerdictKind::Unknown,
+                    HeartbeatVerdictKind::ReleasedByFinal,
+                    HeartbeatVerdictKind::Admitting,
+                ]
+                .into_iter()
+                .zip(1..)
+                .map(|(verdict, lease_id)| HeartbeatVerdict { lease_id, verdict })
+                .collect(),
+            }),
+            ControlFrame::Events {
+                events: vec![
+                    LinkEvent {
+                        kind: 3,
+                        payload: vec![1, 2, 3],
+                    },
+                    LinkEvent {
+                        kind: 4,
+                        payload: vec![],
+                    },
+                ],
+            },
+            ControlFrame::Request(RpcBody {
+                request_id: 9,
+                kind: REQUEST_KIND_CREATE_GAME,
+                payload: vec![0xAB; 40],
+            }),
+            ControlFrame::Reply(RpcBody {
+                request_id: 9,
+                kind: 1,
+                payload: vec![],
+            }),
+            ControlFrame::SeatOffer(SeatOffer {
+                lease_id: 11,
+                lease_epoch: 3,
+                game_uid: 900,
+                request_id: 42,
+                offer_expires_hub_ms: 1_700_000_030_000,
+                account_ref: [1; 16],
+                identity_ref: [2; 16],
+                account: "acct".into(),
+                character: "Hero".into(),
+                edition: 1,
+                mode_flags: 0b11,
+                requires_stash: true,
+                ticket_nonce_hash: [3; 32],
+            }),
+            ControlFrame::SeatOfferAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                ok: true,
+            },
+            ControlFrame::SeatOfferAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                ok: false,
+            },
+            ControlFrame::SeatClaim {
+                lease_id: 11,
+                lease_epoch: 3,
+                nonce: [5; 16],
+                attempt_id: [6; 16],
+            },
+            ControlFrame::SeatClaimAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                verdict: SeatClaimVerdict::Admitting,
+            },
+            ControlFrame::SeatClaimAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                verdict: SeatClaimVerdict::Lost,
+            },
+            ControlFrame::SeatTake {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                user_hash: [7; 32],
+                entitlements: 0b1,
+                negotiated_manifest: [8; 32],
+            },
+            ControlFrame::SeatTakeAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                verdict: SeatTakeVerdict::Active,
+            },
+            ControlFrame::SeatTakeAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                verdict: SeatTakeVerdict::Lost,
+            },
+            ControlFrame::SeatTakeAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                verdict: SeatTakeVerdict::IdentityMismatch,
+            },
+            ControlFrame::SeatAbort {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                reason: 2,
+            },
+            ControlFrame::SeatAbortAck {
+                lease_id: 11,
+                lease_epoch: 3,
+                attempt_id: [6; 16],
+                ok: true,
+            },
+            ControlFrame::LeaseRevoked {
+                lease_id: 11,
+                lease_epoch: 3,
+                reason: 4,
+            },
+            ControlFrame::SojEnroll {
+                lease_id: 11,
+                lease_epoch: 3,
+                game_uid: 900,
+                count: 2,
+            },
+            ControlFrame::SojPoll {
+                game_uid: 900,
+                since_seq: 5,
+            },
+            ControlFrame::SojAnswer {
+                game_uid: 900,
+                seq: 6,
+                sold_total: 12,
+                spawned: true,
+            },
+            ControlFrame::SojAnswer {
+                game_uid: 900,
+                seq: 6,
+                sold_total: 12,
+                spawned: false,
+            },
+            ControlFrame::Entitlements {
+                lease_id: 11,
+                lease_epoch: 3,
+                bits: 0b11,
+            },
+            ControlFrame::KeysUpdate { keys },
+            ControlFrame::KeysAck { active_key_id: 1 },
+            ControlFrame::Drain {
+                reason: 3,
+                message: "restarting".into(),
+            },
+            ControlFrame::Goodbye { reason: 1 },
+            ControlFrame::GoodbyeAck,
+        ]
+        .into_iter()
+        .chain(save_receipts())
+        .collect()
+    }
+
+    fn save_receipts() -> Vec<ControlFrame> {
+        let outcomes = [
+            (SaveOutcome::Committed, SaveRejectReason::None),
+            (SaveOutcome::DuplicateOfCommitted, SaveRejectReason::None),
+            (SaveOutcome::Stale, SaveRejectReason::None),
+            (SaveOutcome::Rejected, SaveRejectReason::Fenced),
+            (SaveOutcome::Rejected, SaveRejectReason::Membership),
+            (SaveOutcome::Rejected, SaveRejectReason::Order),
+            (SaveOutcome::Rejected, SaveRejectReason::Shape),
+            (SaveOutcome::Rejected, SaveRejectReason::Terminal),
+            (SaveOutcome::Busy, SaveRejectReason::None),
+        ];
+        outcomes
+            .into_iter()
+            .map(|(outcome, reject_reason)| {
+                ControlFrame::SaveReceipt(SaveReceipt {
+                    group_id: [0xD; 16],
+                    outcome,
+                    reject_reason,
+                    revisions: vec![
+                        SeatSaveRevision {
+                            lease_id: 1,
+                            save_seq: 2,
+                            char_rev: 3,
+                            stash_rev: None,
+                        },
+                        SeatSaveRevision {
+                            lease_id: 2,
+                            save_seq: 5,
+                            char_rev: 6,
+                            stash_rev: Some(7),
+                        },
+                    ],
+                })
+            })
+            .collect()
+    }
+
+    fn is_protocol<T: std::fmt::Debug>(r: LinkResult<T>) -> bool {
+        matches!(r, Err(LinkError::Protocol(_)))
+    }
+
+    fn envelope(frame_type: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = frame_type.to_le_bytes().to_vec();
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn every_frame_round_trips_through_bytes_and_streams() {
+        let frames = samples();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stream = Vec::new();
+        for frame in &frames {
+            let bytes = frame.encode().unwrap();
+            assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), frame.frame_type());
+            assert_eq!(&ControlFrame::decode(&bytes).unwrap(), frame, "{frame:?}");
+            seen.insert(frame.frame_type());
+            write_control_frame(&mut stream, frame).unwrap();
+        }
+        assert_eq!(seen.len(), 33, "one distinct type per frame");
+        let mut cursor = std::io::Cursor::new(stream);
+        for frame in &frames {
+            assert_eq!(&read_control_frame(&mut cursor).unwrap(), frame);
+        }
+        assert!(matches!(
+            read_control_frame(&mut cursor),
+            Err(LinkError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn every_truncation_and_trailing_byte_of_every_frame_is_refused() {
+        for frame in samples() {
+            let bytes = frame.encode().unwrap();
+            for cut in 0..bytes.len() {
+                assert!(
+                    is_protocol(ControlFrame::decode(&bytes[..cut])),
+                    "{frame:?} cut {cut}"
+                );
+            }
+            let mut extra = bytes.clone();
+            extra.push(0);
+            assert!(
+                is_protocol(ControlFrame::decode(&extra)),
+                "{frame:?} trailing"
+            );
+            // The body's declared length covers a stray byte: trailing bytes inside the body.
+            let mut padded = bytes[FRAME_HEADER_LEN..].to_vec();
+            padded.push(0);
+            assert!(
+                is_protocol(ControlFrame::decode(&envelope(frame.frame_type(), &padded))),
+                "{frame:?} padded"
+            );
+            // A body one byte short.
+            if bytes.len() > FRAME_HEADER_LEN {
+                let short = &bytes[FRAME_HEADER_LEN..bytes.len() - 1];
+                assert!(
+                    is_protocol(ControlFrame::decode(&envelope(frame.frame_type(), short))),
+                    "{frame:?} short"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_types_and_oversize_frames_are_refused() {
+        for t in [
+            0x0000u16, 0x0007, 0x0013, 0x0080, 0x008D, 0x008E, 0x0093, 0xFFFF,
+        ] {
+            assert!(
+                is_protocol(ControlFrame::decode(&envelope(t, &[]))),
+                "type {t:#x}"
+            );
+        }
+        let mut oversize = 0x000Eu16.to_le_bytes().to_vec();
+        oversize.extend_from_slice(
+            &u32::try_from(MAX_CONTROL_FRAME_LEN + 1)
+                .unwrap()
+                .to_le_bytes(),
+        );
+        oversize.resize(FRAME_HEADER_LEN + MAX_CONTROL_FRAME_LEN + 1, 0);
+        assert!(is_protocol(ControlFrame::decode(&oversize)));
+        assert!(is_protocol(read_control_frame(&mut std::io::Cursor::new(
+            oversize[..FRAME_HEADER_LEN].to_vec()
+        ))));
+        let mut huge = 0x000Eu16.to_le_bytes().to_vec();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(is_protocol(ControlFrame::decode(&huge)));
+        let too_big = ControlFrame::Request(RpcBody {
+            request_id: 1,
+            kind: 1,
+            payload: vec![0; MAX_CONTROL_FRAME_LEN],
+        });
+        assert!(is_protocol(too_big.encode()));
+        let fits = ControlFrame::Request(RpcBody {
+            request_id: 1,
+            kind: 1,
+            payload: vec![0; MAX_CONTROL_FRAME_LEN - 14],
+        });
+        let bytes = fits.encode().unwrap();
+        assert_eq!(bytes.len(), FRAME_HEADER_LEN + MAX_CONTROL_FRAME_LEN);
+        assert_eq!(ControlFrame::decode(&bytes).unwrap(), fits);
+        // A cut-off body on a stream is a violation; a clean end of stream is an I/O error.
+        let bytes = ControlFrame::GameClosed { game_uid: 1 }.encode().unwrap();
+        assert!(is_protocol(read_control_frame(&mut std::io::Cursor::new(
+            bytes[..bytes.len() - 1].to_vec()
+        ))));
+        assert!(matches!(
+            read_control_frame(&mut std::io::Cursor::new(Vec::new())),
+            Err(LinkError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn bool_bytes_above_one_and_unknown_discriminants_are_refused() {
+        let ok = ControlFrame::SeatOfferAck {
+            lease_id: 1,
+            lease_epoch: 2,
+            ok: true,
+        }
+        .encode()
+        .unwrap();
+        for bad in [2u8, 0x80, 0xFF] {
+            let mut bytes = ok.clone();
+            *bytes.last_mut().unwrap() = bad;
+            assert!(is_protocol(ControlFrame::decode(&bytes)), "ack bool {bad}");
+        }
+        let abort_ack = ControlFrame::SeatAbortAck {
+            lease_id: 1,
+            lease_epoch: 2,
+            attempt_id: [1; 16],
+            ok: false,
+        }
+        .encode()
+        .unwrap();
+        let mut bytes = abort_ack;
+        *bytes.last_mut().unwrap() = 2;
+        assert!(is_protocol(ControlFrame::decode(&bytes)));
+        let soj = ControlFrame::SojAnswer {
+            game_uid: 1,
+            seq: 2,
+            sold_total: 3,
+            spawned: true,
+        }
+        .encode()
+        .unwrap();
+        let mut bytes = soj;
+        *bytes.last_mut().unwrap() = 7;
+        assert!(is_protocol(ControlFrame::decode(&bytes)));
+        let offer = samples()
+            .into_iter()
+            .find(|f| matches!(f, ControlFrame::SeatOffer(_)))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let requires_stash = offer.len() - 32 - 1;
+        let mut bytes = offer;
+        bytes[requires_stash] = 2;
+        assert!(is_protocol(ControlFrame::decode(&bytes)));
+        let create = CreateGameRequest {
+            game_uid: 1,
+            name: "g".into(),
+            difficulty: 0,
+            game_flags: 0,
+            creator_level: 1,
+            level_difference: 0,
+            max_players: 8,
+            password_present: true,
+        };
+        let mut payload = create.encode_payload().unwrap();
+        assert_eq!(CreateGameRequest::decode_payload(&payload).unwrap(), create);
+        *payload.last_mut().unwrap() = 2;
+        assert!(is_protocol(CreateGameRequest::decode_payload(&payload)));
+        payload.truncate(payload.len() - 1);
+        assert!(is_protocol(CreateGameRequest::decode_payload(&payload)));
+        let mut trailing = create.encode_payload().unwrap();
+        trailing.push(0);
+        assert!(is_protocol(CreateGameRequest::decode_payload(&trailing)));
+        // Enum discriminants.
+        let mut take_ack = ControlFrame::SeatTakeAck {
+            lease_id: 1,
+            lease_epoch: 2,
+            attempt_id: [1; 16],
+            verdict: SeatTakeVerdict::Active,
+        }
+        .encode()
+        .unwrap();
+        *take_ack.last_mut().unwrap() = 3;
+        assert!(is_protocol(ControlFrame::decode(&take_ack)));
+        let mut verdict = ControlFrame::HeartbeatAck(HeartbeatAck {
+            hb_seq: 1,
+            hub_unix_ms: 2,
+            granted_ttl_ms: 3,
+            verdicts: vec![HeartbeatVerdict {
+                lease_id: 1,
+                verdict: HeartbeatVerdictKind::Renewed,
+            }],
+        })
+        .encode()
+        .unwrap();
+        *verdict.last_mut().unwrap() = 6;
+        assert!(is_protocol(ControlFrame::decode(&verdict)));
+        assert!(LocalSeatState::from_code(6).is_err());
+        assert!(WelcomeVerdictKind::from_code(3).is_err());
+        assert!(GameVerdictKind::from_code(2).is_err());
+        assert!(SeatClaimVerdict::from_code(2).is_err());
+        assert!(SaveOutcome::from_code(5).is_err());
+        assert!(SaveRejectReason::from_code(6).is_err());
+        assert_eq!(HeartbeatVerdictKind::ACTIVE.code(), 0);
+    }
+
+    #[test]
+    fn enum_discriminants_match_the_spec() {
+        let local: Vec<u8> = ALL_LOCAL.iter().map(|s| s.code()).collect();
+        assert_eq!(local, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(HeartbeatVerdictKind::Admitting.code(), 5);
+        assert_eq!(HeartbeatVerdictKind::ReleasedByFinal.code(), 4);
+        assert_eq!(WelcomeVerdictKind::ReleasedByFinal.code(), 2);
+        assert_eq!(SeatTakeVerdict::IdentityMismatch.code(), 2);
+        assert_eq!(SaveOutcome::Busy.code(), 4);
+        assert_eq!(SaveRejectReason::Terminal.code(), 5);
+    }
+
+    fn patch_last_held(frame: &ControlFrame, edit: impl Fn(&mut [u8])) -> Vec<u8> {
+        let mut bytes = frame.encode().unwrap();
+        let n = bytes.len();
+        edit(&mut bytes[n - 49..]);
+        bytes
+    }
+
+    #[test]
+    fn hello_held_entries_obey_the_pending_final_rules() {
+        let pending = held(LocalSeatState::PendingFinal, 0);
+        let frame = ControlFrame::Hello(Hello {
+            held: vec![pending],
+            ..hello()
+        });
+        assert!(ControlFrame::decode(&frame.encode().unwrap()).is_ok());
+        let zero_mgen = patch_last_held(&frame, |e| e[25..33].fill(0));
+        assert!(is_protocol(ControlFrame::decode(&zero_mgen)));
+        let zero_final = patch_last_held(&frame, |e| e[33..49].fill(0));
+        assert!(is_protocol(ControlFrame::decode(&zero_final)));
+        let attached = ControlFrame::Hello(Hello {
+            held: vec![held(LocalSeatState::Attached, 0)],
+            ..hello()
+        });
+        let stray_final = patch_last_held(&attached, |e| e[33] = 1);
+        assert!(is_protocol(ControlFrame::decode(&stray_final)));
+        let bad_state = patch_last_held(&attached, |e| e[24] = 9);
+        assert!(is_protocol(ControlFrame::decode(&bad_state)));
+        for bad in [
+            HeldLease {
+                attached_mgen: 0,
+                ..pending
+            },
+            HeldLease {
+                final_group_id: [0; 16],
+                ..pending
+            },
+            HeldLease {
+                final_group_id: [1; 16],
+                ..held(LocalSeatState::Taking, 0)
+            },
+            HeldLease {
+                final_group_id: [1; 16],
+                ..held(LocalSeatState::Offered, 0)
+            },
+        ] {
+            assert!(
+                is_protocol(
+                    ControlFrame::Hello(Hello {
+                        held: vec![bad],
+                        ..hello()
+                    })
+                    .encode()
+                ),
+                "{bad:?}"
+            );
+        }
+        for state in ALL_LOCAL {
+            let frame = ControlFrame::Hello(Hello {
+                held: vec![held(state, 0)],
+                ..hello()
+            });
+            assert_eq!(
+                ControlFrame::decode(&frame.encode().unwrap()).unwrap(),
+                frame
+            );
+        }
+    }
+
+    #[test]
+    fn hello_identity_fields_are_validated() {
+        for bad in [
+            Hello {
+                version: 2,
+                ..hello()
+            },
+            Hello {
+                node_id: "Node".into(),
+                ..hello()
+            },
+            Hello {
+                node_id: String::new(),
+                ..hello()
+            },
+            Hello {
+                node_id: "a".repeat(16),
+                ..hello()
+            },
+            Hello {
+                boot_id: [0; 16],
+                ..hello()
+            },
+            Hello {
+                hello_nonce: [0; 16],
+                ..hello()
+            },
+        ] {
+            assert!(is_protocol(ControlFrame::Hello(bad).encode()));
+        }
+        let good = ControlFrame::Hello(hello()).encode().unwrap();
+        let find = |needle: &[u8]| {
+            good.windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap()
+        };
+        let mut bytes = good.clone();
+        bytes[find(&[3; 16])..][..16].fill(0);
+        assert!(is_protocol(ControlFrame::decode(&bytes)), "zero boot_id");
+        let mut bytes = good.clone();
+        bytes[find(&[4; 16])..][..16].fill(0);
+        assert!(
+            is_protocol(ControlFrame::decode(&bytes)),
+            "zero hello_nonce"
+        );
+        let mut bytes = good.clone();
+        bytes[FRAME_HEADER_LEN] = 2;
+        assert!(is_protocol(ControlFrame::decode(&bytes)), "version 2");
+        let mut bytes = good.clone();
+        bytes[FRAME_HEADER_LEN + 3] = b'N';
+        assert!(
+            is_protocol(ControlFrame::decode(&bytes)),
+            "uppercase node id"
+        );
+        let mut bytes = good;
+        bytes[FRAME_HEADER_LEN + 3] = 0xFF;
+        assert!(
+            is_protocol(ControlFrame::decode(&bytes)),
+            "non-utf8 node id"
+        );
+    }
+
+    fn raw_heartbeat(local: u8, attached_mgen: u64, final_group_id: [u8; 16]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(1);
+        w.u32(0);
+        w.u16(0);
+        w.u16(1);
+        w.u64(10);
+        w.u64(2);
+        w.u8(local);
+        w.u64(attached_mgen);
+        w.raw(&final_group_id);
+        put_endpoint(&mut w, &endpoint()).unwrap();
+        envelope(frame_type::HEARTBEAT, &w.into_inner())
+    }
+
+    #[test]
+    fn heartbeat_seats_are_limited_to_attached_pending_final_and_taking() {
+        assert!(ControlFrame::decode(&raw_heartbeat(2, 3, [0; 16])).is_ok());
+        assert!(ControlFrame::decode(&raw_heartbeat(3, 3, [9; 16])).is_ok());
+        assert!(ControlFrame::decode(&raw_heartbeat(5, 0, [0; 16])).is_ok());
+        for local in [0u8, 1, 4, 6, 255] {
+            assert!(
+                is_protocol(ControlFrame::decode(&raw_heartbeat(local, 3, [0; 16]))),
+                "local {local}"
+            );
+        }
+        assert!(is_protocol(ControlFrame::decode(&raw_heartbeat(
+            3, 0, [9; 16]
+        ))));
+        assert!(is_protocol(ControlFrame::decode(&raw_heartbeat(
+            3, 3, [0; 16]
+        ))));
+        assert!(is_protocol(ControlFrame::decode(&raw_heartbeat(
+            2, 3, [9; 16]
+        ))));
+        assert!(is_protocol(ControlFrame::decode(&raw_heartbeat(
+            5, 3, [9; 16]
+        ))));
+        let seat = |local, attached_mgen, final_group_id| {
+            ControlFrame::Heartbeat(Heartbeat {
+                hb_seq: 1,
+                flags: 0,
+                games: vec![],
+                seats: vec![HeartbeatSeat {
+                    lease_id: 1,
+                    lease_epoch: 1,
+                    local,
+                    attached_mgen,
+                    final_group_id,
+                }],
+                endpoint: endpoint(),
+            })
+        };
+        assert!(is_protocol(
+            seat(LocalSeatState::Offered, 1, [0; 16]).encode()
+        ));
+        assert!(is_protocol(
+            seat(LocalSeatState::Admitting, 1, [0; 16]).encode()
+        ));
+        assert!(is_protocol(
+            seat(LocalSeatState::Aborting, 1, [0; 16]).encode()
+        ));
+        assert!(is_protocol(
+            seat(LocalSeatState::PendingFinal, 0, [1; 16]).encode()
+        ));
+        assert!(is_protocol(
+            seat(LocalSeatState::PendingFinal, 1, [0; 16]).encode()
+        ));
+        assert!(is_protocol(
+            seat(LocalSeatState::Attached, 1, [1; 16]).encode()
+        ));
+        assert!(seat(LocalSeatState::Taking, 0, [0; 16]).encode().is_ok());
+    }
+
+    #[test]
+    fn game_open_has_no_password_digest_and_snapshots_keep_it() {
+        let open = ControlFrame::GameOpen(game_open()).encode().unwrap();
+        let name = "game one".len();
+        assert_eq!(
+            open.len(),
+            FRAME_HEADER_LEN + 8 + 2 + 8 + 1 + name + 1 + 4 + 1 + 1 + 1
+        );
+        let snapshot = samples().into_iter().find_map(|f| match f {
+            ControlFrame::GamesSnapshot { games } => Some(games),
+            _ => None,
+        });
+        let games = snapshot.unwrap();
+        assert_eq!(
+            games[0].password_digest,
+            crate::game_password_digest(900, "secret")
+        );
+        assert_eq!(games[1].password_digest, [0; 32]);
+    }
+
+    #[test]
+    fn local_ids_stay_inside_the_valid_range() {
+        for id in [0u16, u16::MAX] {
+            assert!(is_protocol(
+                ControlFrame::GameOpen(GameOpen {
+                    local_id: id,
+                    ..game_open()
+                })
+                .encode()
+            ));
+            assert!(is_protocol(
+                ControlFrame::GameOpened {
+                    local_id: id,
+                    game_uid: 1
+                }
+                .encode()
+            ));
+            let entry = GameVerdict {
+                local_id: id,
+                game_uid: 1,
+                verdict: GameVerdictKind::Keep,
+            };
+            assert!(is_protocol(
+                ControlFrame::GamesVerdict {
+                    entries: vec![entry]
+                }
+                .encode()
+            ));
+        }
+        let mut w = Writer::new();
+        w.u16(0);
+        w.u64(1);
+        assert!(is_protocol(ControlFrame::decode(&envelope(
+            frame_type::GAME_OPENED,
+            &w.into_inner()
+        ))));
+        let ok = ControlFrame::GameOpen(GameOpen {
+            local_id: 65_534,
+            ..game_open()
+        });
+        assert_eq!(ControlFrame::decode(&ok.encode().unwrap()).unwrap(), ok);
+    }
+
+    #[test]
+    fn strings_keys_and_endpoints_are_validated() {
+        let long = "x".repeat(256);
+        assert!(is_protocol(
+            ControlFrame::Drain {
+                reason: 0,
+                message: long
+            }
+            .encode()
+        ));
+        let max = "x".repeat(255);
+        let frame = ControlFrame::Drain {
+            reason: 0,
+            message: max,
+        };
+        assert_eq!(
+            ControlFrame::decode(&frame.encode().unwrap()).unwrap(),
+            frame
+        );
+        let mut drain = ControlFrame::Drain {
+            reason: 0,
+            message: "ab".into(),
+        }
+        .encode()
+        .unwrap();
+        let n = drain.len();
+        drain[n - 1] = 0xFF;
+        assert!(is_protocol(ControlFrame::decode(&drain)));
+        let mut keys = ControlFrame::KeysUpdate {
+            keys: vec![PublicKeyEntry {
+                key_id: 1,
+                verifying_key: [1; 32],
+                state: KeyState::Active,
+            }],
+        }
+        .encode()
+        .unwrap();
+        *keys.last_mut().unwrap() = 0;
+        assert!(is_protocol(ControlFrame::decode(&keys)));
+        *keys.last_mut().unwrap() = 6;
+        assert!(is_protocol(ControlFrame::decode(&keys)));
+        let bad_endpoint = Heartbeat {
+            endpoint: GsEndpoint {
+                candidates: vec![],
+                ..endpoint()
+            },
+            ..match samples().remove(10) {
+                ControlFrame::Heartbeat(h) => h,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(is_protocol(ControlFrame::Heartbeat(bad_endpoint).encode()));
+        let mut oversized_count = Writer::new();
+        oversized_count.u16(60_000);
+        assert!(is_protocol(ControlFrame::decode(&envelope(
+            frame_type::GAMES_VERDICT,
+            &oversized_count.into_inner()
+        ))));
+    }
+
+    #[test]
+    fn welcome_and_refused_echo_the_attempt_tag() {
+        let frames = samples();
+        let Some(ControlFrame::Welcome(welcome)) = frames
+            .iter()
+            .find(|f| matches!(f, ControlFrame::Welcome(_)))
+        else {
+            panic!("no welcome sample");
+        };
+        let Some(ControlFrame::Refused(refused)) = frames
+            .iter()
+            .find(|f| matches!(f, ControlFrame::Refused(_)))
+        else {
+            panic!("no refused sample");
+        };
+        let Some(ControlFrame::Hello(hello)) = frames.first() else {
+            panic!("no hello sample")
+        };
+        assert_eq!(
+            (welcome.hello_nonce, welcome.attempt_no),
+            (hello.hello_nonce, hello.attempt_no)
+        );
+        assert_eq!(
+            (refused.hello_nonce, refused.attempt_no),
+            (hello.hello_nonce, hello.attempt_no)
+        );
+        assert!(
+            welcome
+                .verdicts
+                .iter()
+                .any(|v| v.verdict == WelcomeVerdictKind::ReleasedByFinal)
+        );
+    }
+}

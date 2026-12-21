@@ -1,0 +1,19 @@
+[package]
+name = "d2-link"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+publish = false
+description = "Wire codecs, save-group framing, enrollment bundles, and virtual clocks for the d2-node/1 hub-node link"
+
+[features]
+default = []
+quic = ["d2-transport/quic"]
+
+[dependencies]
+d2-realm = { path = "../d2-realm" }
+d2-tickets = { path = "../d2-tickets" }
+d2-transport = { path = "../d2-transport" }
+getrandom = "0.4"
+sha2 = "0.11"
+subtle = "2.6"

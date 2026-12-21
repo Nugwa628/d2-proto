@@ -52,6 +52,8 @@ exceptions = [
     { allow = ["AGPL-3.0-or-later"], crate = "d2-mod" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-realm-tls" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-transport" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-tickets" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-link" },
 ]
 
 [licenses.private]

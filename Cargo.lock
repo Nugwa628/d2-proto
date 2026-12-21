@@ -382,6 +382,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2-link"
+version = "0.1.0"
+dependencies = [
+ "d2-realm",
+ "d2-tickets",
+ "d2-transport",
+ "getrandom 0.4.4",
+ "sha2 0.11.3",
+ "subtle",
+]
+
+[[package]]
 name = "d2-mod"
 version = "0.1.0"
 dependencies = [
@@ -436,6 +448,17 @@ version = "0.1.0"
 dependencies = [
  "d2-bits",
  "d2-mpq",
+]
+
+[[package]]
+name = "d2-tickets"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "sha2 0.11.3",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
