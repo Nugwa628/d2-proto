@@ -511,12 +511,12 @@ types:
         size: len_token
         redact: true
       - id: machine_hash
-        size: 32
+        size: 20
         redact: true
       - id: len_proof
         type: u2
         valid:
-          max: 1024
+          max: 8192
       - id: proof
         size: len_proof
         redact: true

@@ -841,7 +841,7 @@ redact = true
 
 [[types.realm_identity_proof.seq]]
 id = "machine_hash"
-size = 32
+size = 20
 redact = true
 
 [[types.realm_identity_proof.seq]]
@@ -849,7 +849,7 @@ id = "len_proof"
 type = "u2"
 
 [types.realm_identity_proof.seq.valid]
-max = 1024
+max = 8192
 
 [[types.realm_identity_proof.seq]]
 id = "proof"

@@ -2157,14 +2157,14 @@ impl RealmIdentityProof {
         }
         let mut v_machine_hash: Vec<u8> = Default::default();
         {
-            let mut sub = r.sub(32i64, "machine_hash")?;
+            let mut sub = r.sub(20i64, "machine_hash")?;
             let e = sub.rest();
             v_machine_hash = e;
         }
         let mut v_len_proof: u16 = Default::default();
         {
             let e = r.int(2)? as u16;
-            if !((e as i64) <= 1024i64) { return Err(Error::new(ErrorKind::Invalid, "len_proof: not valid (max)")); }
+            if !((e as i64) <= 8192i64) { return Err(Error::new(ErrorKind::Invalid, "len_proof: not valid (max)")); }
             v_len_proof = e;
         }
         let mut v_proof: Vec<u8> = Default::default();

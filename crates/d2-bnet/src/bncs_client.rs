@@ -476,8 +476,8 @@ pub use super::bncs_server::{
 };
 /// A token holds at most this many bytes.
 pub const MAX_IDENTITY_TOKEN_LEN: usize = 4096;
-/// A proof holds at most this many bytes.
-pub const MAX_IDENTITY_PROOF_LEN: usize = 1024;
+/// A proof holds at most this many bytes (covers `bnet_crypt_vm::PROOF_SIZE = 4125`).
+pub const MAX_IDENTITY_PROOF_LEN: usize = 8192;
 
 /// 0xE6, version 1, kind 1, client to server: the Battle.net identity presentation answering the server's challenge
 /// (`bncs_server::RealmIdentityProof`). `token` and `proof` are secrets: `Debug` prints their lengths only.
@@ -485,7 +485,7 @@ pub const MAX_IDENTITY_PROOF_LEN: usize = 1024;
 pub struct RealmIdentityProof {
     /// Up to `MAX_IDENTITY_TOKEN_LEN` bytes.
     pub token: Vec<u8>,
-    pub machine_hash: [u8; 32],
+    pub machine_hash: [u8; 20],
     /// Up to `MAX_IDENTITY_PROOF_LEN` bytes.
     pub proof: Vec<u8>,
 }
