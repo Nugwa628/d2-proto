@@ -78,11 +78,27 @@ pub mod mcp {
 pub mod realm_regions_client_kind {
     pub const CREATE_PREF: i64 = 0x0;
     pub const REQUEST_CATALOG: i64 = 0x1;
+    pub const ALT_REACH_ADDR: i64 = 0x2;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
             0x0 => "create_pref",
             0x1 => "request_catalog",
+            0x2 => "alt_reach_addr",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `address_family`: the named values.
+pub mod address_family {
+    pub const IPV4: i64 = 0x4;
+    pub const IPV6: i64 = 0x6;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x4 => "ipv4",
+            0x6 => "ipv6",
             _ => return None,
         })
     }
@@ -815,13 +831,14 @@ impl TerrorZones {
     }
 }
 
-/// Optional gateway extension, version 1: game creation region preference (kind 0) or region catalog request (kind 1).
+/// Optional gateway extension, version 1: game creation region preference (kind 0), region catalog request (kind 1), or attested alternate-family reach address (kind 2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RealmRegions {
     pub version: u8,
     /// Values: [`realm_regions_client_kind`].
     pub kind: u8,
     pub create_pref: Option<RealmRegionsCreatePref>,
+    pub alt_reach_addr: Option<RealmRegionsAltReachAddr>,
 }
 
 impl RealmRegions {
@@ -845,7 +862,12 @@ impl RealmRegions {
             let e = RealmRegionsCreatePref::read(r, p)?;
             v_create_pref = Some(e);
         }
-        Ok(Self { version: v_version, kind: v_kind, create_pref: v_create_pref })
+        let mut v_alt_reach_addr: Option<RealmRegionsAltReachAddr> = Default::default();
+        if ((v_kind as i64) == 2i64) {
+            let e = RealmRegionsAltReachAddr::read(r, p)?;
+            v_alt_reach_addr = Some(e);
+        }
+        Ok(Self { version: v_version, kind: v_kind, create_pref: v_create_pref, alt_reach_addr: v_alt_reach_addr })
     }
     #[cfg(feature = "client")]
     #[allow(clippy::all)]
@@ -855,6 +877,65 @@ impl RealmRegions {
         if let Some(x) = &self.create_pref {
             (x).write(w);
         }
+        if let Some(x) = &self.alt_reach_addr {
+            (x).write(w);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RealmRegionsAltReachAddr {
+    /// 4 or 6.
+    /// Values: [`address_family`].
+    pub family: u8,
+    pub ip: Vec<u8>,
+    pub port: u16,
+    pub issued_unix_secs: u64,
+    pub hmac: Vec<u8>,
+}
+
+impl RealmRegionsAltReachAddr {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_family: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(address_family::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "family: not valid (in-enum)")); }
+            v_family = e;
+        }
+        let mut v_ip: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(16i64, "ip")?;
+            let e = sub.rest();
+            v_ip = e;
+        }
+        let mut v_port: u16 = Default::default();
+        {
+            let e = r.int_be(2)? as u16;
+            v_port = e;
+        }
+        let mut v_issued_unix_secs: u64 = Default::default();
+        {
+            let e = r.int(8)? as u64;
+            v_issued_unix_secs = e;
+        }
+        let mut v_hmac: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(16i64, "hmac")?;
+            let e = sub.rest();
+            v_hmac = e;
+        }
+        Ok(Self { family: v_family, ip: v_ip, port: v_port, issued_unix_secs: v_issued_unix_secs, hmac: v_hmac })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.family), 1);
+        w.bytes(&self.ip);
+        w.int_be(u64::from(*&self.port), 2);
+        w.int(u64::from(*&self.issued_unix_secs), 8);
+        w.bytes(&self.hmac);
     }
 }
 

@@ -125,8 +125,111 @@ pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
     !(is_documentation || is_benchmarking || is_orchid_v2 || is_orchid_v1)
 }
 
-/// Discovers sorted, deduplicated global unicast IPv6 addresses on active non-loopback interfaces.
-#[cfg(all(feature = "quic", unix))]
+#[cfg(any(all(feature = "quic", any(target_os = "linux", windows)), test))]
+fn order_stable_before_temporary(mut stable: Vec<Ipv6Addr>, mut temporary: Vec<Ipv6Addr>) -> Vec<Ipv6Addr> {
+    stable.sort();
+    stable.dedup();
+    temporary.sort();
+    temporary.dedup();
+    temporary.retain(|ip| stable.binary_search(ip).is_err());
+    stable.extend(temporary);
+    stable
+}
+
+#[cfg(any(all(feature = "quic", target_os = "linux"), test))]
+fn parse_proc_if_inet6(contents: &str, active_ifaces: Option<&std::collections::HashSet<String>>) -> Vec<Ipv6Addr> {
+    const IFA_F_TEMPORARY: u32 = 0x01;
+    const IFA_F_OPTIMISTIC: u32 = 0x04;
+    const IFA_F_DADFAILED: u32 = 0x08;
+    const IFA_F_DEPRECATED: u32 = 0x20;
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    const IFA_F_UNUSABLE: u32 = IFA_F_OPTIMISTIC | IFA_F_DADFAILED | IFA_F_DEPRECATED | IFA_F_TENTATIVE;
+
+    let mut stable = Vec::new();
+    let mut temporary = Vec::new();
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(addr_hex), Some(_ifindex), Some(_prefix), Some(_scope), Some(flags_hex), Some(iface)) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let Some(ifaces) = active_ifaces
+            && !ifaces.contains(iface)
+        {
+            continue;
+        }
+        if addr_hex.len() != 32 || !addr_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(bits) = u128::from_str_radix(addr_hex, 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        if (flags & IFA_F_UNUSABLE) != 0 {
+            continue;
+        }
+        let ip = Ipv6Addr::from(bits);
+        if !is_global_unicast_ipv6(ip) {
+            continue;
+        }
+        if (flags & IFA_F_TEMPORARY) == 0 {
+            stable.push(ip);
+        } else {
+            temporary.push(ip);
+        }
+    }
+    order_stable_before_temporary(stable, temporary)
+}
+
+/// Discovers deduplicated global unicast IPv6 addresses on active non-loopback interfaces, preferring stable over temporary.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let mut active_ifaces = std::collections::HashSet::new();
+    let mut fallback = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = u64::from(ifa.ifa_flags);
+        let up = (flags & (libc::IFF_UP as u64)) != 0;
+        let loopback = (flags & (libc::IFF_LOOPBACK as u64)) != 0;
+        if up && !loopback {
+            if !ifa.ifa_name.is_null()
+                && let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str()
+            {
+                active_ifaces.insert(name.to_owned());
+            }
+            if !ifa.ifa_addr.is_null() {
+                let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+                if family == libc::AF_INET6 {
+                    let sin6 = unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    if is_global_unicast_ipv6(ip) {
+                        fallback.push(ip);
+                    }
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head) };
+
+    if let Ok(contents) = std::fs::read_to_string("/proc/net/if_inet6") {
+        return parse_proc_if_inet6(&contents, Some(&active_ifaces));
+    }
+    fallback.sort();
+    fallback.dedup();
+    fallback
+}
+
+/// Discovers deduplicated global unicast IPv6 addresses on active non-loopback interfaces, preferring stable over temporary.
+#[cfg(all(feature = "quic", unix, not(target_os = "linux")))]
 pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
@@ -157,7 +260,7 @@ pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
     addrs
 }
 
-/// Discovers sorted, deduplicated global unicast IPv6 addresses on active non-loopback interfaces.
+/// Discovers deduplicated global unicast IPv6 addresses on active non-loopback interfaces, preferring stable over temporary.
 #[cfg(all(feature = "quic", windows))]
 pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
@@ -166,7 +269,7 @@ pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
         IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET6, IpDadStatePreferred, SOCKADDR_IN6};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, IpDadStatePreferred, IpSuffixOriginRandom, SOCKADDR_IN6};
 
     const MAX_RETRIES: usize = 4;
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -205,7 +308,8 @@ pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
         return Vec::new();
     }
 
-    let mut addrs = Vec::new();
+    let mut stable = Vec::new();
+    let mut temporary = Vec::new();
     let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !adapter.is_null() {
         let entry = unsafe { &*adapter };
@@ -224,7 +328,11 @@ pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
                         let sin6 = unsafe { std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN6>()) };
                         let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
                         if is_global_unicast_ipv6(ip) {
-                            addrs.push(ip);
+                            if ua.SuffixOrigin == IpSuffixOriginRandom {
+                                temporary.push(ip);
+                            } else {
+                                stable.push(ip);
+                            }
                         }
                     }
                 }
@@ -233,12 +341,10 @@ pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
         }
         adapter = entry.Next;
     }
-    addrs.sort();
-    addrs.dedup();
-    addrs
+    order_stable_before_temporary(stable, temporary)
 }
 
-/// Discovers sorted, deduplicated global unicast IPv6 addresses on active non-loopback interfaces.
+/// Discovers deduplicated global unicast IPv6 addresses on active non-loopback interfaces, preferring stable over temporary.
 #[cfg(all(feature = "quic", not(any(unix, windows))))]
 pub fn discover_global_ipv6_addrs() -> Vec<Ipv6Addr> {
     Vec::new()
@@ -448,11 +554,61 @@ mod tests {
 
     #[cfg(feature = "quic")]
     #[test]
-    fn discover_global_ipv6_returns_sorted_unique_global_addrs() {
+    fn discover_global_ipv6_returns_unique_global_addrs() {
         let addrs = discover_global_ipv6_addrs();
-        assert!(addrs.iter().all(|&ip| is_global_unicast_ipv6(ip)));
-        for pair in addrs.windows(2) {
-            assert!(pair[0] < pair[1], "addresses must be strictly sorted and deduplicated");
+        let mut seen = std::collections::HashSet::with_capacity(addrs.len());
+        for ip in addrs {
+            assert!(is_global_unicast_ipv6(ip), "{ip} must be global unicast");
+            assert!(seen.insert(ip), "{ip} must be unique");
         }
+    }
+
+    #[test]
+    fn parse_proc_if_inet6_filters_unusable_and_prioritizes_stable_over_temporary() {
+        let proc_data = "\
+00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000000000000000001 02 40 20 80     eth0
+fd123456789a00000000000000000001 02 40 00 80     eth0
+20010db8000000000000000000000001 02 40 00 80     eth0
+20014860000000000000000000000001 02 40 00 01     eth0
+20014860000000000000000000000002 02 40 00 21     eth0
+20014860000000000000000000000003 02 40 00 20     eth0
+20014860000000000000000000000004 02 40 00 40     eth0
+20014860000000000000000000000005 02 40 00 08     eth0
+20014860000000000000000000000006 02 40 00 04     eth0
+26064700000000000000000000000002 02 40 00 00     eth0
+26064700000000000000000000000001 02 40 00 80     eth0
+26064700000000000000000000000001 03 40 00 01     eth1
+26064700000000000000000000000003 03 40 00 800    eth1
+20014860000000000000000000000001 03 40 00 01     eth1
+2400cb00000000000000000000000001 04 40 00 00     down0
+2400cb00000000000000000000000002 01 40 00 80       lo
+malformed line
+20014860 02 40 00 00 eth0
+";
+        let active = std::collections::HashSet::from(["eth0".to_owned(), "eth1".to_owned()]);
+        let addrs = parse_proc_if_inet6(proc_data, Some(&active));
+        assert_eq!(
+            addrs,
+            vec![
+                "2606:4700::1".parse::<Ipv6Addr>().unwrap(),
+                "2606:4700::2".parse::<Ipv6Addr>().unwrap(),
+                "2606:4700::3".parse::<Ipv6Addr>().unwrap(),
+                "2001:4860::1".parse::<Ipv6Addr>().unwrap(),
+            ]
+        );
+
+        let all_ifaces = parse_proc_if_inet6(proc_data, None);
+        assert_eq!(
+            all_ifaces,
+            vec![
+                "2400:cb00::1".parse::<Ipv6Addr>().unwrap(),
+                "2400:cb00::2".parse::<Ipv6Addr>().unwrap(),
+                "2606:4700::1".parse::<Ipv6Addr>().unwrap(),
+                "2606:4700::2".parse::<Ipv6Addr>().unwrap(),
+                "2606:4700::3".parse::<Ipv6Addr>().unwrap(),
+                "2001:4860::1".parse::<Ipv6Addr>().unwrap(),
+            ]
+        );
     }
 }

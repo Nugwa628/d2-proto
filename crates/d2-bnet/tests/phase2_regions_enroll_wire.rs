@@ -112,15 +112,16 @@ fn mcp_0xe5_client_round_trip_and_bounds() {
             mc::MAX_REGION_CATALOG_ENTRIES,
             mc::REALM_REGIONS_CLIENT_KIND_CREATE_PREF,
             mc::REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG,
+            mc::REALM_REGIONS_CLIENT_KIND_ALT_REACH_ADDR,
             mc::CREATE_PREF_FLAG_ALLOW_COMMUNITY,
         ),
-        (0xe5, 1, 16, 32, 0, 1, 0x01)
+        (0xe5, 1, 16, 32, 0, 1, 2, 0x01)
     );
     assert!(McpClient::IDS.contains(&0xe5));
 
     let req_cat = check_mcp_client(mc::RealmRegions::RequestCatalog.into(), &[1, 1]);
     let kmc::McpClientBody::RealmRegions(body) = req_cat.body else { panic!("RealmRegions layout") };
-    assert_eq!((body.version, body.kind, body.create_pref.is_some()), (1, 1, false));
+    assert_eq!((body.version, body.kind, body.create_pref.is_some(), body.alt_reach_addr.is_some()), (1, 1, false, false));
 
     let empty_pref = mc::RealmRegions::CreateGamePreference {
         request_id: 4,
@@ -162,6 +163,38 @@ fn mcp_0xe5_client_round_trip_and_bounds() {
     };
     let bytes = max_pref.to_body().unwrap();
     check_mcp_client(max_pref.into(), &bytes);
+
+    let alt_v4_addr = sock("198.51.100.42:51234");
+    let alt_v4_ts = 1_700_000_555u64;
+    let alt_v4_hmac = [0xABu8; 16];
+    let alt_v4 = mc::RealmRegions::AltReachAddr {
+        observed_addr: SockAddr(alt_v4_addr),
+        issued_unix_secs: alt_v4_ts,
+        hmac: alt_v4_hmac,
+    };
+    let expected_v4 = cat(&[&[1, 2], &sock_bytes(alt_v4_addr), &le64(alt_v4_ts), &alt_v4_hmac]);
+    assert_eq!(expected_v4.len(), 45);
+    let parsed_v4 = check_mcp_client(alt_v4.into(), &expected_v4);
+    let kmc::McpClientBody::RealmRegions(body_v4) = parsed_v4.body else { panic!("RealmRegions layout") };
+    let layout_v4 = body_v4.alt_reach_addr.expect("alt_reach_addr v4");
+    assert_eq!((layout_v4.family, layout_v4.port, layout_v4.issued_unix_secs), (4, 51234, alt_v4_ts));
+    assert_eq!(layout_v4.hmac, alt_v4_hmac);
+
+    let alt_v6_addr = sock("[2001:4860::42]:61234");
+    let alt_v6_ts = 1_700_000_999u64;
+    let alt_v6_hmac = [0xCDu8; 16];
+    let alt_v6 = mc::RealmRegions::AltReachAddr {
+        observed_addr: SockAddr(alt_v6_addr),
+        issued_unix_secs: alt_v6_ts,
+        hmac: alt_v6_hmac,
+    };
+    let expected_v6 = cat(&[&[1, 2], &sock_bytes(alt_v6_addr), &le64(alt_v6_ts), &alt_v6_hmac]);
+    assert_eq!(expected_v6.len(), 45);
+    let parsed_v6 = check_mcp_client(alt_v6.into(), &expected_v6);
+    let kmc::McpClientBody::RealmRegions(body_v6) = parsed_v6.body else { panic!("RealmRegions layout") };
+    let layout_v6 = body_v6.alt_reach_addr.expect("alt_reach_addr v6");
+    assert_eq!((layout_v6.family, layout_v6.port, layout_v6.issued_unix_secs), (6, 61234, alt_v6_ts));
+    assert_eq!(layout_v6.hmac, alt_v6_hmac);
 }
 
 #[test]
@@ -179,7 +212,15 @@ fn mcp_0xe5_client_rejects_malformed_inputs() {
     let invalid_bodies: Vec<(&str, Vec<u8>, bool)> = vec![
         ("bad version 0", vec![0, 1], true),
         ("bad version 2", vec![2, 1], true),
-        ("bad kind 2", vec![1, 2], true),
+        ("truncated kind 2", vec![1, 2], true),
+        ("bad kind 3", vec![1, 3], true),
+        ("alt_reach_addr bad family 5", cat(&[&[1, 2, 5], &[0; 16], &[0x10, 0x00], &le64(1), &[0; 16]]), true),
+        ("alt_reach_addr v4 unspecified", cat(&[&[1, 2, 4], &[0; 16], &[0x10, 0x00], &le64(1), &[0; 16]]), false),
+        ("alt_reach_addr v4 broadcast", cat(&[&[1, 2, 4, 255, 255, 255, 255], &[0; 12], &[0x10, 0x00], &le64(1), &[0; 16]]), false),
+        ("alt_reach_addr v4 multicast", cat(&[&[1, 2, 4, 224, 0, 0, 1], &[0; 12], &[0x10, 0x00], &le64(1), &[0; 16]]), false),
+        ("alt_reach_addr v6 unspecified", cat(&[&[1, 2, 6], &[0; 16], &[0x10, 0x00], &le64(1), &[0; 16]]), false),
+        ("alt_reach_addr v6 mapped", cat(&[&[1, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 198, 51, 100, 1], &[0x10, 0x00], &le64(1), &[0; 16]]), false),
+        ("alt_reach_addr port 0", cat(&[&[1, 2, 4, 198, 51, 100, 1], &[0; 12], &[0, 0], &le64(1), &[0; 16]]), false),
         ("unknown flag bit", vec![1, 0, 2, 0, 0x02, 0, 0], true),
         ("preferred_region_len 17", cat(&[&[1, 0, 2, 0, 0, 17], &[b'a'; 17], &[0]]), true),
         ("preferred_region uppercase", cat(&[&[1, 0, 2, 0, 0, 2], b"US", &[0]]), false),
@@ -227,9 +268,46 @@ fn mcp_0xe5_client_rejects_malformed_inputs() {
             allow_community: false,
             client_rtts: (0..33).map(|i| (format!("r-{i}"), i as u16)).collect(),
         },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr(sock("0.0.0.0:4000")),
+            issued_unix_secs: 1,
+            hmac: [0; 16],
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr(sock("255.255.255.255:4000")),
+            issued_unix_secs: 1,
+            hmac: [0; 16],
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr(SocketAddr::from(([224, 0, 0, 1], 4000))),
+            issued_unix_secs: 1,
+            hmac: [0; 16],
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr(sock("[::ffff:198.51.100.1]:4000")),
+            issued_unix_secs: 1,
+            hmac: [0; 16],
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr(sock("198.51.100.1:0")),
+            issued_unix_secs: 1,
+            hmac: [0; 16],
+        },
     ] {
         assert!(matches!(bad.to_body(), Err(WireError::InvalidValue { .. })), "{bad:?} must not encode");
     }
+
+    let good_alt = mc::RealmRegions::AltReachAddr {
+        observed_addr: SockAddr(sock("198.51.100.1:4000")),
+        issued_unix_secs: 100,
+        hmac: [7; 16],
+    }
+    .to_body()
+    .unwrap();
+    for cut in 0..good_alt.len() {
+        assert!(McpClient::decode(0xe5, &good_alt[..cut]).is_err(), "alt truncated at {cut}");
+    }
+    assert_eq!(McpClient::decode(0xe5, &cat(&[&good_alt, &[0]])), Err(WireError::Trailing { extra: 1 }));
 }
 
 #[test]
@@ -836,6 +914,16 @@ fn session_caches_0xe5_and_propagates_region_and_host_metadata() {
         assert!(allow_community);
         assert_eq!(client_rtts, vec![("eu-west".to_string(), 19)]);
 
+        // Client registers attested alternate-family reach address.
+        let McpClient::RealmRegions(mc::RealmRegions::AltReachAddr { observed_addr, issued_unix_secs, hmac }) =
+            realm.recv()
+        else {
+            panic!("expected AltReachAddr");
+        };
+        assert_eq!(observed_addr.addr(), sock("[2001:4860::7]:55555"));
+        assert_eq!(issued_unix_secs, 1_700_000_777);
+        assert_eq!(hmac, [0x5A; 16]);
+
         // Client joins "alpharun" (different ASCII case) and receives 0xE4 + 0x04.
         let McpClient::JoinGame(join) = realm.recv() else { panic!("expected JoinGame") };
         realm.send(ms::JoinGameEndpoint {
@@ -860,7 +948,10 @@ fn session_caches_0xe5_and_propagates_region_and_host_metadata() {
 
     let ticket = RealmTicket { address: addr, startup: mc::Startup::default(), unique_name: "Hero".into() };
     let mut mcp = McpSession::connect(&ticket, &Config::new(addr)).unwrap();
+    assert!(!mcp.supports_regions());
+    assert_eq!(mcp.peer_addr(), Some(addr));
     mcp.char_logon("Hero").unwrap();
+    assert!(mcp.supports_regions());
     assert_eq!(mcp.regions_catalog().len(), 1);
     assert_eq!(mcp.regions_catalog()[0].region_id, "us-east");
     assert!(mcp.take_unsolicited().is_empty());
@@ -874,6 +965,7 @@ fn session_caches_0xe5_and_propagates_region_and_host_metadata() {
     let req_id = mcp.next_request_id();
     mcp.send_create_game_preference(req_id, Some("eu-west".into()), true, vec![("eu-west".into(), 19)])
         .unwrap();
+    mcp.register_alt_reach_addr(sock("[2001:4860::7]:55555"), 1_700_000_777, [0x5A; 16]).unwrap();
 
     let (_ticket, endpoint) = mcp.join_game_with_endpoint("alpharun", "").unwrap();
     assert_eq!(

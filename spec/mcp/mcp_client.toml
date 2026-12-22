@@ -82,6 +82,11 @@ switch-on = "opcode"
 [enums.realm_regions_client_kind]
 0 = "create_pref"
 1 = "request_catalog"
+2 = "alt_reach_addr"
+
+[enums.address_family]
+4 = "ipv4"
+6 = "ipv6"
 
 [types.startup]
 doc = "The realm ticket from SID_LOGONREALMEX without its address and port."
@@ -301,7 +306,7 @@ type = "create_game"
 if = "op == 2"
 
 [types.realm_regions]
-doc = "Optional gateway extension, version 1: game creation region preference (kind 0) or region catalog request (kind 1)."
+doc = "Optional gateway extension, version 1: game creation region preference (kind 0), region catalog request (kind 1), or attested alternate-family reach address (kind 2)."
 
 [[types.realm_regions.seq]]
 id = "version"
@@ -320,6 +325,36 @@ in-enum = true
 id = "create_pref"
 type = "realm_regions_create_pref"
 if = "kind == 0"
+
+[[types.realm_regions.seq]]
+id = "alt_reach_addr"
+type = "realm_regions_alt_reach_addr"
+if = "kind == 2"
+
+[[types.realm_regions_alt_reach_addr.seq]]
+id = "family"
+type = "u1"
+enum = "address_family"
+doc = "4 or 6."
+
+[types.realm_regions_alt_reach_addr.seq.valid]
+in-enum = true
+
+[[types.realm_regions_alt_reach_addr.seq]]
+id = "ip"
+size = 16
+
+[[types.realm_regions_alt_reach_addr.seq]]
+id = "port"
+type = "u2be"
+
+[[types.realm_regions_alt_reach_addr.seq]]
+id = "issued_unix_secs"
+type = "u8"
+
+[[types.realm_regions_alt_reach_addr.seq]]
+id = "hmac"
+size = 16
 
 [[types.realm_regions_create_pref.seq]]
 id = "request_id"

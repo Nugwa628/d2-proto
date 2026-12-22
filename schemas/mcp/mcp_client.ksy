@@ -187,7 +187,7 @@ types:
         type: create_game
         if: op == 2
   realm_regions:
-    doc: 'Optional gateway extension, version 1: game creation region preference (kind 0) or region catalog request (kind 1).'
+    doc: 'Optional gateway extension, version 1: game creation region preference (kind 0), region catalog request (kind 1), or attested alternate-family reach address (kind 2).'
     seq:
       - id: version
         type: u1
@@ -200,6 +200,25 @@ types:
       - id: create_pref
         type: realm_regions_create_pref
         if: kind == 0
+      - id: alt_reach_addr
+        type: realm_regions_alt_reach_addr
+        if: kind == 2
+  realm_regions_alt_reach_addr:
+    seq:
+      - id: family
+        type: u1
+        enum: address_family
+        doc: 4 or 6.
+        valid:
+          in-enum: true
+      - id: ip
+        size: 16
+      - id: port
+        type: u2be
+      - id: issued_unix_secs
+        type: u8
+      - id: hmac
+        size: 16
   realm_regions_create_pref:
     seq:
       - id: request_id
@@ -264,3 +283,7 @@ enums:
   realm_regions_client_kind:
     '0': create_pref
     '1': request_catalog
+    '2': alt_reach_addr
+  address_family:
+    '4': ipv4
+    '6': ipv6

@@ -38,10 +38,13 @@ pub use config::{
 pub use identity::Identity;
 pub use ping::{PingClient, PingServer};
 pub use reach::{
-    PUNCH_MAGIC, PUNCH_PACKET_LEN, PUNCH_VERSION, PunchConfig, PunchDirection, PunchOutcome, compute_punch_mac,
-    encode_punch_packet, is_punch_header, verify_punch_packet,
+    ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS, ECHO_KIND_REQ, ECHO_KIND_RESP, ECHO_MAGIC,
+    ECHO_REQ_LEN, ECHO_RESP_V4_LEN, ECHO_RESP_V6_LEN, ECHO_VERSION, PUNCH_MAGIC, PUNCH_PACKET_LEN, PUNCH_VERSION,
+    PunchConfig, PunchDirection, PunchOutcome, ReachEchoAttestation, compute_echo_hmac, compute_punch_mac,
+    decode_echo_request, decode_echo_response, encode_echo_request, encode_echo_response, encode_punch_packet,
+    is_punch_header, verify_echo_attestation, verify_punch_packet,
 };
-pub use socket::{PunchGuard, WatchedUdpSocket};
+pub use socket::{EchoGuard, PunchGuard, WatchedUdpSocket};
 pub use stream::{QuicRecvStream, QuicSendStream, QuicStream};
 pub use trust::{
     NodeCertAllowlist, NodeClientVerifier, build_client_tls_config, build_client_tls_config_with_client_auth,
@@ -331,6 +334,7 @@ pub(crate) struct EndpointShared {
     server: ServerCounters,
     /// Set on node endpoints (those with an allowlist).
     unwelcomed: OnceLock<Arc<UnwelcomedSlots>>,
+    reach_echo: Mutex<Option<Arc<socket::ReachEchoResponder>>>,
 }
 
 impl EndpointShared {
@@ -376,6 +380,9 @@ impl EndpointShared {
         } else {
             WatchedUdpSocket::bind_dual(addr)?
         };
+        if let Some(responder) = lock(&self.reach_echo).clone() {
+            socket.set_reach_echo_responder(Some(responder));
+        }
         let local = socket.local_addr()?;
         self.endpoint.rebind_abstract(Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>)?;
         let prev = std::mem::replace(&mut *lock(&self.socket), socket);
@@ -784,6 +791,7 @@ impl QuicEndpoint {
             tracked: Mutex::new(Vec::new()),
             server: ServerCounters::default(),
             unwelcomed: OnceLock::new(),
+            reach_echo: Mutex::new(None),
         });
         handle.spawn(watchdog(Arc::clone(&shared)));
         if !is_server {
@@ -1023,6 +1031,65 @@ impl QuicEndpoint {
     ) -> io::Result<PunchOutcome> {
         let socket = self.socket();
         self.handle.block_on(socket.punch_and_wait_async(peer, ticket_nonce, outbound_dir, config))
+    }
+
+    /// Enables stateless HMAC-attested `D2RC` reflexive echo responses on this endpoint (preserved across rebinds).
+    pub fn enable_reach_echo(&self, key: [u8; 32]) {
+        let _rebind = lock(&self.shared.rebind);
+        let responder = Arc::new(socket::ReachEchoResponder::new(key));
+        *lock(&self.shared.reach_echo) = Some(Arc::clone(&responder));
+        self.shared.current_socket().set_reach_echo_responder(Some(responder));
+    }
+
+    /// Sends up to three `D2RC` echo requests to `target` within `timeout` and returns the attested reflexive address.
+    pub fn probe_reach_echo(&self, target: SocketAddr, timeout: Duration) -> io::Result<ReachEchoAttestation> {
+        let socket = self.socket();
+        self.handle.block_on(socket.probe_reach_echo_async(target, timeout))
+    }
+
+    /// Probes up to two distinct alternate-family peers concurrently and returns the first valid `D2RC` attestation.
+    pub fn probe_alt_family_echo(
+        &self,
+        peers: &[SocketAddr],
+        current_is_ipv6: bool,
+        timeout: Duration,
+    ) -> Option<ReachEchoAttestation> {
+        let local = self.local_addr().ok()?;
+        let mut targets = Vec::with_capacity(2);
+        for &peer in peers {
+            let addr = crate::udp::canonical_addr(peer);
+            if addr.port() == 0 || addr.is_ipv6() == current_is_ipv6 {
+                continue;
+            }
+            if local.is_ipv4() && addr.is_ipv6() {
+                continue;
+            }
+            if !targets.contains(&addr) {
+                targets.push(addr);
+                if targets.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let socket = self.socket();
+        self.handle.block_on(async {
+            match targets.as_slice() {
+                [a] => socket.probe_reach_echo_async(*a, timeout).await.ok(),
+                [a, b] => {
+                    let mut f1 = pin!(socket.probe_reach_echo_async(*a, timeout));
+                    let mut f2 = pin!(socket.probe_reach_echo_async(*b, timeout));
+                    match race(f1.as_mut(), f2.as_mut()).await {
+                        Either::Left(Ok(att)) | Either::Right(Ok(att)) => Some(att),
+                        Either::Left(Err(_)) => f2.await.ok(),
+                        Either::Right(Err(_)) => f1.await.ok(),
+                    }
+                }
+                _ => None,
+            }
+        })
     }
 
     fn ping_future(
@@ -2010,5 +2077,246 @@ mod tests {
         let server_res = server_thread.join().unwrap().unwrap();
         assert!(matches!(client_res, PunchOutcome::PeerVerified { from, .. } if from == server_addr), "{client_res:?}");
         assert!(matches!(server_res, PunchOutcome::PeerVerified { from, .. } if from == client_v4), "{server_res:?}");
+    }
+
+    #[test]
+    fn simultaneous_ipv6_punch_and_wait_followed_by_quic_handshake() {
+        use std::io::{Read, Write};
+
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+        let (server, listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "[::]:0".parse().unwrap(),
+            identity,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("[::]:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+
+        let server_local = server.local_addr().unwrap();
+        let client_local = client.local_addr().unwrap();
+        if !server_local.is_ipv6() || !client_local.is_ipv6() {
+            return;
+        }
+
+        let server_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), server_local.port());
+        let client_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), client_local.port());
+        let nonce = b"shared-ipv6-punch-ticket-nonce!!";
+        let cfg = PunchConfig {
+            burst_count: 8,
+            interval: Duration::from_millis(200),
+            initial_delay: Duration::ZERO,
+        };
+
+        let server_ep = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || {
+            server_ep.punch_and_wait(client_addr, nonce, PunchDirection::NodeToClient, cfg)
+        });
+        let client_outcome = client.punch_and_wait(server_addr, nonce, PunchDirection::ClientToNode, cfg).unwrap();
+        let server_outcome = server_thread.join().unwrap().unwrap();
+
+        match client_outcome {
+            PunchOutcome::PeerVerified { from, packets_sent, elapsed } => {
+                assert!(matches!(from, SocketAddr::V6(_)), "expected IPv6 peer, got {from}");
+                assert_eq!(from, server_addr);
+                assert!(packets_sent >= 1);
+                assert!(elapsed < Duration::from_secs(1), "client should wake early: {elapsed:?}");
+            }
+            other => panic!("expected client PeerVerified, got {other:?}"),
+        }
+        match server_outcome {
+            PunchOutcome::PeerVerified { from, packets_sent, elapsed } => {
+                assert!(matches!(from, SocketAddr::V6(_)), "expected IPv6 peer, got {from}");
+                assert_eq!(from, client_addr);
+                assert!(packets_sent >= 1);
+                assert!(elapsed < Duration::from_secs(1), "server should wake early: {elapsed:?}");
+            }
+            other => panic!("expected server PeerVerified, got {other:?}"),
+        }
+
+        let conn = client.connect(server_addr, ALPN_GS, &trust, None).unwrap();
+        let mut client_stream = conn.open_bi().unwrap();
+        client_stream.write_all(b"after-v6-punch").unwrap();
+        let (mut server_stream, peer) = listener.accept().unwrap();
+        assert_eq!(crate::udp::canonical_addr(peer), client_addr);
+        let mut buf = [0u8; 14];
+        server_stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"after-v6-punch");
+    }
+
+    #[test]
+    fn ipv4_endpoint_punch_and_wait_fails_fast_for_ipv6_peer() {
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+        let cfg = PunchConfig {
+            burst_count: 8,
+            interval: Duration::from_millis(200),
+            initial_delay: Duration::from_millis(500),
+        };
+        let start = Instant::now();
+        let err = client
+            .punch_and_wait("[::1]:9".parse().unwrap(), b"v4-only-nonce", PunchDirection::ClientToNode, cfg)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(start.elapsed() < Duration::from_millis(200), "must fail fast, took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn dual_stack_reach_echo_works_for_ipv4_and_ipv6_alongside_active_quic_connection() {
+        use std::io::{Read, Write};
+
+        let key = [0xABu8; 32];
+        let identity = Identity::generate_self_signed(&["echo.test".to_owned()]).unwrap();
+        let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+        let (server, listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "[::]:0".parse().unwrap(),
+            identity,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        server.enable_reach_echo(key);
+
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("[::]:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+
+        let server_local = server.local_addr().unwrap();
+        let client_local = client.local_addr().unwrap();
+        let server_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), server_local.port());
+        let client_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), client_local.port());
+
+        let conn = client.connect(server_v4, ALPN_GS, &trust, None).unwrap();
+        let mut cstream = conn.open_bi().unwrap();
+        cstream.write_all(b"ping-before").unwrap();
+        let (mut sstream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 11];
+        sstream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping-before");
+
+        let att_v4 = client.probe_reach_echo(server_v4, Duration::from_secs(2)).unwrap();
+        assert_eq!(att_v4.observed_addr, client_v4);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(verify_echo_attestation(
+            &key,
+            &att_v4,
+            now,
+            ECHO_DEFAULT_MAX_AGE_SECS,
+            ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+        ));
+
+        if server_local.is_ipv6() && client_local.is_ipv6() {
+            let server_v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), server_local.port());
+            let client_v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), client_local.port());
+            let att_v6 = client.probe_reach_echo(server_v6, Duration::from_secs(2)).unwrap();
+            assert_eq!(att_v6.observed_addr, client_v6);
+            assert!(verify_echo_attestation(
+                &key,
+                &att_v6,
+                now,
+                ECHO_DEFAULT_MAX_AGE_SECS,
+                ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+            ));
+
+            let alt_from_v4 = client
+                .probe_alt_family_echo(&[server_v4, server_v6], false, Duration::from_secs(2))
+                .expect("alt IPv6 echo");
+            assert_eq!(alt_from_v4.observed_addr, client_v6);
+
+            let alt_from_v6 = client
+                .probe_alt_family_echo(&[server_v6, server_v4], true, Duration::from_secs(2))
+                .expect("alt IPv4 echo");
+            assert_eq!(alt_from_v6.observed_addr, client_v4);
+        }
+
+        cstream.write_all(b"ping-after!").unwrap();
+        sstream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping-after!");
+    }
+
+    #[test]
+    fn live_reach_echo_rate_limits_flood_and_v4_endpoint_fails_fast_for_v6() {
+        let key = [0xCDu8; 32];
+        let identity = Identity::generate_self_signed(&["echo.test".to_owned()]).unwrap();
+        let (server, _listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        server.enable_reach_echo(key);
+
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+
+        let start = Instant::now();
+        let err = client.probe_reach_echo("[::1]:9".parse().unwrap(), Duration::from_secs(2)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(start.elapsed() < Duration::from_millis(200), "must fail fast: {:?}", start.elapsed());
+        assert!(client.probe_alt_family_echo(&["[::1]:9".parse().unwrap()], false, Duration::from_secs(1)).is_none());
+
+        let server_addr = crate::udp::canonical_addr(server.local_addr().unwrap());
+        let raw_client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw_client.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+        let mut replies = 0usize;
+        for i in 0..12u8 {
+            let req = encode_echo_request([i; 12]);
+            raw_client.send_to(&req, server_addr).unwrap();
+            let mut buf = [0u8; 128];
+            if let Ok(n) = raw_client.recv(&mut buf)
+                && let Some((nonce, _)) = decode_echo_response(&buf[..n])
+                && nonce == [i; 12]
+            {
+                replies += 1;
+            }
+        }
+        assert_eq!(replies, 8, "per-IP rate limit must cap replies at 8 per 10s window");
+    }
+
+    #[test]
+    fn rebind_preserves_reach_echo_responder_and_rejects_link_local_echo_addrs() {
+        assert!(compute_echo_hmac(&[0x11; 32], "[fe80::1]:4000".parse().unwrap(), 1_700_000_000).is_none());
+        assert!(compute_echo_hmac(&[0x11; 32], SocketAddr::from(([169, 254, 1, 2], 4000)), 1_700_000_000).is_none());
+
+        let key = [0xEFu8; 32];
+        let identity = Identity::generate_self_signed(&["rebind-echo.test".to_owned()]).unwrap();
+        let (server, _listener) = QuicEndpoint::server(ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity,
+            vec![ALPN_GS.to_vec()],
+        ))
+        .unwrap();
+        server.enable_reach_echo(key);
+        server.rebind(None).unwrap();
+
+        let client = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+        let server_addr = crate::udp::canonical_addr(server.local_addr().unwrap());
+        let att = client.probe_reach_echo(server_addr, Duration::from_secs(2)).unwrap();
+        assert_eq!(att.observed_addr, crate::udp::canonical_addr(client.local_addr().unwrap()));
+        assert!(verify_echo_attestation(
+            &key,
+            &att,
+            att.issued_unix_secs,
+            ECHO_DEFAULT_MAX_AGE_SECS,
+            ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+        ));
     }
 }

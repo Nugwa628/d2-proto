@@ -136,6 +136,7 @@ pub const MAX_REGION_ID_LEN: usize = 16;
 pub const MAX_REGION_CATALOG_ENTRIES: usize = 32;
 pub const REALM_REGIONS_CLIENT_KIND_CREATE_PREF: u8 = 0;
 pub const REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG: u8 = 1;
+pub const REALM_REGIONS_CLIENT_KIND_ALT_REACH_ADDR: u8 = 2;
 pub const CREATE_PREF_FLAG_ALLOW_COMMUNITY: u8 = 0x01;
 
 /// Returns true when `id` is 1..=16 ASCII lowercase letters, digits, or hyphens.
@@ -202,7 +203,30 @@ pub(crate) fn read_utf8_u8(
     Ok(text.to_owned())
 }
 
-/// 0xE5, version 1: game creation region preference (kind 0) or catalog request (kind 1).
+fn check_alt_reach_addr(addr: crate::wire::SockAddr) -> WireResult<()> {
+    let socket = addr.addr();
+    let invalid = match socket {
+        std::net::SocketAddr::V4(v4) => {
+            let ip = v4.ip();
+            ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local()
+        }
+        std::net::SocketAddr::V6(v6) => {
+            let ip = v6.ip();
+            v6.flowinfo() != 0
+                || v6.scope_id() != 0
+                || ip.to_ipv4_mapped().is_some()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local()
+        }
+    };
+    if socket.port() == 0 || invalid {
+        return Err(WireError::InvalidValue { field: "observed_addr" });
+    }
+    Ok(())
+}
+
+/// 0xE5, version 1: game creation region preference (kind 0), catalog request (kind 1), or attested alternate-family reach address (kind 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealmRegions {
     CreateGamePreference {
@@ -212,6 +236,11 @@ pub enum RealmRegions {
         client_rtts: Vec<(String, u16)>,
     },
     RequestCatalog,
+    AltReachAddr {
+        observed_addr: crate::wire::SockAddr,
+        issued_unix_secs: u64,
+        hmac: [u8; 16],
+    },
 }
 
 impl Body for RealmRegions {
@@ -252,6 +281,14 @@ impl Body for RealmRegions {
                 w.u8(REALM_REGIONS_VERSION);
                 w.u8(REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG);
             }
+            Self::AltReachAddr { observed_addr, issued_unix_secs, hmac } => {
+                check_alt_reach_addr(*observed_addr)?;
+                w.u8(REALM_REGIONS_VERSION);
+                w.u8(REALM_REGIONS_CLIENT_KIND_ALT_REACH_ADDR);
+                observed_addr.encode(w)?;
+                w.u64(*issued_unix_secs);
+                w.bytes(hmac);
+            }
         }
         Ok(())
     }
@@ -290,6 +327,13 @@ impl Body for RealmRegions {
                 })
             }
             REALM_REGIONS_CLIENT_KIND_REQUEST_CATALOG => Ok(Self::RequestCatalog),
+            REALM_REGIONS_CLIENT_KIND_ALT_REACH_ADDR => {
+                let observed_addr = crate::wire::SockAddr::decode(r)?;
+                check_alt_reach_addr(observed_addr)?;
+                let issued_unix_secs = r.u64("issued_unix_secs")?;
+                let hmac = r.array("hmac")?;
+                Ok(Self::AltReachAddr { observed_addr, issued_unix_secs, hmac })
+            }
             _ => Err(WireError::InvalidValue { field: "kind" }),
         }
     }
@@ -468,5 +512,23 @@ mod ladder_tests {
         assert_eq!(ladder_type(false, false, Some(0)), 0x0a, "classic Amazon");
         assert_eq!(ladder_type(true, true, Some(6)), 0x1a, "expansion hardcore Assassin");
         assert_eq!(ladder_type(true, false, Some(5)), 0x21, "expansion Druid");
+    }
+
+    #[test]
+    fn alt_reach_addr_unit_round_trip() {
+        use super::{McpClient, RealmRegions};
+        use crate::wire::SockAddr;
+
+        for addr_str in ["198.51.100.7:41234", "[2001:4860::7]:51234"] {
+            let msg: McpClient = RealmRegions::AltReachAddr {
+                observed_addr: SockAddr(addr_str.parse().unwrap()),
+                issued_unix_secs: 1_700_000_111,
+                hmac: [0x3C; 16],
+            }
+            .into();
+            let body = msg.encode_body().unwrap();
+            assert_eq!(body.len(), 45);
+            assert_eq!(McpClient::decode(0xe5, &body).unwrap(), msg);
+        }
     }
 }

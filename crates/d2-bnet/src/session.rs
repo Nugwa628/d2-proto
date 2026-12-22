@@ -1628,6 +1628,7 @@ pub struct McpSession {
     pending_join_request: Option<u16>,
     /// Matching 0xE4 for `pending_join_request`; stale 0xE4 messages are dropped immediately.
     pending_join_endpoint: Option<ms::JoinGameEndpoint>,
+    regions_supported: bool,
     regions_catalog: Vec<ms::RegionBucket>,
     game_meta: Vec<ms::GameRegionMeta>,
     #[cfg(feature = "quic")]
@@ -1652,6 +1653,7 @@ impl McpSession {
             policy: config.policy,
             pending_join_request: None,
             pending_join_endpoint: None,
+            regions_supported: false,
             regions_catalog: Vec::new(),
             game_meta: Vec::new(),
             #[cfg(feature = "quic")]
@@ -1702,6 +1704,22 @@ impl McpSession {
     /// True when the session runs on a QUIC stream.
     pub fn is_quic(&self) -> bool {
         self.link.stream.is_quic()
+    }
+
+    /// The peer's current address, when available from the underlying stream.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.link.stream.peer_addr().ok()
+    }
+
+    /// The shared QUIC client endpoint associated with this session, if any.
+    #[cfg(feature = "quic")]
+    pub fn quic_endpoint(&self) -> Option<&Arc<QuicEndpoint>> {
+        self.quic_endpoint.as_ref()
+    }
+
+    /// True once the gateway has sent at least one `0xE5` realm-regions frame on this session.
+    pub fn supports_regions(&self) -> bool {
+        self.regions_supported
     }
 
     /// Finishes the send side and drains until peer EOF or `timeout` so final commands reach the gateway.
@@ -1796,10 +1814,28 @@ impl McpSession {
     }
 
     fn record_realm_regions(&mut self, regions: ms::RealmRegions) {
+        self.regions_supported = true;
         match regions {
             ms::RealmRegions::RegionsCatalog { regions } => self.regions_catalog = regions,
             ms::RealmRegions::GameMeta { entries } => self.game_meta = entries,
         }
+    }
+
+    /// Sends an 0xE5 AltReachAddr registering an HMAC-attested alternate-family reflexive address.
+    pub fn register_alt_reach_addr(
+        &mut self,
+        observed_addr: SocketAddr,
+        issued_unix_secs: u64,
+        hmac: [u8; 16],
+    ) -> RealmResult<()> {
+        self.send(
+            mc::RealmRegions::AltReachAddr {
+                observed_addr: crate::wire::SockAddr::from(observed_addr),
+                issued_unix_secs,
+                hmac,
+            }
+            .into(),
+        )
     }
 
     /// Sends an 0xE5 CreateGamePreference before the matching MCP_CREATEGAME request.
@@ -1825,12 +1861,10 @@ impl McpSession {
             let ms::McpServer::RealmRegions(reply) = self.wait_for_until(STEP, mc::REALM_REGIONS_ID, deadline)? else {
                 unreachable!()
             };
-            match reply {
-                ms::RealmRegions::RegionsCatalog { regions } => {
-                    self.regions_catalog = regions.clone();
-                    return Ok(regions);
-                }
-                ms::RealmRegions::GameMeta { entries } => self.game_meta = entries,
+            let is_catalog = matches!(reply, ms::RealmRegions::RegionsCatalog { .. });
+            self.record_realm_regions(reply);
+            if is_catalog {
+                return Ok(self.regions_catalog.clone());
             }
         }
         Err(RealmError::Timeout { step: STEP })
