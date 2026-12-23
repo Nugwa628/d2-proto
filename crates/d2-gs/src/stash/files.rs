@@ -1,6 +1,8 @@
 use super::{CHECKPOINT, CHUNK, CONTROL, Control, decode_control, invalid, io, wire};
 use crate::layout::d2r_stash_chunk::{D2rStashChunk as Chunk, Header};
+use crate::d2r::SAVE_VERSION;
 use crate::open_game::D2R_UPLOAD_LIMIT;
+use d2_save::d2r::{EXTENDED_VERSION, game_version};
 use d2_save::save_header::{MAGIC, checksum};
 use d2_save::stash::{SECTION_COUNT, Stash, sections, sections_any, sections_extended};
 
@@ -22,20 +24,25 @@ pub enum Update {
     Rewards { owner_id: u32, enabled: u8 },
 }
 
+const EDITION_OFFSET: usize = 0xf8;
+
+/// Whether a well-formed v105 or extended character of any edition is extended.
 fn check_character(bytes: &[u8]) -> io::Result<bool> {
-    if bytes.len() < 0xf9 || bytes.len() >= D2R_UPLOAD_LIMIT as usize || bytes[..4] != MAGIC
-        || bytes[0xf8] != 3
+    if bytes.len() <= EDITION_OFFSET || bytes.len() >= D2R_UPLOAD_LIMIT as usize || bytes[..4] != MAGIC
         || bytes[8..12] != (bytes.len() as u32).to_le_bytes()
         || bytes[12..16] != checksum(bytes).to_le_bytes()
     {
         return Err(invalid("invalid native paired character header, length or checksum"));
     }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    match version {
-        105 => Ok(false),
-        d2_save::d2r::EXTENDED_VERSION => Ok(true),
-        _ => Err(invalid("invalid native paired character header, length or checksum")),
+    let extended = match u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) {
+        SAVE_VERSION => false,
+        EXTENDED_VERSION => true,
+        _ => return Err(invalid("unsupported native paired character save version")),
+    };
+    if !matches!(bytes[EDITION_OFFSET], game_version::CLASSIC | game_version::EXPANSION | game_version::WARLOCK) {
+        return Err(invalid("unsupported native paired character edition"));
     }
+    Ok(extended)
 }
 
 fn file_frames(character: &[u8], stash: &[u8]) -> io::Result<Vec<Vec<u8>>> {

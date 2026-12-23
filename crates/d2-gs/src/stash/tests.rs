@@ -99,6 +99,38 @@ fn extended_paired_upload_initializes_extended_stash_and_rejects_mismatched_pair
     assert!(upload_frames(&character(1114), &Stash::empty_extended_bytes(), 0).is_err());
 }
 
+fn retag(save: &mut [u8], version: u32, edition: u8) {
+    save[4..8].copy_from_slice(&version.to_le_bytes());
+    save[0xf8] = edition;
+    let check = save_header::checksum(save);
+    save[12..16].copy_from_slice(&check.to_le_bytes());
+}
+
+#[test]
+fn every_edition_uploads_and_returns_as_a_pair_and_no_other() {
+    for (version, empty) in [(105, Stash::empty_bytes()), (d2_save::d2r::EXTENDED_VERSION, Stash::empty_extended_bytes())] {
+        let mut save = character(1114);
+        for edition in 1..=3 {
+            retag(&mut save, version, edition);
+            let mut upload = Upload::default();
+            let loaded = upload_frames(&save, &[], 0).unwrap().iter().find_map(|f| upload.push(f).unwrap()).unwrap();
+            assert_eq!((&loaded.character, &loaded.stash), (&save, &empty), "{version:#x}/{edition}");
+            let saved = Snapshot { generation: 1, final_save: true, ..loaded };
+            let mut inbox = Inbox::new(0);
+            let update = saved.frames().unwrap().iter().find_map(|f| inbox.push(f).unwrap());
+            assert_eq!(update, Some(Update::Snapshot(saved)), "{version:#x}/{edition}");
+        }
+        for edition in [0, 4, u8::MAX] {
+            retag(&mut save, version, edition);
+            let error = upload_frames(&save, &[], 0).unwrap_err().to_string();
+            assert_eq!(error, "unsupported native paired character edition", "{version:#x}/{edition}");
+        }
+    }
+    let mut save = character(1114);
+    retag(&mut save, 104, 2);
+    assert_eq!(upload_frames(&save, &[], 0).unwrap_err().to_string(), "unsupported native paired character save version");
+}
+
 #[test]
 fn corrupt_or_partial_upload_cannot_restart_or_complete() {
     let mut s = pair(1);
