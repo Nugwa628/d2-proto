@@ -109,7 +109,7 @@ fn classic_quality(q: &d2r::CompleteRestQualityData, data: &mut D2rItemData) -> 
         D::Magic(m) => C::Magic(classic::Magic { prefix: Some(m.prefix), suffix: Some(m.suffix) }),
         D::QualityRow(r) => C::QualityRow(classic::QualityRow { row: Some(r.row) }),
         D::Rare(r) => {
-            if r.affixes.len() > 6 {
+            if r.affixes.iter().skip(6).any(|a| a.affix.is_some()) {
                 data.extra_rare_affixes = r.affixes[6..].iter().map(|a| a.affix.map(u32::from)).collect();
             }
             C::Rare(classic::Rare {

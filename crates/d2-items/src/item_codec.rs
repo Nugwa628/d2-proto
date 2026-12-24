@@ -1076,6 +1076,10 @@ mod tests {
         assert_eq!(back, rare);
         assert_eq!(back_data, extra);
 
+        // The two slots are always written; empty ones are no data of their own.
+        let plain = d2r_from_item(&rare, &D2rItemData::default(), 0, 0x5844_0069, &ext_tables).unwrap();
+        assert_eq!(item_from_d2r(&plain, &ext_tables).unwrap(), (rare.clone(), D2rItemData::default()));
+
         // Vanilla rejects extended item codes, >8-bit rare names, and >6 rare affix slots.
         assert!(d2r_from_item(&rare, &extra, 0, 105, &vanilla_tables).is_err());
         let mut ext_code_only = wide_item(vec![Vec::new()]);
