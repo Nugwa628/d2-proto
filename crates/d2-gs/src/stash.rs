@@ -110,8 +110,8 @@ impl Slot {
     }
 
     fn wire(self) -> io::Result<wire::Slot> {
-        if self.tab != Tab::Materials
-            && (self.x >= 10 || self.y >= if self.tab == Tab::Backpack { 4 } else { 10 }) {
+        // Bags differ in height; the server checks each cell against its own grid.
+        if self.tab != Tab::Materials && (self.x >= 10 || self.y >= 10) {
             return Err(invalid("slot outside grid"));
         }
         Ok(wire::Slot { tab: self.tab.number()?, x: self.x, y: self.y })

@@ -44,6 +44,12 @@ pub const WIDE_STATES_VERSION: &str = "1.0.0";
 /// Fixed channel of [`WIDE_STATES`]; mod channels count up from 1.
 pub const WIDE_STATES_CHANNEL: u16 = u16::MAX;
 
+/// Reserved mod id: the host takes stash requests for bag rows past the fourth. An optional manifest entry that needs
+/// no answer; a host without it ends the session on such a request.
+pub const BAG_ROWS: &str = "core-bag-rows";
+const BAG_ROWS_VERSION: &str = "1.0.0";
+const BAG_ROWS_CHANNEL: u16 = u16::MAX - 1;
+
 fn invalid_data(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
@@ -228,6 +234,22 @@ impl ModManifest {
             required: false,
         });
         self
+    }
+
+    /// Tell the client that stash requests may name bag rows past the fourth.
+    #[must_use]
+    pub fn offering_bag_rows(mut self) -> Self {
+        self.mods.push(ModManifestEntry {
+            channel_id: BAG_ROWS_CHANNEL,
+            mod_id: BAG_ROWS.to_owned(),
+            min_version: BAG_ROWS_VERSION.to_owned(),
+            required: false,
+        });
+        self
+    }
+
+    pub fn offers_bag_rows(&self) -> bool {
+        self.mods.iter().any(|entry| entry.mod_id == BAG_ROWS && entry.channel_id == BAG_ROWS_CHANNEL)
     }
 
     pub fn offers_wide_states(&self) -> bool {

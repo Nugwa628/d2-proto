@@ -230,6 +230,7 @@ fn requests_are_canonical_and_have_stable_material_keys() {
     let req = |action| Request { action, nonce: 1, generation: 42 };
     for action in [
         Action::Move { from: material, to: pack, count: 4 },
+        Action::Move { from: Slot { y: 4, ..pack }, to: Slot { y: 5, ..pack }, count: 0 },
         Action::Deposit { from: pack }, Action::DepositAll,
         Action::Sort { tab: Tab::Shared(4) },
         Action::Gold { tab: Tab::Personal, amount: -1337 },
@@ -246,7 +247,7 @@ fn requests_are_canonical_and_have_stable_material_keys() {
     for action in [
         Action::Move { from: pack, to: material, count: 3 },
         Action::Gold { tab: Tab::Personal, amount: i32::MIN },
-        Action::Deposit { from: Slot { y: 4, ..pack } },
+        Action::Deposit { from: Slot { y: 10, ..pack } },
         Action::Sort { tab: Tab::Shared(5) },
     ] { assert!(req(action).encode().is_err()); }
 }

@@ -217,6 +217,20 @@ fn wide_states_need_an_offer_and_an_answer() {
     assert_eq!(answered.clone().answering_wide_states(&offer), answered, "answered once");
 }
 
+/// The offer needs no answer, so a client that does not know it still joins.
+#[test]
+fn bag_rows_are_an_offer_without_an_answer() {
+    assert!(!ModManifest::default().offering_wide_states().offers_bag_rows());
+    let offer = ModManifest::default().offering_wide_states().offering_bag_rows();
+    offer.validate().unwrap();
+    let read = ModManifest::decode(&offer.encode().unwrap()).unwrap();
+    assert!(read.offers_bag_rows() && read.offers_wide_states());
+    let handshake = ModHandshake::default().answering_wide_states(&read);
+    assert_eq!(handshake.mods.len(), 1);
+    assert!(validate_mod_handshake(&offer, &handshake).accepted);
+    assert!(validate_mod_handshake(&offer, &ModHandshake::default()).accepted);
+}
+
 #[test]
 fn mod_handshake_accepts_valid_mods_and_rejects_missing_or_outdated() {
     let manifest = ModManifest {

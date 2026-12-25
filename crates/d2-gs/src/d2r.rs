@@ -13,7 +13,7 @@ pub use crate::d2r_events::{
     decode_mod_message, encode_difficulty_scaling_request, encode_mod_message, frame_len,
 };
 pub use crate::d2r_mods::{
-    ClientModEntry, MAX_MOD_MANIFEST_ENTRIES, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_STRING_LEN,
+    BAG_ROWS, ClientModEntry, MAX_MOD_MANIFEST_ENTRIES, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_STRING_LEN,
     MOD_HANDSHAKE, MOD_MANIFEST, MOD_MESSAGE, MOD_REJECT, ModHandshake, ModManifest,
     ModManifestEntry, ModNegotiationError, ModReject, ModRejectIssue, ModRejectReason, SemVer, WIDE_STATES, WIDE_STATES_CHANNEL,
     WIDE_STATES_VERSION,
