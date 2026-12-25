@@ -1064,7 +1064,10 @@ fn decode_for_session(data: &[u8], profile: Option<crate::d2r::Profile>) -> io::
     if !profile.is_some_and(|p| p.supports(required)) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unnegotiated D2R event"));
     }
-    Ok(d2r::frame_len(data)?.map(|len| (WorldEvent::Other(opcode), len)))
+    Ok(d2r::frame_len(data)?.map(|len| match crate::unit_states::wide_state_header(&data[..len]) {
+        Some(_) => (WorldEvent::UnitState(data[..len].to_vec()), len),
+        None => (WorldEvent::Other(opcode), len),
+    }))
 }
 
 #[cfg(feature = "client")]
@@ -1167,7 +1170,7 @@ pub enum WorldEvent {
     /// Server messages 0x07 / 0x08: a room joins or leaves the client's room set (`area_state::RoomMessage`); feed
     /// `area_state::AreaState`.
     Room(crate::area_state::RoomMessage),
-    /// Server messages 0xA7 / 0xA8 / 0xA9 / 0xAA, raw and framed (`unit_states`). Decoding needs the installed send
+    /// Server messages 0xA7 / 0xA8 / 0xA9 / 0xAA and the 0xEC wide state message, raw and framed (`unit_states`). Decoding needs the installed send
     /// widths, so the receiver decodes them (`unit_states::decode_state_message`; the client's resistance feed).
     UnitState(Vec<u8>),
     /// Server message 0x7B (`skill_hotkeys::HotkeyPacket`): one server-confirmed skill hotkey slot; feed
@@ -3016,6 +3019,22 @@ fn d2r_events_require_their_own_negotiated_capability() {
         let with = Profile::new(93847, REQUIRED_CAPABILITIES | cap);
         assert_eq!(decode_for_session(&[op], Some(with)).unwrap(), None);
     }
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+fn a_wide_state_message_reaches_the_session_as_a_unit_state() {
+    use crate::d2r::*;
+    let profile = Some(Profile::new(95032, EXTENDED_CAPABILITIES));
+    let wide = crate::unit_states::StateMessage::On { unit_type: 0, unit_id: 7, state: 300 }
+        .encode_for_profile(d2_tables::DataProfile::D2r34Extended, |_| None)
+        .unwrap();
+    let mut stream = wide.clone();
+    stream.extend_from_slice(&[0xA7, 0]);
+    assert_eq!(decode_for_session(&stream, profile).unwrap(), Some((WorldEvent::UnitState(wide.clone()), wide.len())));
+    assert_eq!(decode_for_session(&wide[..wide.len() - 1], profile).unwrap(), None);
+    let other = encode_mod_message(3, &wide[5..]).unwrap();
+    assert_eq!(decode_for_session(&other, profile).unwrap(), Some((WorldEvent::Other(MOD_MESSAGE), other.len())));
 }
 
 #[cfg(all(test, feature = "client"))]

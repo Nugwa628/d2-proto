@@ -54,7 +54,7 @@ fn wide_parameter_widths(stat: u16) -> Option<SendWidth> {
 }
 
 struct Mastery {
-    state: u8,
+    state: u16,
     skill: i32,
     /// The item type row the mastery applies to.
     item_type: u32,
@@ -208,7 +208,7 @@ struct Installed {
     stat_ids: BTreeMap<String, u16>,
     item_types: BTreeMap<String, u32>,
     /// State id and `nosend` by name.
-    states: BTreeMap<String, (u8, bool)>,
+    states: BTreeMap<String, (u16, bool)>,
     skills: Table,
 }
 
@@ -235,7 +235,7 @@ impl Installed {
             .records()
             .iter()
             .map(|row| {
-                let id = u8::try_from(states_txt.int(row, "id")).unwrap();
+                let id = u16::try_from(states_txt.int(row, "id")).unwrap();
                 (states_txt.get(row, "state").to_string(), (id, states_txt.int(row, "nosend") == 1))
             })
             .collect();
@@ -265,7 +265,7 @@ impl Installed {
 
 /// One passive state: its id, class and the stat ids and parameters of its list.
 struct PassiveState {
-    state: u8,
+    state: u16,
     class: String,
     skill: i32,
     stats: Vec<(u16, u32)>,
@@ -317,7 +317,7 @@ fn installed_passive_and_alignment_states_round_trip() {
     eprintln!("{} sent passive states", passive.len());
     let alignment = t.stat_ids["alignment"];
     let (alignment_state, _) = t.states["alignment"];
-    let mut snapshots: BTreeMap<String, Vec<(u8, Option<Vec<StateStat>>)>> = BTreeMap::new();
+    let mut snapshots: BTreeMap<String, Vec<(u16, Option<Vec<StateStat>>)>> = BTreeMap::new();
     for p in &passive {
         for low in [false, true] {
             let stats: Vec<_> = p

@@ -15,7 +15,8 @@ pub use crate::d2r_events::{
 pub use crate::d2r_mods::{
     ClientModEntry, MAX_MOD_MANIFEST_ENTRIES, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_STRING_LEN,
     MOD_HANDSHAKE, MOD_MANIFEST, MOD_MESSAGE, MOD_REJECT, ModHandshake, ModManifest,
-    ModManifestEntry, ModNegotiationError, ModReject, ModRejectIssue, ModRejectReason, SemVer,
+    ModManifestEntry, ModNegotiationError, ModReject, ModRejectIssue, ModRejectReason, SemVer, WIDE_STATES, WIDE_STATES_CHANNEL,
+    WIDE_STATES_VERSION,
     compare_semver, validate_mod_handshake, version_satisfies_min,
 };
 pub use crate::d2r_proof::{
@@ -511,7 +512,7 @@ fn negotiate_client_mod_blocks<S: Read + Write>(
     build_handshake: impl FnOnce(&ModManifest) -> ModHandshake,
 ) -> Result<ModManifest, ModNegotiationError> {
     let manifest = ModManifest::read_from(stream)?;
-    let handshake = build_handshake(&manifest);
+    let handshake = build_handshake(&manifest).answering_wide_states(&manifest);
     stream.write_all(&handshake.encode()?)?;
     stream.flush()?;
     let outcome = ModReject::read_from(stream)?;

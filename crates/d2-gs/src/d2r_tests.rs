@@ -198,6 +198,25 @@ fn malformed_and_classic_profiles_never_negotiate() {
     assert!(conn.output.is_empty());
 }
 
+/// An older client answers from its installed mods only; an older host has no wide entry in its manifest.
+#[test]
+fn wide_states_need_an_offer_and_an_answer() {
+    let plain = ModManifest::default();
+    let offer = ModManifest::default().offering_wide_states();
+    offer.validate().unwrap();
+    let old_client = ModHandshake::default();
+    for (manifest, updated_client, wide) in [(&offer, true, true), (&offer, false, false), (&plain, true, false), (&plain, false, false)] {
+        let handshake = if updated_client { old_client.clone().answering_wide_states(manifest) } else { old_client.clone() };
+        assert!(validate_mod_handshake(manifest, &handshake).accepted);
+        assert_eq!(handshake.accepts_wide_states(), wide);
+        if !wide {
+            assert_eq!(handshake.encode().unwrap(), old_client.encode().unwrap(), "the answer is byte for byte the old one");
+        }
+    }
+    let answered = old_client.answering_wide_states(&offer);
+    assert_eq!(answered.clone().answering_wide_states(&offer), answered, "answered once");
+}
+
 #[test]
 fn mod_handshake_accepts_valid_mods_and_rejects_missing_or_outdated() {
     let manifest = ModManifest {

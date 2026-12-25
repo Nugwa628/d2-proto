@@ -1642,7 +1642,7 @@ pub fn decode_s2c_frame_to_bin_with_tables(
                             states
                                 .into_iter()
                                 .map(|(state, list)| DecodedUnitState {
-                                    state,
+                                    state: state as u8,
                                     stats: list.map(|s| s.into_iter().map(Into::into).collect()),
                                 })
                                 .collect::<Vec<_>>(),
@@ -1746,7 +1746,7 @@ pub fn encode_s2c_bytes_from_bin_with_tables(
                 let msg = StateMessage::Set {
                     unit_type: pkt.unit_type,
                     unit_id: pkt.unit_id,
-                    state: pkt.state,
+                    state: u16::from(pkt.state),
                     stats: stats.into_iter().map(Into::into).collect(),
                 }
                 .to_server_message_for_profile(tables.data_profile(), |id| tables.state_stat_width(id))
@@ -1770,7 +1770,7 @@ pub fn encode_s2c_bytes_from_bin_with_tables(
                     .into_iter()
                     .map(|entry| {
                         (
-                            entry.state,
+                            u16::from(entry.state),
                             entry.stats.map(|s| s.into_iter().map(Into::into).collect()),
                         )
                     })
