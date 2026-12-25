@@ -603,7 +603,7 @@ pub fn encode_s2c_json_with_tables(
                 let decoded: Vec<DecodedUnitState> = states
                     .into_iter()
                     .map(|(state, list)| DecodedUnitState {
-                        state,
+                        state: state as u8,
                         stats: list.map(|s| s.into_iter().map(Into::into).collect()),
                     })
                     .collect();
@@ -705,7 +705,7 @@ fn reencode_s2c_bitstreams(value: &mut Value, tables: &dyn ModPacketTables) -> R
                 .get("state")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "0xA8 SetState missing state".to_owned())?
-                as u8;
+                as u16;
             let msg = StateMessage::Set {
                 unit_type,
                 unit_id,
@@ -742,7 +742,7 @@ fn reencode_s2c_bitstreams(value: &mut Value, tables: &dyn ModPacketTables) -> R
                 .into_iter()
                 .map(|entry| {
                     (
-                        entry.state,
+                        u16::from(entry.state),
                         entry.stats.map(|s| s.into_iter().map(Into::into).collect()),
                     )
                 })

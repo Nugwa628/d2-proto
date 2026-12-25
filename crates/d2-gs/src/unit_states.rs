@@ -15,6 +15,10 @@
 //!   value to `Send Bits` (signed range when `Signed`), so a received value is the clamped one.
 //! - The `*_for_profile` entry points take a [`DataProfile`]: the extended profile uses 10-bit stat ids closed by
 //!   0x3FF. The plain entry points are the vanilla profile (9 bits, 0x1FF).
+//! - States from 255 up do not fit that byte. Peers that both name [`WIDE_STATES`](crate::d2r::WIDE_STATES) in the mod
+//!   handshake carry them one by one in a 0xEC mod message on [`WIDE_STATES_CHANNEL`](crate::d2r::WIDE_STATES_CHANNEL):
+//!   `[0xA7 | 0xA8 | 0xA9, unit type, unit id u32, state u16, stream (0xA8 only)]`. After a 0xAA each wide state of the
+//!   unit follows as its own message.
 //! - The world schema (`spec/d2gs/server_world.toml`) lists 0xA8 and 0xAA with the length byte after five bytes.
 //!
 //! Every stat width comes from the installed itemstatcost.txt through the caller ([`SendWidth`]). A stat id without a
@@ -36,7 +40,12 @@ use crate::d2gs_messages::{ServerMessage, s2c};
 #[cfg(any(feature = "client", feature = "server"))]
 const STATE_LIST_END: u8 = 0xFF;
 #[cfg(any(feature = "client", feature = "server"))]
+const WIDE_HEADER_LEN: usize = 8;
+#[cfg(any(feature = "client", feature = "server"))]
 use d2_tables::DataProfile;
+
+/// One past the highest state number a game can hold.
+pub const STATE_LIMIT: u16 = 512;
 
 /// itemstatcost.txt `Send Bits`, `Send Param Bits` and `Signed` of one stat.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -58,13 +67,13 @@ pub struct StateStat {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StateMessage {
     /// 0xA7
-    On { unit_type: u8, unit_id: u32, state: u8 },
+    On { unit_type: u8, unit_id: u32, state: u16 },
     /// 0xA8
-    Set { unit_type: u8, unit_id: u32, state: u8, stats: Vec<StateStat> },
+    Set { unit_type: u8, unit_id: u32, state: u16, stats: Vec<StateStat> },
     /// 0xA9
-    Off { unit_type: u8, unit_id: u32, state: u8 },
+    Off { unit_type: u8, unit_id: u32, state: u16 },
     /// 0xAA: every state, `None` = no stat list.
-    All { unit_type: u8, unit_id: u32, states: Vec<(u8, Option<Vec<StateStat>>)> },
+    All { unit_type: u8, unit_id: u32, states: Vec<(u16, Option<Vec<StateStat>>)> },
 }
 
 impl StateMessage {
@@ -99,12 +108,12 @@ impl StateMessage {
             Self::On { state, .. } => ServerMessage::DelayedState(s2c::DelayedState {
                 unit_type,
                 unit_id,
-                state: *state,
+                state: narrow(*state)?,
             }),
             Self::Off { state, .. } => ServerMessage::EndState(s2c::EndState {
                 unit_type,
                 unit_id,
-                state: *state,
+                state: narrow(*state)?,
             }),
             Self::Set { state, stats, .. } => {
                 let mut out = StateWriter::new(8);
@@ -112,17 +121,14 @@ impl StateMessage {
                 ServerMessage::SetState(s2c::SetState {
                     unit_type,
                     unit_id,
-                    state: *state,
+                    state: narrow(*state)?,
                     stats: out.bytes,
                 })
             }
             Self::All { states, .. } => {
                 let mut out = StateWriter::new(7);
                 for (state, stats) in states {
-                    if *state == STATE_LIST_END {
-                        return Err(StateError::ReservedState);
-                    }
-                    out.write(u32::from(*state), 8)?;
+                    out.write(u32::from(narrow(*state)?), 8)?;
                     out.write(u32::from(stats.is_some()), 1)?;
                     if let Some(stats) = stats {
                         out.stat_list(stats, profile, &width)?;
@@ -137,6 +143,77 @@ impl StateMessage {
             }
         })
     }
+
+    /// The bytes to send: the ordinary message, or the wide form for a state its byte cannot name.
+    /// The receiver must have accepted [`WIDE_STATES`](crate::d2r::WIDE_STATES) for the wide form.
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub fn encode_for_profile(
+        &self,
+        profile: DataProfile,
+        width: impl Fn(u16) -> Option<SendWidth>,
+    ) -> Result<Vec<u8>, StateError> {
+        let (op, state, stats) = match self {
+            Self::On { state, .. } => (0xA7, *state, None),
+            Self::Set { state, stats, .. } => (0xA8, *state, Some(stats)),
+            Self::Off { state, .. } => (0xA9, *state, None),
+            Self::All { .. } => return Ok(self.to_server_message_for_profile(profile, width)?.encode()),
+        };
+        if state < u16::from(STATE_LIST_END) {
+            return Ok(self.to_server_message_for_profile(profile, width)?.encode());
+        }
+        let (unit_type, unit_id) = self.unit();
+        let mut payload = vec![op, unit_type];
+        payload.extend_from_slice(&unit_id.to_le_bytes());
+        payload.extend_from_slice(&state.to_le_bytes());
+        if let Some(stats) = stats {
+            let mut out = StateWriter::new(WIDE_HEADER_LEN);
+            out.stat_list(stats, profile, &width)?;
+            payload.extend_from_slice(&out.bytes);
+        }
+        crate::d2r::encode_mod_message(crate::d2r::WIDE_STATES_CHANNEL, &payload).map_err(|_| StateError::PacketTooLong)
+    }
+}
+
+/// `state` as the byte of the ordinary messages, which reserve 0xFF.
+#[cfg(any(feature = "client", feature = "server"))]
+fn narrow(state: u16) -> Result<u8, StateError> {
+    u8::try_from(state).ok().filter(|&state| state != STATE_LIST_END).ok_or(StateError::ReservedState)
+}
+
+/// The fixed fields of a wide state message (`frame` = the whole 0xEC message).
+#[cfg(any(feature = "client", feature = "server"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WideStateHeader {
+    /// 0xA7, 0xA8 or 0xA9.
+    pub opcode: u8,
+    pub unit_type: u8,
+    pub unit_id: u32,
+    pub state: u16,
+}
+
+/// Splits a wide state message into its header, stat stream and length; `None` for any other bytes.
+#[cfg(any(feature = "client", feature = "server"))]
+fn split_wide_state(data: &[u8]) -> Option<(WideStateHeader, &[u8], usize)> {
+    let head: &[u8; 5] = data.first_chunk()?;
+    let (channel, len) = (u16::from_le_bytes([head[1], head[2]]), usize::from(u16::from_le_bytes([head[3], head[4]])));
+    if head[0] != crate::d2r::MOD_MESSAGE || channel != crate::d2r::WIDE_STATES_CHANNEL {
+        return None;
+    }
+    let payload = data.get(5..5 + len)?;
+    let (h, stream) = payload.split_first_chunk::<WIDE_HEADER_LEN>()?;
+    let header = WideStateHeader {
+        opcode: h[0],
+        unit_type: h[1],
+        unit_id: u32::from_le_bytes([h[2], h[3], h[4], h[5]]),
+        state: u16::from_le_bytes([h[6], h[7]]),
+    };
+    (matches!(h[0], 0xA7..=0xA9) && header.state >= u16::from(STATE_LIST_END)).then_some((header, stream, 5 + len))
+}
+
+/// The header of a complete wide state message, readable without the stat widths.
+#[cfg(any(feature = "client", feature = "server"))]
+pub fn wide_state_header(frame: &[u8]) -> Option<WideStateHeader> {
+    split_wide_state(frame).filter(|&(_, _, length)| length == frame.len()).map(|(header, ..)| header)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,7 +244,7 @@ impl fmt::Display for StateError {
             StateError::UnknownWidth(s) => write!(f, "stat {s} has no known send width"),
             StateError::Width(s) => write!(f, "stat {s} send width above 32 bits"),
             StateError::Truncated => write!(f, "state stat stream ended early"),
-            StateError::ReservedState => write!(f, "state 0xff is the state-list terminator"),
+            StateError::ReservedState => write!(f, "states from 255 up need the wide state message"),
             StateError::InvalidStat(s) => write!(f, "stat {s} cannot be written as a stat-list id"),
             StateError::StatOutOfRange(s) => {
                 write!(f, "stat {s} value or parameter exceeds its send width")
@@ -201,7 +278,7 @@ pub fn decode_state_message_for_profile(
     match op {
         0xA7 | 0xA9 => {
             head(7)?;
-            let (unit_type, unit_id, state) = (data[1], id(data), data[6]);
+            let (unit_type, unit_id, state) = (data[1], id(data), u16::from(data[6]));
             Ok((if op == 0xA7 { StateMessage::On { unit_type, unit_id, state } } else { StateMessage::Off { unit_type, unit_id, state } }, 7))
         }
         0xA8 | 0xAA => {
@@ -215,7 +292,7 @@ pub fn decode_state_message_for_profile(
             let (unit_type, unit_id) = (data[1], id(data));
             let mut r = Bits { data: &data[start..usize::from(size)], pos: 0 };
             let message = if op == 0xA8 {
-                StateMessage::Set { unit_type, unit_id, state: data[7], stats: read_list(&mut r, profile, &width)? }
+                StateMessage::Set { unit_type, unit_id, state: u16::from(data[7]), stats: read_list(&mut r, profile, &width)? }
             } else {
                 let mut states = Vec::new();
                 loop {
@@ -224,11 +301,21 @@ pub fn decode_state_message_for_profile(
                         break;
                     }
                     let stats = if r.read(1).ok_or(StateError::Truncated)? == 1 { Some(read_list(&mut r, profile, &width)?) } else { None };
-                    states.push((state, stats));
+                    states.push((u16::from(state), stats));
                 }
                 StateMessage::All { unit_type, unit_id, states }
             };
             Ok((message, usize::from(size)))
+        }
+        crate::d2r::MOD_MESSAGE => {
+            let (WideStateHeader { opcode, unit_type, unit_id, state }, stream, length) =
+                split_wide_state(data).ok_or(StateError::NotAStateMessage(op))?;
+            let message = match opcode {
+                0xA7 => StateMessage::On { unit_type, unit_id, state },
+                0xA9 => StateMessage::Off { unit_type, unit_id, state },
+                _ => StateMessage::Set { unit_type, unit_id, state, stats: read_list(&mut Bits { data: stream, pos: 0 }, profile, &width)? },
+            };
+            Ok((message, length))
         }
         _ => Err(StateError::NotAStateMessage(op)),
     }
@@ -354,7 +441,7 @@ impl Bits<'_> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UnitStates {
     unit: Option<(u8, u32)>,
-    states: BTreeMap<u8, Vec<StateStat>>,
+    states: BTreeMap<u16, Vec<StateStat>>,
     known: bool,
 }
 
@@ -398,7 +485,7 @@ impl UnitStates {
 
     /// `None` until the state observation is complete. `Some(None)` confirms absence.
     /// A present state with an empty slice has no reported stat value.
-    pub fn observe_state(&self, state: u8) -> Option<Option<&[StateStat]>> {
+    pub fn observe_state(&self, state: u16) -> Option<Option<&[StateStat]>> {
         self.known.then(|| self.states.get(&state).map(Vec::as_slice))
     }
 
@@ -407,7 +494,7 @@ impl UnitStates {
         self.unit
     }
 
-    pub fn has(&self, state: u8) -> bool {
+    pub fn has(&self, state: u16) -> bool {
         self.states.contains_key(&state)
     }
 }
@@ -560,7 +647,7 @@ mod tests {
         let reserved_state = StateMessage::All {
             unit_type: 0,
             unit_id: 1,
-            states: vec![(STATE_LIST_END, None)],
+            states: vec![(u16::from(STATE_LIST_END), None)],
         };
         assert_eq!(
             reserved_state.to_server_message(width),
@@ -604,6 +691,57 @@ mod tests {
             decode_state_message_for_profile(&next, EXTENDED, wide_width),
             Ok((message, bytes.len()))
         );
+    }
+
+    #[test]
+    fn states_from_255_travel_in_the_wide_message() {
+        let (unit_type, unit_id) = (1, 0x4433_2211);
+        let on = StateMessage::On { unit_type, unit_id, state: 255 };
+        assert_eq!(
+            on.encode_for_profile(EXTENDED, wide_width).unwrap(),
+            [0xEC, 0xFF, 0xFF, 8, 0, 0xA7, 1, 0x11, 0x22, 0x33, 0x44, 0xFF, 0]
+        );
+        for state in [255, 256, 313, 511] {
+            for message in [
+                StateMessage::On { unit_type, unit_id, state },
+                StateMessage::Set { unit_type, unit_id, state, stats: wide_stats() },
+                StateMessage::Set { unit_type, unit_id, state, stats: vec![] },
+                StateMessage::Off { unit_type, unit_id, state },
+            ] {
+                assert_eq!(message.to_server_message_for_profile(EXTENDED, wide_width), Err(StateError::ReservedState));
+                let bytes = message.encode_for_profile(EXTENDED, wide_width).unwrap();
+                assert_eq!(crate::d2r::frame_len(&bytes).unwrap(), Some(bytes.len()));
+                let header = wide_state_header(&bytes).unwrap();
+                assert_eq!((header.unit_type, header.unit_id, header.state), (unit_type, unit_id, state));
+                let mut next = bytes.clone();
+                next.push(0xEE);
+                assert_eq!(decode_state_message_for_profile(&next, EXTENDED, wide_width), Ok((message, bytes.len())));
+                assert_eq!(decode_state_message_for_profile(&bytes[..bytes.len() - 1], EXTENDED, wide_width), Err(StateError::NotAStateMessage(0xEC)));
+            }
+        }
+    }
+
+    #[test]
+    fn states_a_byte_can_name_keep_their_ordinary_bytes() {
+        for state in [0, 83, 254] {
+            let message = StateMessage::Set { unit_type: 0, unit_id: 7, state, stats: wide_stats() };
+            let ordinary = message.to_server_message_for_profile(EXTENDED, wide_width).unwrap().encode();
+            assert_eq!(message.encode_for_profile(EXTENDED, wide_width), Ok(ordinary));
+        }
+        let low = crate::d2r::encode_mod_message(crate::d2r::WIDE_STATES_CHANNEL, &[0xA7, 0, 7, 0, 0, 0, 254, 0]).unwrap();
+        assert_eq!(wide_state_header(&low), None, "a state with an ordinary message never uses the wide one");
+        let other = crate::d2r::encode_mod_message(1, &[0xA7, 0, 7, 0, 0, 0, 44, 1]).unwrap();
+        assert_eq!(wide_state_header(&other), None, "another mod's channel");
+    }
+
+    #[test]
+    fn a_full_list_replaces_the_wide_states_too() {
+        let mut t = UnitStates::new(0, 7);
+        t.apply(&StateMessage::All { unit_type: 0, unit_id: 7, states: vec![(9, None)] });
+        t.apply(&StateMessage::On { unit_type: 0, unit_id: 7, state: 300 });
+        assert!(t.has(300) && !t.has(44));
+        t.apply(&StateMessage::All { unit_type: 0, unit_id: 7, states: vec![(9, None)] });
+        assert!(!t.has(300));
     }
 
     #[test]

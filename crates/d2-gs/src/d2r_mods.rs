@@ -37,6 +37,13 @@ pub const MAX_REJECT_MESSAGE_LEN: usize = 512;
 /// Maximum payload bytes carried by a single `0xEC` ModMessage frame (16 KiB).
 pub const MAX_MOD_MESSAGE_PAYLOAD: usize = 16 * 1024;
 
+/// Reserved mod id: the peers understand unit states from 255 up ([`crate::unit_states`]). An optional manifest
+/// entry the host adds; a client that does not know it leaves it out of its handshake and never gets a wide state.
+pub const WIDE_STATES: &str = "core-wide-states";
+pub const WIDE_STATES_VERSION: &str = "1.0.0";
+/// Fixed channel of [`WIDE_STATES`]; mod channels count up from 1.
+pub const WIDE_STATES_CHANNEL: u16 = u16::MAX;
+
 fn invalid_data(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
@@ -211,6 +218,22 @@ pub struct ModManifest {
 }
 
 impl ModManifest {
+    /// Offer wide unit states to the client. The host sends them only when [`ModHandshake::accepts_wide_states`].
+    #[must_use]
+    pub fn offering_wide_states(mut self) -> Self {
+        self.mods.push(ModManifestEntry {
+            channel_id: WIDE_STATES_CHANNEL,
+            mod_id: WIDE_STATES.to_owned(),
+            min_version: WIDE_STATES_VERSION.to_owned(),
+            required: false,
+        });
+        self
+    }
+
+    pub fn offers_wide_states(&self) -> bool {
+        self.mods.iter().any(|entry| entry.mod_id == WIDE_STATES && entry.channel_id == WIDE_STATES_CHANNEL)
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.mods.len() > MAX_MOD_MANIFEST_ENTRIES {
             return Err(invalid_input("too many entries in ModManifest"));
@@ -344,6 +367,18 @@ pub struct ModHandshake {
 }
 
 impl ModHandshake {
+    pub fn accepts_wide_states(&self) -> bool {
+        self.mods.iter().any(|entry| entry.mod_id == WIDE_STATES)
+    }
+
+    /// Accept wide unit states when `manifest` offers them.
+    pub(crate) fn answering_wide_states(mut self, manifest: &ModManifest) -> Self {
+        if manifest.offers_wide_states() && !self.accepts_wide_states() {
+            self.mods.push(ClientModEntry { mod_id: WIDE_STATES.to_owned(), version: WIDE_STATES_VERSION.to_owned() });
+        }
+        self
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.mods.len() > MAX_MOD_MANIFEST_ENTRIES {
             return Err(invalid_input("too many entries in ModHandshake"));
