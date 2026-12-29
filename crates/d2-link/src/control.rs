@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use d2_realm::{GsEndpoint, decode_gs_endpoint, encode_gs_endpoint};
-use d2_tickets::{KeyState, PublicKeyEntry, encode_node_id};
+use d2_tickets::{KeyState, PublicKeyEntry, SeatGrant, encode_node_id};
 
 use crate::wire::{Reader, Writer, invalid, wire_enum};
 use crate::{LINK_PROTOCOL_VERSION, LinkError, LinkResult, MAX_CONTROL_FRAME_LEN, ZERO_GROUP_ID};
@@ -30,6 +30,7 @@ pub mod frame_type {
     pub const GAME_ABORT: u16 = 0x0010;
     pub const SEAT_CLAIM: u16 = 0x0011;
     pub const SEAT_ABORT: u16 = 0x0012;
+    pub const SEAT_TAKE_DEVICE: u16 = 0x0013;
     pub const WELCOME: u16 = 0x0081;
     pub const REFUSED: u16 = 0x0082;
     pub const HEARTBEAT_ACK: u16 = 0x0083;
@@ -47,7 +48,12 @@ pub mod frame_type {
     pub const SEAT_CLAIM_ACK: u16 = 0x0091;
     pub const SEAT_ABORT_ACK: u16 = 0x0092;
     pub const PUNCH_HINT: u16 = 0x0093;
+    pub const CLASSIC_SEAT_OFFER: u16 = 0x0094;
 }
+
+/// A bit of [`Hello::edition_mask`] that is no edition: the node takes `ClassicSeatOffer` and sends `SeatTakeDevice`.
+/// Older hubs only test the mask against their own editions and so ignore it.
+pub const EDITION_MASK_CLASSIC_SEATS: u16 = 0x8000;
 
 /// The `Request.kind` the gateway uses to ask a node to create a game; the payload is a [`CreateGameRequest`].
 pub const REQUEST_KIND_CREATE_GAME: u16 = 1;
@@ -321,6 +327,7 @@ pub struct Hello {
     pub protocol: u32,
     pub data_hash: [u8; 32],
     pub manifest: [u8; 32],
+    /// Edition bits, and [`EDITION_MASK_CLASSIC_SEATS`].
     pub edition_mask: u16,
     pub boot_id: [u8; 16],
     pub hello_nonce: [u8; 16],
@@ -334,6 +341,16 @@ pub struct Hello {
 }
 
 impl Hello {
+    /// Whether the node announced the classic seat frames; without it the hub sends none.
+    pub fn accepts_classic_seats(&self) -> bool {
+        self.edition_mask & EDITION_MASK_CLASSIC_SEATS != 0
+    }
+
+    /// The edition bits alone.
+    pub fn editions(&self) -> u16 {
+        self.edition_mask & !EDITION_MASK_CLASSIC_SEATS
+    }
+
     fn put(&self, w: &mut Writer) -> LinkResult<()> {
         if self.version != LINK_PROTOCOL_VERSION {
             return invalid("unsupported hello version");
@@ -603,6 +620,62 @@ pub struct SeatOffer {
     pub ticket_nonce_hash: [u8; 32],
 }
 
+impl SeatOffer {
+    fn put(&self, w: &mut Writer) -> LinkResult<()> {
+        w.u64(self.lease_id);
+        w.u64(self.lease_epoch);
+        w.u64(self.game_uid);
+        w.u16(self.request_id);
+        w.u64(self.offer_expires_hub_ms);
+        w.raw(&self.account_ref);
+        w.raw(&self.identity_ref);
+        w.str8(&self.account)?;
+        w.str8(&self.character)?;
+        w.u8(self.edition);
+        w.u8(self.mode_flags);
+        w.bool(self.requires_stash);
+        w.raw(&self.ticket_nonce_hash);
+        Ok(())
+    }
+
+    fn get(r: &mut Reader<'_>) -> LinkResult<Self> {
+        Ok(Self {
+            lease_id: r.u64()?,
+            lease_epoch: r.u64()?,
+            game_uid: r.u64()?,
+            request_id: r.u16()?,
+            offer_expires_hub_ms: r.u64()?,
+            account_ref: r.array()?,
+            identity_ref: r.array()?,
+            account: r.str8()?,
+            character: r.str8()?,
+            edition: r.u8()?,
+            mode_flags: r.u8()?,
+            requires_stash: r.bool()?,
+            ticket_nonce_hash: r.array()?,
+        })
+    }
+}
+
+/// A seat for a 1.14d client, with the same grant as in its v2 ticket. Only for a node that announced
+/// [`EDITION_MASK_CLASSIC_SEATS`]; answered by `SeatOfferAck`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassicSeatOffer {
+    pub offer: SeatOffer,
+    pub grant: SeatGrant,
+}
+
+/// The take of a seat that was proved with a device key. It carries no entitlements: the hub has them in its lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatTakeDevice {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub attempt_id: [u8; 16],
+    pub identity_ref: [u8; 16],
+    pub device_key: [u8; 32],
+    pub negotiated_manifest: [u8; 32],
+}
+
 /// Hub-to-node D7 UDP hole-punch hint keyed by `ticket_nonce_hash` (`SHA-256(ticket.nonce)`).
 ///
 /// `Debug` redacts `ticket_nonce_hash` because it serves as the `D2PN` punch authentication key.
@@ -676,6 +749,7 @@ pub enum ControlFrame {
     Request(RpcBody),
     Reply(RpcBody),
     SeatOffer(SeatOffer),
+    ClassicSeatOffer(ClassicSeatOffer),
     SeatOfferAck {
         lease_id: u64,
         lease_epoch: u64,
@@ -701,6 +775,8 @@ pub enum ControlFrame {
         entitlements: u32,
         negotiated_manifest: [u8; 32],
     },
+    /// As `SeatTake`, for a seat proved with a device key; answered by `SeatTakeAck`.
+    SeatTakeDevice(SeatTakeDevice),
     SeatTakeAck {
         lease_id: u64,
         lease_epoch: u64,
@@ -782,10 +858,12 @@ impl ControlFrame {
             Self::Request(_) => t::REQUEST,
             Self::Reply(_) => t::REPLY,
             Self::SeatOffer(_) => t::SEAT_OFFER,
+            Self::ClassicSeatOffer(_) => t::CLASSIC_SEAT_OFFER,
             Self::SeatOfferAck { .. } => t::SEAT_OFFER_ACK,
             Self::SeatClaim { .. } => t::SEAT_CLAIM,
             Self::SeatClaimAck { .. } => t::SEAT_CLAIM_ACK,
             Self::SeatTake { .. } => t::SEAT_TAKE,
+            Self::SeatTakeDevice(_) => t::SEAT_TAKE_DEVICE,
             Self::SeatTakeAck { .. } => t::SEAT_TAKE_ACK,
             Self::SeatAbort { .. } => t::SEAT_ABORT,
             Self::SeatAbortAck { .. } => t::SEAT_ABORT_ACK,
@@ -925,20 +1003,10 @@ impl ControlFrame {
                 w.u16(m.kind);
                 w.bytes32(&m.payload, MAX_CONTROL_FRAME_LEN)?;
             }
-            Self::SeatOffer(m) => {
-                w.u64(m.lease_id);
-                w.u64(m.lease_epoch);
-                w.u64(m.game_uid);
-                w.u16(m.request_id);
-                w.u64(m.offer_expires_hub_ms);
-                w.raw(&m.account_ref);
-                w.raw(&m.identity_ref);
-                w.str8(&m.account)?;
-                w.str8(&m.character)?;
-                w.u8(m.edition);
-                w.u8(m.mode_flags);
-                w.bool(m.requires_stash);
-                w.raw(&m.ticket_nonce_hash);
+            Self::SeatOffer(m) => m.put(w)?,
+            Self::ClassicSeatOffer(m) => {
+                m.offer.put(w)?;
+                w.raw(&m.grant.encode().or_else(|_| invalid("bad seat grant"))?);
             }
             Self::SeatOfferAck {
                 lease_id,
@@ -985,6 +1053,14 @@ impl ControlFrame {
                 w.raw(user_hash);
                 w.u32(*entitlements);
                 w.raw(negotiated_manifest);
+            }
+            Self::SeatTakeDevice(m) => {
+                w.u64(m.lease_id);
+                w.u64(m.lease_epoch);
+                w.raw(&m.attempt_id);
+                w.raw(&m.identity_ref);
+                w.raw(&m.device_key);
+                w.raw(&m.negotiated_manifest);
             }
             Self::SeatTakeAck {
                 lease_id,
@@ -1303,20 +1379,10 @@ impl ControlFrame {
                     Self::Reply(body)
                 }
             }
-            t::SEAT_OFFER => Self::SeatOffer(SeatOffer {
-                lease_id: r.u64()?,
-                lease_epoch: r.u64()?,
-                game_uid: r.u64()?,
-                request_id: r.u16()?,
-                offer_expires_hub_ms: r.u64()?,
-                account_ref: r.array()?,
-                identity_ref: r.array()?,
-                account: r.str8()?,
-                character: r.str8()?,
-                edition: r.u8()?,
-                mode_flags: r.u8()?,
-                requires_stash: r.bool()?,
-                ticket_nonce_hash: r.array()?,
+            t::SEAT_OFFER => Self::SeatOffer(SeatOffer::get(r)?),
+            t::CLASSIC_SEAT_OFFER => Self::ClassicSeatOffer(ClassicSeatOffer {
+                offer: SeatOffer::get(r)?,
+                grant: SeatGrant::decode(&r.array()?).or_else(|_| invalid("bad seat grant"))?,
             }),
             t::SEAT_OFFER_ACK => Self::SeatOfferAck {
                 lease_id: r.u64()?,
@@ -1343,6 +1409,14 @@ impl ControlFrame {
                 entitlements: r.u32()?,
                 negotiated_manifest: r.array()?,
             },
+            t::SEAT_TAKE_DEVICE => Self::SeatTakeDevice(SeatTakeDevice {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                attempt_id: r.array()?,
+                identity_ref: r.array()?,
+                device_key: r.array()?,
+                negotiated_manifest: r.array()?,
+            }),
             t::SEAT_TAKE_ACK => Self::SeatTakeAck {
                 lease_id: r.u64()?,
                 lease_epoch: r.u64()?,
@@ -1508,6 +1582,9 @@ pub fn read_control_frame<R: Read>(reader: &mut R) -> LinkResult<ControlFrame> {
 
 #[cfg(test)]
 mod tests {
+    use d2_tickets::{DeviceKey, Principal, SeatCapabilities, SeatProofKind};
+    use sha2::Digest;
+
     use super::*;
 
     fn endpoint() -> GsEndpoint {
@@ -1584,7 +1661,7 @@ mod tests {
         }
     }
 
-    fn samples() -> Vec<ControlFrame> {
+    fn older_samples() -> Vec<ControlFrame> {
         let keys = vec![
             PublicKeyEntry {
                 key_id: 1,
@@ -1936,6 +2013,50 @@ mod tests {
         .collect()
     }
 
+    fn grant() -> SeatGrant {
+        SeatGrant {
+            principal: Principal::InvitedClassic,
+            proof: SeatProofKind::DeviceKey(DeviceKey::from_seed(&[9; 32]).public()),
+            capabilities: SeatCapabilities::classic(0x6e),
+            entitlements: 0,
+        }
+    }
+
+    fn offer() -> SeatOffer {
+        older_samples()
+            .into_iter()
+            .find_map(|frame| match frame {
+                ControlFrame::SeatOffer(offer) => Some(offer),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn classic_offer() -> ControlFrame {
+        ControlFrame::ClassicSeatOffer(ClassicSeatOffer {
+            offer: offer(),
+            grant: grant(),
+        })
+    }
+
+    fn device_take() -> SeatTakeDevice {
+        SeatTakeDevice {
+            lease_id: 11,
+            lease_epoch: 3,
+            attempt_id: [6; 16],
+            identity_ref: [2; 16],
+            device_key: DeviceKey::from_seed(&[9; 32]).public(),
+            negotiated_manifest: [8; 32],
+        }
+    }
+
+    fn samples() -> Vec<ControlFrame> {
+        let mut frames = older_samples();
+        frames.push(classic_offer());
+        frames.push(ControlFrame::SeatTakeDevice(device_take()));
+        frames
+    }
+
     fn save_receipts() -> Vec<ControlFrame> {
         let outcomes = [
             (SaveOutcome::Committed, SaveRejectReason::None),
@@ -1985,6 +2106,99 @@ mod tests {
         out
     }
 
+    /// The digest was taken before the classic seat frames existed.
+    #[test]
+    fn older_frames_keep_their_bytes() {
+        let mut digest = sha2::Sha256::new();
+        for frame in older_samples() {
+            digest.update(frame.encode().unwrap());
+        }
+        let digest: String = digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "f761931d1077971fb92f8de04ccfa140190fb0fd3d1e58ff33ac5dfae709fe39"
+        );
+    }
+
+    #[test]
+    fn a_classic_offer_is_a_seat_offer_and_the_grant() {
+        let plain = ControlFrame::SeatOffer(offer()).encode().unwrap();
+        let classic = classic_offer().encode().unwrap();
+        assert_eq!(classic[..2], [0x94, 0]);
+        let body = [&plain[FRAME_HEADER_LEN..], &grant().encode().unwrap()].concat();
+        assert_eq!(classic, envelope(0x0094, &body));
+        // Without its grant it is no classic offer, and with one it is no plain offer.
+        assert!(is_protocol(ControlFrame::decode(&envelope(
+            0x0094,
+            &plain[FRAME_HEADER_LEN..]
+        ))));
+        assert!(is_protocol(ControlFrame::decode(&envelope(0x0085, &body))));
+    }
+
+    #[test]
+    fn a_classic_offer_with_a_forged_grant_is_refused() {
+        let good = classic_offer().encode().unwrap();
+        let at = good.len() - d2_tickets::SEAT_GRANT_LEN;
+        // Unknown principal, realm proof for an invited player, reserved, no classic seat, unknown channel, entitlements.
+        for (offset, value) in [(0, 3), (1, 1), (2, 1), (4, 0), (8, 0x80), (12, 1)] {
+            let mut bad = good.clone();
+            bad[at + offset] = value;
+            assert!(is_protocol(ControlFrame::decode(&bad)), "byte {offset}");
+        }
+        let mut no_key = good;
+        no_key[at + 16..].fill(0);
+        assert!(is_protocol(ControlFrame::decode(&no_key)));
+        let frame = ControlFrame::ClassicSeatOffer(ClassicSeatOffer {
+            offer: offer(),
+            grant: SeatGrant {
+                entitlements: 1,
+                ..grant()
+            },
+        });
+        assert!(is_protocol(frame.encode()));
+    }
+
+    #[test]
+    fn a_device_take_has_the_documented_layout() {
+        let take = device_take();
+        let mut body = 11u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&3u64.to_le_bytes());
+        body.extend_from_slice(&[6; 16]);
+        body.extend_from_slice(&[2; 16]);
+        body.extend_from_slice(&take.device_key);
+        body.extend_from_slice(&[8; 32]);
+        assert_eq!(body.len(), 112);
+        assert_eq!(
+            ControlFrame::SeatTakeDevice(take).encode().unwrap(),
+            envelope(0x0013, &body)
+        );
+    }
+
+    #[test]
+    fn the_classic_announcement_is_no_edition() {
+        let Some(ControlFrame::Hello(mut hello)) = older_samples()
+            .into_iter()
+            .find(|frame| matches!(frame, ControlFrame::Hello(_)))
+        else {
+            panic!("no hello sample");
+        };
+        assert!(!hello.accepts_classic_seats());
+        let editions = hello.edition_mask;
+        assert_eq!(hello.editions(), editions);
+        hello.edition_mask |= EDITION_MASK_CLASSIC_SEATS;
+        assert!(hello.accepts_classic_seats());
+        assert_eq!(hello.editions(), editions);
+        let bytes = ControlFrame::Hello(hello.clone()).encode().unwrap();
+        assert_eq!(
+            ControlFrame::decode(&bytes).unwrap(),
+            ControlFrame::Hello(hello)
+        );
+    }
+
     #[test]
     fn every_frame_round_trips_through_bytes_and_streams() {
         let frames = samples();
@@ -1997,7 +2211,7 @@ mod tests {
             seen.insert(frame.frame_type());
             write_control_frame(&mut stream, frame).unwrap();
         }
-        assert_eq!(seen.len(), 34, "one distinct type per frame");
+        assert_eq!(seen.len(), 36, "one distinct type per frame");
         let mut cursor = std::io::Cursor::new(stream);
         for frame in &frames {
             assert_eq!(&read_control_frame(&mut cursor).unwrap(), frame);
@@ -2649,7 +2863,9 @@ mod tests {
         };
         let v1_welcome = envelope(frame_type::WELCOME, &v1_welcome_body(&welcome_none));
         assert_eq!(
-            ControlFrame::Welcome(welcome_none.clone()).encode().unwrap(),
+            ControlFrame::Welcome(welcome_none.clone())
+                .encode()
+                .unwrap(),
             v1_welcome
         );
         assert_eq!(
@@ -2669,7 +2885,9 @@ mod tests {
         };
         let v1_ack = envelope(frame_type::HEARTBEAT_ACK, &v1_heartbeat_ack_body(&ack_none));
         assert_eq!(
-            ControlFrame::HeartbeatAck(ack_none.clone()).encode().unwrap(),
+            ControlFrame::HeartbeatAck(ack_none.clone())
+                .encode()
+                .unwrap(),
             v1_ack
         );
         assert_eq!(
@@ -2891,10 +3109,22 @@ mod tests {
             punch_start_hub_ms: 1_700_000_005_000,
         };
         let hash_csv = format!("{secret_hash:?}");
-        for text in [format!("{hint:?}"), format!("{:?}", ControlFrame::PunchHint(hint))] {
-            assert!(text.contains("<redacted 32 bytes>"), "missing redaction marker: {text}");
-            assert!(!text.contains(&hash_csv), "leaked ticket_nonce_hash: {text}");
-            assert!(!text.contains("19, 36, 53"), "leaked hash prefix bytes: {text}");
+        for text in [
+            format!("{hint:?}"),
+            format!("{:?}", ControlFrame::PunchHint(hint)),
+        ] {
+            assert!(
+                text.contains("<redacted 32 bytes>"),
+                "missing redaction marker: {text}"
+            );
+            assert!(
+                !text.contains(&hash_csv),
+                "leaked ticket_nonce_hash: {text}"
+            );
+            assert!(
+                !text.contains("19, 36, 53"),
+                "leaked hash prefix bytes: {text}"
+            );
         }
     }
 }
