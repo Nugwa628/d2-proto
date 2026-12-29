@@ -6,6 +6,11 @@ edition = "2024"
 publish = false
 description = "Ed25519-signed game-join tickets, key rotation, replay cache, and verification for multi-node realms"
 
+[features]
+default = []
+# TEST ONLY: made-up owner proofs for a local test realm. Never turn it on in a build that others can reach.
+rig-proof = []
+
 [dependencies]
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "pkcs8", "zeroize"] }
 getrandom = "0.4"

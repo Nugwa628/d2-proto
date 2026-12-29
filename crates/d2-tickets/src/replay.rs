@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::{MAX_REPLAY_ENTRIES, ReplayError, VerifiedTicket};
+use crate::{AnyTicket, MAX_REPLAY_ENTRIES, ReplayError, VerifiedTicket};
 
 /// Bounded memory of used ticket nonces; it never evicts an unexpired nonce.
 #[derive(Debug)]
@@ -66,6 +66,11 @@ impl ReplayCache {
 
     /// Admits a verified ticket's nonce until the last moment the ticket could still verify.
     pub fn admit(&mut self, ticket: &VerifiedTicket, now_ms: u64) -> Result<(), ReplayError> {
+        self.check_and_insert(ticket.body().nonce, ticket.valid_until_ms(), now_ms)
+    }
+
+    /// As [`Self::admit`] for a ticket of either version; both share one nonce space.
+    pub fn admit_any(&mut self, ticket: &AnyTicket, now_ms: u64) -> Result<(), ReplayError> {
         self.check_and_insert(ticket.body().nonce, ticket.valid_until_ms(), now_ms)
     }
 

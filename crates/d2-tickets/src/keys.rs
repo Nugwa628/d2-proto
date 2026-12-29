@@ -31,7 +31,8 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
 use crate::body::{SignedTicket, TicketBody};
-use crate::{KeyError, SIGNING_DOMAIN, TICKET_BODY_LEN, TICKET_LEN, TicketError};
+use crate::seat::{SeatTicketBody, SignedSeatTicket};
+use crate::{KeyError, SIGNING_DOMAIN, TICKET_BODY_LEN, TICKET_LEN, TICKET_SIG_LEN, TicketError};
 
 const PEM_BEGIN: &str = concat!("-----BEGIN ", "PRIVATE KEY-----");
 const PEM_END: &str = concat!("-----END ", "PRIVATE KEY-----");
@@ -177,11 +178,16 @@ impl SigningKeyPair {
     /// Encodes `body` under this key's id and signs `SIGNING_DOMAIN || body bytes`.
     pub fn sign(&self, body: &TicketBody) -> Result<SignedTicket, TicketError> {
         let body_bytes = body.encode(self.key_id)?;
-        let sig = self.key.sign(&signing_message(&body_bytes));
+        let sig = self.sign_message(&signing_message(&body_bytes));
         let mut bytes = [0u8; TICKET_LEN];
         bytes[..TICKET_BODY_LEN].copy_from_slice(&body_bytes);
-        bytes[TICKET_BODY_LEN..].copy_from_slice(&sig.to_bytes());
+        bytes[TICKET_BODY_LEN..].copy_from_slice(&sig);
         Ok(SignedTicket::new(self.key_id, bytes))
+    }
+
+    /// Signs `message`, which starts with a ticket signing domain.
+    pub(crate) fn sign_message(&self, message: &[u8]) -> [u8; TICKET_SIG_LEN] {
+        self.key.sign(message).to_bytes()
     }
 }
 
@@ -447,12 +453,20 @@ impl KeyRing {
 
     /// Signs with the Active key.
     pub fn sign(&self, body: &TicketBody) -> Result<SignedTicket, TicketError> {
+        self.active_signer()?.sign(body)
+    }
+
+    /// Signs a classic seat's ticket with the Active key.
+    pub fn sign_seat(&self, body: &SeatTicketBody) -> Result<SignedSeatTicket, TicketError> {
+        self.active_signer()?.sign_seat(body)
+    }
+
+    fn active_signer(&self) -> Result<&SigningKeyPair, TicketError> {
         self.keys
             .iter()
             .find(|k| k.entry.state == KeyState::Active)
             .and_then(|k| k.signer.as_ref())
-            .ok_or(TicketError::NoActiveKey)?
-            .sign(body)
+            .ok_or(TicketError::NoActiveKey)
     }
 
     pub fn public_entries(&self) -> Vec<PublicKeyEntry> {

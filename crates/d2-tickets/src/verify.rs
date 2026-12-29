@@ -92,7 +92,17 @@ pub fn verify_ticket(
     key.verify_strict(&msg, &sig)
         .map_err(|_| TicketError::BadSignature)?;
 
-    let b = &t.body;
+    let valid_until_ms = check_bindings(&t.body, ctx)?;
+    Ok(VerifiedTicket {
+        key_id: t.key_id,
+        body: t.body,
+        valid_until_ms,
+    })
+}
+
+/// The checks both ticket versions share after their signature: bindings, exact ttl, time window, then stage-A game
+/// checks. Returns the last millisecond at which the ticket still verifies.
+pub(crate) fn check_bindings(b: &TicketBody, ctx: &VerifyContext) -> Result<u64, TicketError> {
     if !ct_eq(&b.node_id, &ctx.node_id) {
         return Err(TicketError::WrongNode);
     }
@@ -131,9 +141,5 @@ pub fn verify_ticket(
     if let Some(g) = ctx.expected_game_uid {
         b.verify_game_uid(g)?;
     }
-    Ok(VerifiedTicket {
-        key_id: t.key_id,
-        body: t.body,
-        valid_until_ms,
-    })
+    Ok(valid_until_ms)
 }

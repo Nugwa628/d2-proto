@@ -30,12 +30,16 @@ pub enum TicketError {
     WrongIdentity,
     NotYetValid,
     Expired,
+    /// The seat grant breaks a rule of its form.
+    BadGrant,
+    /// Not a usable Ed25519 public key.
+    BadDeviceKey,
 }
 
 impl fmt::Display for TicketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::BadLength => "ticket length is not 280 bytes",
+            Self::BadLength => "ticket length does not fit its version",
             Self::BadVersion => "unsupported ticket version",
             Self::BadFlags => "unknown or reserved ticket flag bits",
             Self::ReservedNotZero => "reserved ticket bytes are not zero",
@@ -60,6 +64,8 @@ impl fmt::Display for TicketError {
             Self::WrongIdentity => "ticket identity does not match the logged-in identity",
             Self::NotYetValid => "ticket is issued in the future",
             Self::Expired => "ticket has expired",
+            Self::BadGrant => "invalid seat grant",
+            Self::BadDeviceKey => "unusable device key",
         })
     }
 }
