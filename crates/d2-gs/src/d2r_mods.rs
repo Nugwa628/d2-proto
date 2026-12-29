@@ -816,6 +816,27 @@ pub fn validate_mod_handshake(server: &ModManifest, client: &ModHandshake) -> Mo
     }
 }
 
+/// [`validate_mod_handshake`] for a seat with signed limits: every offered mod counts as required, and a mod that was not
+/// offered is refused.
+pub fn validate_exact_mod_handshake(server: &ModManifest, client: &ModHandshake) -> ModReject {
+    if let Some(extra) = client.mods.iter().find(|m| server.mods.iter().all(|s| s.mod_id != m.mod_id)) {
+        return ModReject::rejected(
+            format!("The server did not offer the mod {}", extra.mod_id),
+            vec![ModRejectIssue {
+                reason: ModRejectReason::ClientRefused,
+                mod_id: extra.mod_id.clone(),
+                min_version: String::new(),
+                client_version: extra.version.clone(),
+            }],
+        );
+    }
+    let mut all_required = server.clone();
+    for entry in &mut all_required.mods {
+        entry.required = true;
+    }
+    validate_mod_handshake(&all_required, client)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

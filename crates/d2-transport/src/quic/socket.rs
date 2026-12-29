@@ -162,6 +162,7 @@ impl WatchedUdpSocket {
     pub fn bind_dual_reuseaddr(addr: SocketAddr) -> io::Result<Arc<Self>> {
         use socket2::{Domain, Protocol, Socket, Type};
 
+        crate::udp::check_bind_addr(addr)?;
         let domain = if addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         if domain == Domain::IPV6 {

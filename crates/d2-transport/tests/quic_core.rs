@@ -1203,6 +1203,7 @@ fn gateway_rejected_mcp_streams_are_capped() {
 }
 
 #[test]
+#[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
 fn ipv4_bound_client_migrates_across_wildcard_rebinds() {
     let identity = node_identity();
     let (_server, listener, server_addr) = server(&identity, &[ALPN_GS]);

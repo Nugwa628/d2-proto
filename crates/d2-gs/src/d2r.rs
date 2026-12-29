@@ -17,7 +17,7 @@ pub use crate::d2r_mods::{
     MOD_HANDSHAKE, MOD_MANIFEST, MOD_MESSAGE, MOD_REJECT, ModHandshake, ModManifest,
     ModManifestEntry, ModNegotiationError, ModReject, ModRejectIssue, ModRejectReason, SemVer, WIDE_STATES, WIDE_STATES_CHANNEL,
     WIDE_STATES_VERSION,
-    compare_semver, validate_mod_handshake, version_satisfies_min,
+    compare_semver, validate_exact_mod_handshake, validate_mod_handshake, version_satisfies_min,
 };
 pub use crate::d2r_proof::{
     CHALLENGE_LEN, MACHINE_HASH_SIZE, MAX_PROOF_DETAIL_LEN, MAX_PROOF_TTL_SECS, MAX_TOKEN_LEN,
@@ -301,7 +301,7 @@ pub fn negotiate_server_with_mods<S: Read + Write>(
     if !profile.supports(CAP_MOD_PROTOCOL) {
         return Ok(ModHandshake::default());
     }
-    negotiate_server_mod_blocks(stream, manifest)
+    negotiate_server_mod_blocks(stream, manifest, validate_mod_handshake)
 }
 
 fn negotiate_server_profile_blocks<S: Read + Write>(stream: &mut S, profile: Profile) -> io::Result<()> {
@@ -319,11 +319,12 @@ fn negotiate_server_profile_blocks<S: Read + Write>(stream: &mut S, profile: Pro
 fn negotiate_server_mod_blocks<S: Read + Write>(
     stream: &mut S,
     manifest: &ModManifest,
+    validate: fn(&ModManifest, &ModHandshake) -> ModReject,
 ) -> io::Result<ModHandshake> {
     stream.write_all(&manifest.encode()?)?;
     stream.flush()?;
     let handshake = ModHandshake::read_from(stream)?;
-    let outcome = validate_mod_handshake(manifest, &handshake);
+    let outcome = validate(manifest, &handshake);
     stream.write_all(&outcome.encode()?)?;
     stream.flush()?;
     if outcome.accepted {
@@ -399,7 +400,7 @@ pub fn negotiate_server_with_proof_and_mods<S: Read + Write>(
     negotiate_server_profile_blocks(stream, profile)?;
     let presentation = negotiate_server_proof_blocks(stream, challenge, verify)?;
     let handshake = if profile.supports(CAP_MOD_PROTOCOL) {
-        negotiate_server_mod_blocks(stream, manifest)?
+        negotiate_server_mod_blocks(stream, manifest, validate_mod_handshake)?
     } else {
         ModHandshake::default()
     };
@@ -408,7 +409,7 @@ pub fn negotiate_server_with_proof_and_mods<S: Read + Write>(
 
 /// As [`negotiate_server_with_proof_and_mods`], for a seat whose signed ticket names a device key: `0xED` actions 4 and
 /// 5 stand in the place of 1 and 2. `verify` checks the signature with the ticket's key and this connection's exporter.
-/// `manifest` holds only the mods this seat may use.
+/// `manifest` holds only the mods this seat may use; the client must answer with every one of them and no other.
 pub fn negotiate_server_with_seat_proof_and_mods<S: Read + Write>(
     stream: &mut S,
     profile: Profile,
@@ -426,7 +427,7 @@ pub fn negotiate_server_with_seat_proof_and_mods<S: Read + Write>(
     negotiate_server_profile_blocks(stream, profile)?;
     exchange_server_proof(stream, &challenge, SeatProof::read_from, verify)?;
     if profile.supports(CAP_MOD_PROTOCOL) {
-        negotiate_server_mod_blocks(stream, manifest)
+        negotiate_server_mod_blocks(stream, manifest, validate_exact_mod_handshake)
     } else {
         Ok(ModHandshake::default())
     }
@@ -862,6 +863,38 @@ mod proof_and_mods_tests {
         assert!(served.join().unwrap().unwrap().mods.is_empty());
         assert_eq!(outcome.base_profile, Profile::new(95032, ALL_CAPABILITIES));
         assert_eq!(outcome.manifest_accepted, Some(ModManifest::default()));
+    }
+
+    /// A mod that a D2R client may leave out must be answered here, and the server does not say yes before it looked.
+    #[test]
+    fn a_seat_with_limits_must_answer_every_offered_mod() {
+        let profile = proof_profile(true);
+        let manifest = ModManifest::default().offering_wide_states();
+        let join = |answer: fn(&ModManifest) -> ModHandshake| {
+            let (mut client, mut server) = PeerStream::test_pair().unwrap();
+            let offer = manifest.clone();
+            let served = thread::spawn(move || {
+                let accept = |_: &SeatProof| ProofResult::accepted();
+                negotiate_server_with_seat_proof_and_mods(&mut server, profile, &seat_challenge(), accept, &offer)
+            });
+            negotiate_client_profile_blocks(&mut client, profile).unwrap();
+            SeatChallenge::read_from(&mut client).unwrap();
+            client.write_all(&SeatProof { signature: SIGNATURE }.encode()).unwrap();
+            assert!(ProofResult::read_from(&mut client).unwrap().is_accepted());
+            let offered = ModManifest::read_from(&mut client).unwrap();
+            client.write_all(&answer(&offered).encode().unwrap()).unwrap();
+            let verdict = ModReject::read_from(&mut client).unwrap();
+            assert_eq!(served.join().unwrap().is_ok(), verdict.accepted);
+            verdict
+        };
+        assert!(join(|offer| ModHandshake::default().answering_wide_states(offer)).accepted);
+        assert_eq!(join(|_| ModHandshake::default()).issues[0].reason, ModRejectReason::Missing);
+        let extra = join(|offer| {
+            let mut answer = ModHandshake::default().answering_wide_states(offer);
+            answer.mods.push(ClientModEntry { mod_id: "dev".to_owned(), version: "1.0.0".to_owned() });
+            answer
+        });
+        assert_eq!((extra.issues[0].reason, extra.issues[0].mod_id.as_str()), (ModRejectReason::ClientRefused, "dev"));
     }
 
     #[test]

@@ -168,7 +168,10 @@ fn grants_outside_the_rules_are_refused_by_both_directions() {
             b[1] = 1;
             b[16..].fill(0);
         }),
-        ("realm proof that keeps a key", &|b| b[1] = 1),
+        ("realm proof that keeps a key", &|b| {
+            *b = owner_file().encode().unwrap();
+            b[16..].copy_from_slice(&device().public());
+        }),
         ("reserved", &|b| b[2] = 1),
         ("reserved high", &|b| b[3] = 1),
         ("not classic", &|b| b[4] &= !1),
@@ -489,6 +492,8 @@ fn debug_output_names_no_key_nonce_or_signature() {
     );
     assert!(!shown.contains(&format!("{:?}", device().public())));
     assert!(!shown.contains("17, 17, 17"), "{shown}");
+    let signed = signer().sign_seat(&body(invited())).unwrap();
+    assert_eq!(format!("{signed:?}"), "SignedSeatTicket { .. }");
 }
 
 #[cfg(feature = "rig-proof")]

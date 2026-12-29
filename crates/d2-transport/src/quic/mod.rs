@@ -354,9 +354,6 @@ impl EndpointShared {
     /// Preserves a native IPv4 socket on wildcard rebind, and maps specific IPv4 binds onto dual-stack IPv6.
     fn rebind_addr(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
         let current = self.local_addr()?;
-        if cfg!(feature = "loopback-only") && addr.ip().is_unspecified() {
-            return Ok(SocketAddr::new(current.ip(), addr.port()));
-        }
         Ok(match (addr, current) {
             (addr, SocketAddr::V4(_)) if addr.ip().is_unspecified() => {
                 SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port())
@@ -424,7 +421,15 @@ impl EndpointShared {
         if self.is_server {
             return self.local_addr();
         }
-        Ok(self.client_bind.map_or_else(unspecified_v6, |bind| SocketAddr::new(bind.ip(), 0)))
+        self.client_bind.map_or_else(|| self.any_addr(), |bind| Ok(SocketAddr::new(bind.ip(), 0)))
+    }
+
+    /// Where a rebind without an address goes: the wildcard, or the current address when only loopback is allowed.
+    fn any_addr(&self) -> io::Result<SocketAddr> {
+        if cfg!(feature = "loopback-only") {
+            return Ok(SocketAddr::new(self.local_addr()?.ip(), 0));
+        }
+        Ok(unspecified_v6())
     }
 
     fn track(&self, info: &Arc<ConnInfo>) {
@@ -1151,7 +1156,10 @@ impl QuicEndpoint {
 
     /// Moves the endpoint to a fresh socket (`None`: wildcard preserving the current family); clients migrate.
     pub fn rebind(&self, addr: Option<SocketAddr>) -> io::Result<SocketAddr> {
-        self.shared.rebind_to(addr.unwrap_or_else(unspecified_v6))
+        self.shared.rebind_to(match addr {
+            Some(addr) => addr,
+            None => self.shared.any_addr()?,
+        })
     }
 
     pub fn close(&self) {
@@ -2339,16 +2347,23 @@ mod loopback_only_tests {
     #[test]
     fn no_endpoint_leaves_loopback_not_even_on_a_rebind() {
         let public: SocketAddr = "[::]:0".parse().unwrap();
-        let server = |bind| {
+        let server = |bind, watchdog_rebind| {
             let identity = Identity::generate_self_signed(&["localhost".to_owned()]).unwrap();
-            QuicEndpoint::server(ServerEndpointConfig::new(bind, identity, vec![ALPN_GS.to_vec()]))
+            let config = ServerEndpointConfig::new(bind, identity, vec![ALPN_GS.to_vec()]);
+            QuicEndpoint::server(ServerEndpointConfig { watchdog_rebind, ..config })
         };
-        assert_eq!(server(public).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
-        let (server, _listener) = server("[::1]:0".parse().unwrap()).unwrap();
-        for endpoint in [server, QuicEndpoint::client(ClientEndpointConfig::default()).unwrap()] {
+        for watchdog_rebind in [false, true] {
+            assert_eq!(server(public, watchdog_rebind).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        }
+        let (plain, _listener) = server("[::1]:0".parse().unwrap(), false).unwrap();
+        let (reusing, _listener) = server("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        for endpoint in [plain, reusing, QuicEndpoint::client(ClientEndpointConfig::default()).unwrap()] {
             assert!(endpoint.local_addr().unwrap().ip().is_loopback());
             assert!(endpoint.rebind(None).unwrap().ip().is_loopback());
-            assert!(endpoint.rebind(Some("192.0.2.7:0".parse().unwrap())).is_err());
+            for refused in ["192.0.2.7:0", "0.0.0.0:0", "[::]:0"] {
+                let error = endpoint.rebind(Some(refused.parse().unwrap())).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+            }
             assert!(endpoint.local_addr().unwrap().ip().is_loopback());
         }
         let config = ClientEndpointConfig { bind_addr: Some(public), ..Default::default() };
