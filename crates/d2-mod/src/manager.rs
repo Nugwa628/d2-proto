@@ -43,6 +43,8 @@ pub struct ModStatus {
 
 struct ManagedMod {
     metadata: PluginMetadata,
+    /// The built-in its manifest names, also when this side does not run it.
+    builtin: Option<String>,
     source: ModSource,
     mod_dir: Option<PathBuf>,
     wanted_enabled: bool,
@@ -314,6 +316,7 @@ impl ModManager {
             id.clone(),
             ManagedMod {
                 metadata,
+                builtin: manifest.builtin_plugin.clone(),
                 source,
                 mod_dir,
                 wanted_enabled: manifest.enabled,
@@ -336,6 +339,7 @@ impl ModManager {
             id.clone(),
             ManagedMod {
                 metadata,
+                builtin: None,
                 source: ModSource::NativePlugin,
                 mod_dir: None,
                 wanted_enabled: true,
@@ -480,6 +484,11 @@ impl ModManager {
     /// Returns metadata for a registered mod by ID.
     pub fn metadata_for(&self, id: &str) -> Option<&PluginMetadata> {
         self.mods.get(&PluginId::from(id)).map(|m| &m.metadata)
+    }
+
+    /// The built-in that the package `id` names in its manifest, whether or not this side runs it.
+    pub fn builtin_plugin(&self, id: &str) -> Option<&str> {
+        self.mods.get(&PluginId::from(id))?.builtin.as_deref()
     }
 
     /// Returns metadata for every currently enabled mod in deterministic load order.
