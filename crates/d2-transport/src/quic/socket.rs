@@ -899,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
     fn filter_punch_datagrams_preserves_native_ipv6_peer_in_single_and_gro_batches() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _entered = runtime.enter();
@@ -932,6 +933,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
     fn filter_control_datagrams_handles_d2rc_and_d2pn_mixed_with_quic() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _entered = runtime.enter();

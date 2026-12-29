@@ -267,7 +267,7 @@ impl ServerEndpointConfig {
 
 #[derive(Clone, Debug)]
 pub struct ClientEndpointConfig {
-    /// `None`: `[::]:0`, dual-stack.
+    /// `None`: `[::]:0`, dual-stack; `127.0.0.1:0` in a `loopback-only` build.
     pub bind_addr: Option<SocketAddr>,
     pub worker_threads: usize,
     pub congestion: CongestionControl,

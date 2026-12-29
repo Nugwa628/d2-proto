@@ -8,6 +8,8 @@ description = "Transport seam for the realm protocols: TCP or QUIC peer streams,
 
 [features]
 default = []
+# TEST ONLY: refuses to listen on anything but loopback. The servers' `rig-proof` feature turns it on.
+loopback-only = []
 # QUIC realm transport (quinn with the ring provider). Off by default: without it the crate is std only.
 quic = [
     "dep:quinn",

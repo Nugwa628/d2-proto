@@ -24,6 +24,18 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// In a `loopback-only` build, refuses to open a socket on anything but a loopback address; in every other build it
+/// allows all. Call it before each bind.
+pub fn check_bind_addr(addr: SocketAddr) -> io::Result<()> {
+    if cfg!(feature = "loopback-only") && !canonical_ip(addr.ip()).is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("this is a test build that only listens on loopback addresses, not on {addr}"),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_port(text: &str, input: &str) -> io::Result<u16> {
     match text.parse::<u16>() {
         Ok(port) if port != 0 && text.bytes().all(|b| b.is_ascii_digit()) => Ok(port),
@@ -375,6 +387,7 @@ pub fn bind_dual_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     #[cfg(not(windows))]
     const EAFNOSUPPORT: i32 = 97;
 
+    check_bind_addr(addr)?;
     match addr {
         SocketAddr::V4(_) => bind(Domain::IPV4, addr),
         SocketAddr::V6(v6) => match bind(Domain::IPV6, addr) {
@@ -393,6 +406,18 @@ mod tests {
 
     fn sa(text: &str) -> SocketAddr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn only_a_loopback_only_build_refuses_other_listeners() {
+        for text in ["127.0.0.1:0", "127.9.9.9:1", "[::1]:0", "[::ffff:127.0.0.1]:0"] {
+            check_bind_addr(sa(text)).unwrap();
+        }
+        for text in ["0.0.0.0:0", "[::]:0", "192.0.2.7:1", "[2001:db8::1]:1", "[::ffff:0.0.0.0]:0"] {
+            assert_eq!(check_bind_addr(sa(text)).is_err(), cfg!(feature = "loopback-only"), "{text}");
+        }
+        #[cfg(feature = "quic")]
+        assert_eq!(bind_dual_udp(sa("0.0.0.0:0")).is_err(), cfg!(feature = "loopback-only"));
     }
 
     #[test]
@@ -496,6 +521,7 @@ mod tests {
 
     #[cfg(feature = "quic")]
     #[test]
+    #[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
     fn binds_dual_stack() {
         let socket = bind_dual_udp(sa("[::]:0")).unwrap();
         let local = socket.local_addr().unwrap();

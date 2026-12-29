@@ -135,6 +135,11 @@ fn unspecified_v6() -> SocketAddr {
     SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
 }
 
+/// Where a client binds that names no address: the wildcard, or IPv4 loopback in a `loopback-only` build.
+fn default_client_bind() -> SocketAddr {
+    if cfg!(feature = "loopback-only") { SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0) } else { unspecified_v6() }
+}
+
 /// `0.0.0.0:p` binds as dual-stack `[::]:p`; every other address binds as given.
 fn dual_stack_bind_addr(addr: SocketAddr) -> SocketAddr {
     if addr.is_ipv4() && addr.ip().is_unspecified() {
@@ -349,6 +354,9 @@ impl EndpointShared {
     /// Preserves a native IPv4 socket on wildcard rebind, and maps specific IPv4 binds onto dual-stack IPv6.
     fn rebind_addr(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
         let current = self.local_addr()?;
+        if cfg!(feature = "loopback-only") && addr.ip().is_unspecified() {
+            return Ok(SocketAddr::new(current.ip(), addr.port()));
+        }
         Ok(match (addr, current) {
             (addr, SocketAddr::V4(_)) if addr.ip().is_unspecified() => {
                 SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port())
@@ -816,7 +824,7 @@ impl QuicEndpoint {
 
     fn start_client(config: ClientEndpointConfig) -> io::Result<Self> {
         let runtime = build_runtime(config.worker_threads)?;
-        let bind = config.bind_addr.unwrap_or_else(unspecified_v6);
+        let bind = config.bind_addr.unwrap_or_else(default_client_bind);
         let mut endpoint = Self::start(runtime, bind, false, None, config.bind_addr, true, config.congestion)?;
         endpoint.connect_timeout = config.connect_timeout;
         endpoint.close_timeout = config.primary_close_timeout;
@@ -2046,6 +2054,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
     fn punch_and_wait_works_from_dual_stack_ipv6_socket_to_ipv4_peer() {
         let server_id = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
         let (server, _listener) = QuicEndpoint::server(ServerEndpointConfig::new(
@@ -2080,6 +2089,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
     fn simultaneous_ipv6_punch_and_wait_followed_by_quic_handshake() {
         use std::io::{Read, Write};
 
@@ -2169,6 +2179,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
     fn dual_stack_reach_echo_works_for_ipv4_and_ipv6_alongside_active_quic_connection() {
         use std::io::{Read, Write};
 
@@ -2318,5 +2329,29 @@ mod tests {
             ECHO_DEFAULT_MAX_AGE_SECS,
             ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
         ));
+    }
+}
+
+#[cfg(all(test, feature = "loopback-only"))]
+mod loopback_only_tests {
+    use super::*;
+
+    #[test]
+    fn no_endpoint_leaves_loopback_not_even_on_a_rebind() {
+        let public: SocketAddr = "[::]:0".parse().unwrap();
+        let server = |bind| {
+            let identity = Identity::generate_self_signed(&["localhost".to_owned()]).unwrap();
+            QuicEndpoint::server(ServerEndpointConfig::new(bind, identity, vec![ALPN_GS.to_vec()]))
+        };
+        assert_eq!(server(public).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        let (server, _listener) = server("[::1]:0".parse().unwrap()).unwrap();
+        for endpoint in [server, QuicEndpoint::client(ClientEndpointConfig::default()).unwrap()] {
+            assert!(endpoint.local_addr().unwrap().ip().is_loopback());
+            assert!(endpoint.rebind(None).unwrap().ip().is_loopback());
+            assert!(endpoint.rebind(Some("192.0.2.7:0".parse().unwrap())).is_err());
+            assert!(endpoint.local_addr().unwrap().ip().is_loopback());
+        }
+        let config = ClientEndpointConfig { bind_addr: Some(public), ..Default::default() };
+        assert!(QuicEndpoint::client(config).is_err());
     }
 }

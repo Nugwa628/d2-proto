@@ -1012,6 +1012,7 @@ fn connect_candidates_skip_a_blackholed_candidate_within_the_connect_timeout() {
 }
 
 #[test]
+#[cfg_attr(feature = "loopback-only", ignore = "binds the wildcard address")]
 fn dual_stack_client_migrates_to_a_specific_ipv4_address() {
     if UdpSocket::bind("[::]:0").is_err() || UdpSocket::bind("127.0.0.2:0").is_err() {
         return;
