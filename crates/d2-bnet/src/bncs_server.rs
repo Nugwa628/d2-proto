@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use super::device_auth::DeviceReply as DeviceAuth;
 use super::mcp_client::{check_utf8_no_ctrl, read_utf8_u8};
 use super::wire::{
     Body, CBytes, Field, Ipv4, PortBe, Reader, Rest, WireError, WireResult, Writer, count_u8,
@@ -821,5 +822,6 @@ dispatch!(
         0x69 => FriendsPosition,
         0xe6 => RealmIdentityProof,
         0xe7 => EnrollCommunityNode,
+        0xe8 => DeviceAuth,
     }
 );

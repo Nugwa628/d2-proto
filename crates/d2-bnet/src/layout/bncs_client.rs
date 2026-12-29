@@ -69,6 +69,7 @@ pub mod sid {
     pub const FRIENDS_LIST: i64 = 0x65;
     pub const REALM_IDENTITY_PROOF: i64 = 0xe6;
     pub const ENROLL_COMMUNITY_NODE: i64 = 0xe7;
+    pub const DEVICE_AUTH: i64 = 0xe8;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -123,6 +124,31 @@ pub mod sid {
             0x65 => "friends_list",
             0xe6 => "realm_identity_proof",
             0xe7 => "enroll_community_node",
+            0xe8 => "device_auth",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `device_auth_kind`: the named values.
+pub mod device_auth_kind {
+    pub const ANNOUNCE: i64 = 0x0;
+    pub const REDEEM: i64 = 0x1;
+    pub const LOGIN: i64 = 0x2;
+    pub const LINK_CLAIM: i64 = 0x3;
+    pub const LINK_START: i64 = 0x4;
+    pub const LIST_DEVICES: i64 = 0x5;
+    pub const REVOKE_DEVICE: i64 = 0x6;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x0 => "announce",
+            0x1 => "redeem",
+            0x2 => "login",
+            0x3 => "link_claim",
+            0x4 => "link_start",
+            0x5 => "list_devices",
+            0x6 => "revoke_device",
             _ => return None,
         })
     }
@@ -191,6 +217,7 @@ pub enum BncsClientBody {
     ReportCrash(ReportCrash),
     RealmIdentityProof(RealmIdentityProof),
     EnrollCommunityNode(EnrollCommunityNode),
+    DeviceAuth(DeviceAuth),
     ExtraWork(ExtraWork),
     /// No case matched: the raw bytes.
     Unmatched(Vec<u8>),
@@ -244,6 +271,7 @@ impl BncsClientBody {
             Self::ReportCrash(v) => v.write(w),
             Self::RealmIdentityProof(v) => v.write(w),
             Self::EnrollCommunityNode(v) => v.write(w),
+            Self::DeviceAuth(v) => v.write(w),
             Self::ExtraWork(v) => v.write(w),
             Self::Unmatched(b) => w.bytes(b),
         }
@@ -270,7 +298,7 @@ impl BncsClient {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 4i64), "body")?;
-            let e = match (v_opcode as i64) { 9 => BncsClientBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsClientBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsClientBody::GetChannelList(GetChannelList::read(&mut sub, p)?), 12 => BncsClientBody::JoinChannel(JoinChannel::read(&mut sub, p)?), 14 => BncsClientBody::ChatCommand(ChatCommand::read(&mut sub, p)?), 21 => BncsClientBody::CheckAd(CheckAd::read(&mut sub, p)?), 22 => BncsClientBody::ClickAd(ClickAd::read(&mut sub, p)?), 28 => BncsClientBody::StartAdvex3(StartAdvex3::read(&mut sub, p)?), 30 => BncsClientBody::ClientId2(ClientId2::read(&mut sub, p)?), 33 => BncsClientBody::DisplayAd(DisplayAd::read(&mut sub, p)?), 34 => BncsClientBody::NotifyJoin(NotifyJoin::read(&mut sub, p)?), 37 => BncsClientBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsClientBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 39 => BncsClientBody::WriteUserData(WriteUserData::read(&mut sub, p)?), 49 => BncsClientBody::ChangePassword(ChangePassword::read(&mut sub, p)?), 51 => BncsClientBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsClientBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 65 => BncsClientBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 69 => BncsClientBody::NetGamePort(NetGamePort::read(&mut sub, p)?), 70 => BncsClientBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsClientBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsClientBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsClientBody::AuthAccountCreate(AuthAccountCreate::read(&mut sub, p)?), 83 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsClientBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 89 => BncsClientBody::SetEmail(SetEmail::read(&mut sub, p)?), 90 => BncsClientBody::ResetPassword(ResetPassword::read(&mut sub, p)?), 91 => BncsClientBody::ChangeEmail(ChangeEmail::read(&mut sub, p)?), 5 => BncsClientBody::ClientId(ClientId::read(&mut sub, p)?), 6 => BncsClientBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsClientBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 18 => BncsClientBody::LocaleInfo(LocaleInfo::read(&mut sub, p)?), 41 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 42 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 66 => BncsClientBody::CdKey3(CdKey3::read(&mut sub, p)?), 85 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsClientBody::AuthAccountChangeProof(AuthAccountChangeProof::read(&mut sub, p)?), 88 => BncsClientBody::AuthAccountUpgradeProof(AuthAccountUpgradeProof::read(&mut sub, p)?), 93 => BncsClientBody::ReportCrash(ReportCrash::read(&mut sub, p)?), 230 => BncsClientBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 231 => BncsClientBody::EnrollCommunityNode(EnrollCommunityNode::read(&mut sub, p)?), 75 => BncsClientBody::ExtraWork(ExtraWork::read(&mut sub, p)?), _ => BncsClientBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 9 => BncsClientBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsClientBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsClientBody::GetChannelList(GetChannelList::read(&mut sub, p)?), 12 => BncsClientBody::JoinChannel(JoinChannel::read(&mut sub, p)?), 14 => BncsClientBody::ChatCommand(ChatCommand::read(&mut sub, p)?), 21 => BncsClientBody::CheckAd(CheckAd::read(&mut sub, p)?), 22 => BncsClientBody::ClickAd(ClickAd::read(&mut sub, p)?), 28 => BncsClientBody::StartAdvex3(StartAdvex3::read(&mut sub, p)?), 30 => BncsClientBody::ClientId2(ClientId2::read(&mut sub, p)?), 33 => BncsClientBody::DisplayAd(DisplayAd::read(&mut sub, p)?), 34 => BncsClientBody::NotifyJoin(NotifyJoin::read(&mut sub, p)?), 37 => BncsClientBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsClientBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 39 => BncsClientBody::WriteUserData(WriteUserData::read(&mut sub, p)?), 49 => BncsClientBody::ChangePassword(ChangePassword::read(&mut sub, p)?), 51 => BncsClientBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsClientBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 65 => BncsClientBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 69 => BncsClientBody::NetGamePort(NetGamePort::read(&mut sub, p)?), 70 => BncsClientBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsClientBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsClientBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsClientBody::AuthAccountCreate(AuthAccountCreate::read(&mut sub, p)?), 83 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsClientBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 89 => BncsClientBody::SetEmail(SetEmail::read(&mut sub, p)?), 90 => BncsClientBody::ResetPassword(ResetPassword::read(&mut sub, p)?), 91 => BncsClientBody::ChangeEmail(ChangeEmail::read(&mut sub, p)?), 5 => BncsClientBody::ClientId(ClientId::read(&mut sub, p)?), 6 => BncsClientBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsClientBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 18 => BncsClientBody::LocaleInfo(LocaleInfo::read(&mut sub, p)?), 41 => BncsClientBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 42 => BncsClientBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 66 => BncsClientBody::CdKey3(CdKey3::read(&mut sub, p)?), 85 => BncsClientBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsClientBody::AuthAccountChangeProof(AuthAccountChangeProof::read(&mut sub, p)?), 88 => BncsClientBody::AuthAccountUpgradeProof(AuthAccountUpgradeProof::read(&mut sub, p)?), 93 => BncsClientBody::ReportCrash(ReportCrash::read(&mut sub, p)?), 230 => BncsClientBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 231 => BncsClientBody::EnrollCommunityNode(EnrollCommunityNode::read(&mut sub, p)?), 232 => BncsClientBody::DeviceAuth(DeviceAuth::read(&mut sub, p)?), 75 => BncsClientBody::ExtraWork(ExtraWork::read(&mut sub, p)?), _ => BncsClientBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -2273,5 +2301,337 @@ impl EnrollCommunityNode {
         w.bytes(&self.label);
         w.int(u64::from(*&self.max_seats), 2);
         w.bytes(&self.mod_manifest_sha256);
+    }
+}
+
+/// 0xE8 DeviceAuth, client to server, version 1: a 1.14d client announces itself, redeems an invite, signs in with a
+/// device key or claims a link code; an owner makes a link code, lists and revokes devices. LinkStart and ListDevices have
+/// no payload. A signature covers the body before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuth {
+    pub version: u8,
+    /// Values: [`device_auth_kind`].
+    pub kind: u8,
+    pub payload: DeviceAuthPayload,
+}
+
+/// The `payload` of [`DeviceAuth`], selected by its switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceAuthPayload {
+    DeviceAuthAnnounce(DeviceAuthAnnounce),
+    DeviceAuthRedeem(DeviceAuthRedeem),
+    DeviceAuthLogin(DeviceAuthLogin),
+    DeviceAuthLinkClaim(DeviceAuthLinkClaim),
+    DeviceAuthRevokeDevice(DeviceAuthRevokeDevice),
+    /// No case matched: nothing was read.
+    NoCase,
+}
+impl Default for DeviceAuthPayload {
+    fn default() -> Self {
+        Self::NoCase
+    }
+}
+#[cfg(feature = "client")]
+impl DeviceAuthPayload {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::DeviceAuthAnnounce(v) => v.write(w),
+            Self::DeviceAuthRedeem(v) => v.write(w),
+            Self::DeviceAuthLogin(v) => v.write(w),
+            Self::DeviceAuthLinkClaim(v) => v.write(w),
+            Self::DeviceAuthRevokeDevice(v) => v.write(w),
+            Self::NoCase => {}
+        }
+    }
+}
+
+impl DeviceAuth {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_kind: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(device_auth_kind::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "kind: not valid (in-enum)")); }
+            v_kind = e;
+        }
+        let mut v_payload: DeviceAuthPayload = Default::default();
+        {
+            let e = match (v_kind as i64) { 0 => DeviceAuthPayload::DeviceAuthAnnounce(DeviceAuthAnnounce::read(r, p)?), 1 => DeviceAuthPayload::DeviceAuthRedeem(DeviceAuthRedeem::read(r, p)?), 2 => DeviceAuthPayload::DeviceAuthLogin(DeviceAuthLogin::read(r, p)?), 3 => DeviceAuthPayload::DeviceAuthLinkClaim(DeviceAuthLinkClaim::read(r, p)?), 6 => DeviceAuthPayload::DeviceAuthRevokeDevice(DeviceAuthRevokeDevice::read(r, p)?), _ => DeviceAuthPayload::NoCase };
+            v_payload = e;
+        }
+        Ok(Self { version: v_version, kind: v_kind, payload: v_payload })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.int(u64::from(*&self.kind), 1);
+        (&self.payload).write(w);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuthAnnounce {
+    pub client: u8,
+    pub forms: u32,
+    pub mod_channels: u32,
+}
+
+impl DeviceAuthAnnounce {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_client: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "client: not valid (min)")); }
+            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "client: not valid (max)")); }
+            v_client = e;
+        }
+        let mut v_forms: u32 = Default::default();
+        {
+            let e = r.int(4)? as u32;
+            v_forms = e;
+        }
+        let mut v_mod_channels: u32 = Default::default();
+        {
+            let e = r.int(4)? as u32;
+            v_mod_channels = e;
+        }
+        Ok(Self { client: v_client, forms: v_forms, mod_channels: v_mod_channels })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.client), 1);
+        w.int(u64::from(*&self.forms), 4);
+        w.int(u64::from(*&self.mod_channels), 4);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeviceAuthRedeem {
+    pub code: Vec<u8>,
+    pub len_account: u8,
+    pub account: Vec<u8>,
+    pub device_key: Vec<u8>,
+    pub len_label: u8,
+    pub label: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl std::fmt::Debug for DeviceAuthRedeem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DeviceAuthRedeem");
+        s.field("code_len", &self.code.len());
+        s.field("len_account", &self.len_account);
+        s.field("account", &self.account);
+        s.field("device_key_len", &self.device_key.len());
+        s.field("len_label", &self.len_label);
+        s.field("label", &self.label);
+        s.field("signature_len", &self.signature.len());
+        s.finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthRedeem {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_code: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(10i64, "code")?;
+            let e = sub.rest();
+            v_code = e;
+        }
+        let mut v_len_account: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (min)")); }
+            if !((e as i64) <= 15i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (max)")); }
+            v_len_account = e;
+        }
+        let mut v_account: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_len_account as i64), "account")?;
+            let e = sub.rest();
+            v_account = e;
+        }
+        let mut v_device_key: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "device_key")?;
+            let e = sub.rest();
+            v_device_key = e;
+        }
+        let mut v_len_label: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "len_label: not valid (max)")); }
+            v_len_label = e;
+        }
+        let mut v_label: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_len_label as i64), "label")?;
+            let e = sub.rest();
+            v_label = e;
+        }
+        let mut v_signature: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(64i64, "signature")?;
+            let e = sub.rest();
+            v_signature = e;
+        }
+        Ok(Self { code: v_code, len_account: v_len_account, account: v_account, device_key: v_device_key, len_label: v_len_label, label: v_label, signature: v_signature })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.code);
+        w.int(u64::from(*&self.len_account), 1);
+        w.bytes(&self.account);
+        w.bytes(&self.device_key);
+        w.int(u64::from(*&self.len_label), 1);
+        w.bytes(&self.label);
+        w.bytes(&self.signature);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeviceAuthLogin {
+    pub device_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl std::fmt::Debug for DeviceAuthLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DeviceAuthLogin");
+        s.field("device_key_len", &self.device_key.len());
+        s.field("signature_len", &self.signature.len());
+        s.finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthLogin {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_device_key: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "device_key")?;
+            let e = sub.rest();
+            v_device_key = e;
+        }
+        let mut v_signature: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(64i64, "signature")?;
+            let e = sub.rest();
+            v_signature = e;
+        }
+        Ok(Self { device_key: v_device_key, signature: v_signature })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.device_key);
+        w.bytes(&self.signature);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeviceAuthLinkClaim {
+    pub code: Vec<u8>,
+    pub device_key: Vec<u8>,
+    pub len_label: u8,
+    pub label: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl std::fmt::Debug for DeviceAuthLinkClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DeviceAuthLinkClaim");
+        s.field("code_len", &self.code.len());
+        s.field("device_key_len", &self.device_key.len());
+        s.field("len_label", &self.len_label);
+        s.field("label", &self.label);
+        s.field("signature_len", &self.signature.len());
+        s.finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthLinkClaim {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_code: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(5i64, "code")?;
+            let e = sub.rest();
+            v_code = e;
+        }
+        let mut v_device_key: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "device_key")?;
+            let e = sub.rest();
+            v_device_key = e;
+        }
+        let mut v_len_label: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "len_label: not valid (max)")); }
+            v_len_label = e;
+        }
+        let mut v_label: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_len_label as i64), "label")?;
+            let e = sub.rest();
+            v_label = e;
+        }
+        let mut v_signature: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(64i64, "signature")?;
+            let e = sub.rest();
+            v_signature = e;
+        }
+        Ok(Self { code: v_code, device_key: v_device_key, len_label: v_len_label, label: v_label, signature: v_signature })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.code);
+        w.bytes(&self.device_key);
+        w.int(u64::from(*&self.len_label), 1);
+        w.bytes(&self.label);
+        w.bytes(&self.signature);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuthRevokeDevice {
+    pub device: Vec<u8>,
+}
+
+impl DeviceAuthRevokeDevice {
+    #[cfg(feature = "server")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_device: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(8i64, "device")?;
+            let e = sub.rest();
+            v_device = e;
+        }
+        Ok(Self { device: v_device })
+    }
+    #[cfg(feature = "client")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.device);
     }
 }

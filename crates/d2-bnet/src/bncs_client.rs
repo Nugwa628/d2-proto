@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use super::device_auth::DeviceRequest as DeviceAuth;
 use super::wire::{
     Body, CBytes, Field, Reader, WireError, WireResult, Writer, count_u16, count_u32, dispatch, get_count,
     message, put_all,
@@ -636,5 +637,6 @@ dispatch!(
         0x65 => FriendsList,
         0xe6 => RealmIdentityProof,
         0xe7 => EnrollCommunityNode,
+        0xe8 => DeviceAuth,
     }
 );

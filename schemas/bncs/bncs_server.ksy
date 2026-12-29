@@ -71,6 +71,7 @@ seq:
         sid::auth_account_upgrade_proof: auth_account_logon_proof
         sid::realm_identity_proof: realm_identity_proof
         sid::enroll_community_node: enroll_community_node
+        sid::device_auth: device_auth
 types:
   status_only:
     seq:
@@ -522,6 +523,101 @@ types:
         type: u1
       - id: message
         size: message_len
+  device_auth:
+    doc: |
+      0xE8 DeviceAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. An all-zero
+      next_nonce in a refusal means that the gateway closes the connection.
+    seq:
+      - id: version
+        type: u1
+        valid: 1
+      - id: kind
+        type: u1
+        enum: device_auth_kind
+        valid:
+          in-enum: true
+      - id: payload
+        type:
+          switch-on: kind
+          cases:
+            device_auth_kind::announced: device_auth_announced
+            device_auth_kind::signed_in: device_auth_signed_in
+            device_auth_kind::refused: device_auth_refused
+            device_auth_kind::link_code: device_auth_link_code
+            device_auth_kind::devices: device_auth_devices
+            device_auth_kind::device_revoked: device_auth_device_revoked
+  device_auth_announced:
+    seq:
+      - id: forms
+        type: u4
+        valid:
+          min: 1
+          max: 1
+      - id: nonce
+        size: 32
+        redact: true
+  device_auth_signed_in:
+    seq:
+      - id: principal
+        type: u1
+        valid:
+          min: 1
+          max: 2
+      - id: len_account
+        type: u1
+        valid:
+          min: 1
+          max: 31
+      - id: account
+        size: len_account
+  device_auth_refused:
+    seq:
+      - id: reason
+        type: u4
+        valid:
+          min: 1
+          max: 13
+      - id: next_nonce
+        size: 32
+        redact: true
+  device_auth_link_code:
+    seq:
+      - id: code
+        size: 5
+        redact: true
+      - id: seconds_left
+        type: u2
+        valid:
+          min: 1
+          max: 600
+  device_auth_devices:
+    seq:
+      - id: count
+        type: u1
+        valid:
+          max: 16
+      - id: devices
+        type: device_auth_entry
+        repeat: expr
+        repeat-expr: count
+  device_auth_device_revoked:
+    seq:
+      - id: device
+        size: 8
+  device_auth_entry:
+    seq:
+      - id: device
+        size: 8
+      - id: linked_at
+        type: u8
+      - id: last_used
+        type: u8
+      - id: len_label
+        type: u1
+        valid:
+          max: 32
+      - id: label
+        size: len_label
 enums:
   sid:
     0x00: keep_alive
@@ -572,6 +668,14 @@ enums:
     0x69: friends_position
     0xe6: realm_identity_proof
     0xe7: enroll_community_node
+    0xe8: device_auth
+  device_auth_kind:
+    0x80: announced
+    0x81: signed_in
+    0x82: refused
+    0x83: link_code
+    0x84: devices
+    0x85: device_revoked
   enroll_status:
     '0': ok
     '1': err

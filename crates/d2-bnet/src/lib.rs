@@ -15,6 +15,7 @@ pub mod auth;
 pub mod bncs_client;
 pub mod bncs_server;
 pub mod bnftp;
+pub mod device_auth;
 pub mod frame;
 pub mod hash;
 pub mod layout;

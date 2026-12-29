@@ -66,6 +66,7 @@ pub mod sid {
     pub const FRIENDS_POSITION: i64 = 0x69;
     pub const REALM_IDENTITY_PROOF: i64 = 0xe6;
     pub const ENROLL_COMMUNITY_NODE: i64 = 0xe7;
+    pub const DEVICE_AUTH: i64 = 0xe8;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
@@ -117,6 +118,29 @@ pub mod sid {
             0x69 => "friends_position",
             0xe6 => "realm_identity_proof",
             0xe7 => "enroll_community_node",
+            0xe8 => "device_auth",
+            _ => return None,
+        })
+    }
+}
+
+/// Enum `device_auth_kind`: the named values.
+pub mod device_auth_kind {
+    pub const ANNOUNCED: i64 = 0x80;
+    pub const SIGNED_IN: i64 = 0x81;
+    pub const REFUSED: i64 = 0x82;
+    pub const LINK_CODE: i64 = 0x83;
+    pub const DEVICES: i64 = 0x84;
+    pub const DEVICE_REVOKED: i64 = 0x85;
+    /// The name of a value.
+    pub fn name(v: i64) -> Option<&'static str> {
+        Some(match v {
+            0x80 => "announced",
+            0x81 => "signed_in",
+            0x82 => "refused",
+            0x83 => "link_code",
+            0x84 => "devices",
+            0x85 => "device_revoked",
             _ => return None,
         })
     }
@@ -250,6 +274,7 @@ pub enum BncsServerBody {
     AuthAccountUpgrade(AuthAccountUpgrade),
     RealmIdentityProof(RealmIdentityProof),
     EnrollCommunityNode(EnrollCommunityNode),
+    DeviceAuth(DeviceAuth),
     /// No case matched: the raw bytes.
     Unmatched(Vec<u8>),
 }
@@ -299,6 +324,7 @@ impl BncsServerBody {
             Self::AuthAccountUpgrade(v) => v.write(w),
             Self::RealmIdentityProof(v) => v.write(w),
             Self::EnrollCommunityNode(v) => v.write(w),
+            Self::DeviceAuth(v) => v.write(w),
             Self::Unmatched(b) => w.bytes(b),
         }
     }
@@ -324,7 +350,7 @@ impl BncsServer {
         let mut v_body_rest: Vec<u8> = Vec::new();
         {
             let mut sub = r.sub(((v_length as i64) - 4i64), "body")?;
-            let e = match (v_opcode as i64) { 5 => BncsServerBody::ClientId(ClientId::read(&mut sub, p)?), 9 => BncsServerBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsServerBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsServerBody::ChannelList(ChannelList::read(&mut sub, p)?), 15 => BncsServerBody::ChatEvent(ChatEvent::read(&mut sub, p)?), 21 => BncsServerBody::CheckAd(CheckAd::read(&mut sub, p)?), 28 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 25 => BncsServerBody::MessageBox(MessageBox::read(&mut sub, p)?), 37 => BncsServerBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsServerBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 49 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 51 => BncsServerBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsServerBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsServerBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsServerBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 64 => BncsServerBody::QueryRealms2(QueryRealms2::read(&mut sub, p)?), 65 => BncsServerBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 70 => BncsServerBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsServerBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsServerBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 83 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 101 => BncsServerBody::FriendsList(FriendsList::read(&mut sub, p)?), 102 => BncsServerBody::FriendsUpdate(FriendsUpdate::read(&mut sub, p)?), 103 => BncsServerBody::FriendsAdd(FriendsAdd::read(&mut sub, p)?), 104 => BncsServerBody::FriendsRemove(FriendsRemove::read(&mut sub, p)?), 105 => BncsServerBody::FriendsPosition(FriendsPosition::read(&mut sub, p)?), 4 => BncsServerBody::ServerList(ServerList::read(&mut sub, p)?), 6 => BncsServerBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsServerBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 29 => BncsServerBody::LogonChallengeEx(LogonChallengeEx::read(&mut sub, p)?), 32 => BncsServerBody::Announcement(Announcement::read(&mut sub, p)?), 40 => BncsServerBody::LogonChallenge(LogonChallenge::read(&mut sub, p)?), 41 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 42 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 66 => BncsServerBody::CdKey3(CdKey3::read(&mut sub, p)?), 74 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 76 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 85 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 87 => BncsServerBody::AuthAccountUpgrade(AuthAccountUpgrade::read(&mut sub, p)?), 88 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 230 => BncsServerBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 231 => BncsServerBody::EnrollCommunityNode(EnrollCommunityNode::read(&mut sub, p)?), _ => BncsServerBody::Unmatched(sub.rest()) };
+            let e = match (v_opcode as i64) { 5 => BncsServerBody::ClientId(ClientId::read(&mut sub, p)?), 9 => BncsServerBody::GetAdvListEx(GetAdvListEx::read(&mut sub, p)?), 10 => BncsServerBody::EnterChat(EnterChat::read(&mut sub, p)?), 11 => BncsServerBody::ChannelList(ChannelList::read(&mut sub, p)?), 15 => BncsServerBody::ChatEvent(ChatEvent::read(&mut sub, p)?), 21 => BncsServerBody::CheckAd(CheckAd::read(&mut sub, p)?), 28 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 25 => BncsServerBody::MessageBox(MessageBox::read(&mut sub, p)?), 37 => BncsServerBody::Ping(Ping::read(&mut sub, p)?), 38 => BncsServerBody::ReadUserData(ReadUserData::read(&mut sub, p)?), 49 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 51 => BncsServerBody::GetFileTime(GetFileTime::read(&mut sub, p)?), 58 => BncsServerBody::LogonResponse2(LogonResponse2::read(&mut sub, p)?), 61 => BncsServerBody::CreateAccount2(CreateAccount2::read(&mut sub, p)?), 62 => BncsServerBody::LogonRealmEx(LogonRealmEx::read(&mut sub, p)?), 64 => BncsServerBody::QueryRealms2(QueryRealms2::read(&mut sub, p)?), 65 => BncsServerBody::QueryAdUrl(QueryAdUrl::read(&mut sub, p)?), 70 => BncsServerBody::NewsInfo(NewsInfo::read(&mut sub, p)?), 80 => BncsServerBody::AuthInfo(AuthInfo::read(&mut sub, p)?), 81 => BncsServerBody::AuthCheck(AuthCheck::read(&mut sub, p)?), 82 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 83 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 84 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 101 => BncsServerBody::FriendsList(FriendsList::read(&mut sub, p)?), 102 => BncsServerBody::FriendsUpdate(FriendsUpdate::read(&mut sub, p)?), 103 => BncsServerBody::FriendsAdd(FriendsAdd::read(&mut sub, p)?), 104 => BncsServerBody::FriendsRemove(FriendsRemove::read(&mut sub, p)?), 105 => BncsServerBody::FriendsPosition(FriendsPosition::read(&mut sub, p)?), 4 => BncsServerBody::ServerList(ServerList::read(&mut sub, p)?), 6 => BncsServerBody::StartVersioning(StartVersioning::read(&mut sub, p)?), 7 => BncsServerBody::ReportVersion(ReportVersion::read(&mut sub, p)?), 29 => BncsServerBody::LogonChallengeEx(LogonChallengeEx::read(&mut sub, p)?), 32 => BncsServerBody::Announcement(Announcement::read(&mut sub, p)?), 40 => BncsServerBody::LogonChallenge(LogonChallenge::read(&mut sub, p)?), 41 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 42 => BncsServerBody::StatusOnly(StatusOnly::read(&mut sub, p)?), 66 => BncsServerBody::CdKey3(CdKey3::read(&mut sub, p)?), 74 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 76 => BncsServerBody::WorkFile(WorkFile::read(&mut sub, p)?), 85 => BncsServerBody::AuthAccountLogon(AuthAccountLogon::read(&mut sub, p)?), 86 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 87 => BncsServerBody::AuthAccountUpgrade(AuthAccountUpgrade::read(&mut sub, p)?), 88 => BncsServerBody::AuthAccountLogonProof(AuthAccountLogonProof::read(&mut sub, p)?), 230 => BncsServerBody::RealmIdentityProof(RealmIdentityProof::read(&mut sub, p)?), 231 => BncsServerBody::EnrollCommunityNode(EnrollCommunityNode::read(&mut sub, p)?), 232 => BncsServerBody::DeviceAuth(DeviceAuth::read(&mut sub, p)?), _ => BncsServerBody::Unmatched(sub.rest()) };
             v_body_rest = sub.rest();
             v_body = e;
         }
@@ -2226,5 +2252,362 @@ impl EnrollCommunityNodeErr {
         w.int(u64::from(*&self.code), 4);
         w.int(u64::from(*&self.message_len), 1);
         w.bytes(&self.message);
+    }
+}
+
+/// 0xE8 DeviceAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. An all-zero
+/// next_nonce in a refusal means that the gateway closes the connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuth {
+    pub version: u8,
+    /// Values: [`device_auth_kind`].
+    pub kind: u8,
+    pub payload: DeviceAuthPayload,
+}
+
+/// The `payload` of [`DeviceAuth`], selected by its switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceAuthPayload {
+    DeviceAuthAnnounced(DeviceAuthAnnounced),
+    DeviceAuthSignedIn(DeviceAuthSignedIn),
+    DeviceAuthRefused(DeviceAuthRefused),
+    DeviceAuthLinkCode(DeviceAuthLinkCode),
+    DeviceAuthDevices(DeviceAuthDevices),
+    DeviceAuthDeviceRevoked(DeviceAuthDeviceRevoked),
+    /// No case matched: nothing was read.
+    NoCase,
+}
+impl Default for DeviceAuthPayload {
+    fn default() -> Self {
+        Self::NoCase
+    }
+}
+#[cfg(feature = "server")]
+impl DeviceAuthPayload {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::DeviceAuthAnnounced(v) => v.write(w),
+            Self::DeviceAuthSignedIn(v) => v.write(w),
+            Self::DeviceAuthRefused(v) => v.write(w),
+            Self::DeviceAuthLinkCode(v) => v.write(w),
+            Self::DeviceAuthDevices(v) => v.write(w),
+            Self::DeviceAuthDeviceRevoked(v) => v.write(w),
+            Self::NoCase => {}
+        }
+    }
+}
+
+impl DeviceAuth {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_version: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) == 1i64) { return Err(Error::new(ErrorKind::Invalid, "version: not valid (eq)")); }
+            v_version = e;
+        }
+        let mut v_kind: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !(device_auth_kind::name(e as i64).is_some()) { return Err(Error::new(ErrorKind::Invalid, "kind: not valid (in-enum)")); }
+            v_kind = e;
+        }
+        let mut v_payload: DeviceAuthPayload = Default::default();
+        {
+            let e = match (v_kind as i64) { 128 => DeviceAuthPayload::DeviceAuthAnnounced(DeviceAuthAnnounced::read(r, p)?), 129 => DeviceAuthPayload::DeviceAuthSignedIn(DeviceAuthSignedIn::read(r, p)?), 130 => DeviceAuthPayload::DeviceAuthRefused(DeviceAuthRefused::read(r, p)?), 131 => DeviceAuthPayload::DeviceAuthLinkCode(DeviceAuthLinkCode::read(r, p)?), 132 => DeviceAuthPayload::DeviceAuthDevices(DeviceAuthDevices::read(r, p)?), 133 => DeviceAuthPayload::DeviceAuthDeviceRevoked(DeviceAuthDeviceRevoked::read(r, p)?), _ => DeviceAuthPayload::NoCase };
+            v_payload = e;
+        }
+        Ok(Self { version: v_version, kind: v_kind, payload: v_payload })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.version), 1);
+        w.int(u64::from(*&self.kind), 1);
+        (&self.payload).write(w);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeviceAuthAnnounced {
+    pub forms: u32,
+    pub nonce: Vec<u8>,
+}
+
+impl std::fmt::Debug for DeviceAuthAnnounced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DeviceAuthAnnounced");
+        s.field("forms", &self.forms);
+        s.field("nonce_len", &self.nonce.len());
+        s.finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthAnnounced {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_forms: u32 = Default::default();
+        {
+            let e = r.int(4)? as u32;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "forms: not valid (min)")); }
+            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "forms: not valid (max)")); }
+            v_forms = e;
+        }
+        let mut v_nonce: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "nonce")?;
+            let e = sub.rest();
+            v_nonce = e;
+        }
+        Ok(Self { forms: v_forms, nonce: v_nonce })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.forms), 4);
+        w.bytes(&self.nonce);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuthSignedIn {
+    pub principal: u8,
+    pub len_account: u8,
+    pub account: Vec<u8>,
+}
+
+impl DeviceAuthSignedIn {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_principal: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "principal: not valid (min)")); }
+            if !((e as i64) <= 2i64) { return Err(Error::new(ErrorKind::Invalid, "principal: not valid (max)")); }
+            v_principal = e;
+        }
+        let mut v_len_account: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (min)")); }
+            if !((e as i64) <= 31i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (max)")); }
+            v_len_account = e;
+        }
+        let mut v_account: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_len_account as i64), "account")?;
+            let e = sub.rest();
+            v_account = e;
+        }
+        Ok(Self { principal: v_principal, len_account: v_len_account, account: v_account })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.principal), 1);
+        w.int(u64::from(*&self.len_account), 1);
+        w.bytes(&self.account);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeviceAuthRefused {
+    pub reason: u32,
+    pub next_nonce: Vec<u8>,
+}
+
+impl std::fmt::Debug for DeviceAuthRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DeviceAuthRefused");
+        s.field("reason", &self.reason);
+        s.field("next_nonce_len", &self.next_nonce.len());
+        s.finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthRefused {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_reason: u32 = Default::default();
+        {
+            let e = r.int(4)? as u32;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "reason: not valid (min)")); }
+            if !((e as i64) <= 13i64) { return Err(Error::new(ErrorKind::Invalid, "reason: not valid (max)")); }
+            v_reason = e;
+        }
+        let mut v_next_nonce: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(32i64, "next_nonce")?;
+            let e = sub.rest();
+            v_next_nonce = e;
+        }
+        Ok(Self { reason: v_reason, next_nonce: v_next_nonce })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.reason), 4);
+        w.bytes(&self.next_nonce);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeviceAuthLinkCode {
+    pub code: Vec<u8>,
+    pub seconds_left: u16,
+}
+
+impl std::fmt::Debug for DeviceAuthLinkCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DeviceAuthLinkCode");
+        s.field("code_len", &self.code.len());
+        s.field("seconds_left", &self.seconds_left);
+        s.finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthLinkCode {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_code: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(5i64, "code")?;
+            let e = sub.rest();
+            v_code = e;
+        }
+        let mut v_seconds_left: u16 = Default::default();
+        {
+            let e = r.int(2)? as u16;
+            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "seconds_left: not valid (min)")); }
+            if !((e as i64) <= 600i64) { return Err(Error::new(ErrorKind::Invalid, "seconds_left: not valid (max)")); }
+            v_seconds_left = e;
+        }
+        Ok(Self { code: v_code, seconds_left: v_seconds_left })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.code);
+        w.int(u64::from(*&self.seconds_left), 2);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuthDevices {
+    pub count: u8,
+    pub devices: Vec<DeviceAuthEntry>,
+}
+
+impl DeviceAuthDevices {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_count: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "count: not valid (max)")); }
+            v_count = e;
+        }
+        let mut v_devices: Vec<DeviceAuthEntry> = Default::default();
+        {
+            let mut items = Vec::new();
+            for _ in 0..(v_count as i64) {
+                let e = DeviceAuthEntry::read(r, p)?;
+                items.push(e);
+            }
+            v_devices = items;
+        }
+        Ok(Self { count: v_count, devices: v_devices })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.int(u64::from(*&self.count), 1);
+        for e in (&self.devices).iter() {
+            (e).write(w);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuthDeviceRevoked {
+    pub device: Vec<u8>,
+}
+
+impl DeviceAuthDeviceRevoked {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_device: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(8i64, "device")?;
+            let e = sub.rest();
+            v_device = e;
+        }
+        Ok(Self { device: v_device })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.device);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAuthEntry {
+    pub device: Vec<u8>,
+    pub linked_at: u64,
+    pub last_used: u64,
+    pub len_label: u8,
+    pub label: Vec<u8>,
+}
+
+impl DeviceAuthEntry {
+    #[cfg(feature = "client")]
+    #[allow(unused_variables, unused_mut, clippy::all)]
+    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
+        let mut v_device: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub(8i64, "device")?;
+            let e = sub.rest();
+            v_device = e;
+        }
+        let mut v_linked_at: u64 = Default::default();
+        {
+            let e = r.int(8)? as u64;
+            v_linked_at = e;
+        }
+        let mut v_last_used: u64 = Default::default();
+        {
+            let e = r.int(8)? as u64;
+            v_last_used = e;
+        }
+        let mut v_len_label: u8 = Default::default();
+        {
+            let e = r.int(1)? as u8;
+            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "len_label: not valid (max)")); }
+            v_len_label = e;
+        }
+        let mut v_label: Vec<u8> = Default::default();
+        {
+            let mut sub = r.sub((v_len_label as i64), "label")?;
+            let e = sub.rest();
+            v_label = e;
+        }
+        Ok(Self { device: v_device, linked_at: v_linked_at, last_used: v_last_used, len_label: v_len_label, label: v_label })
+    }
+    #[cfg(feature = "server")]
+    #[allow(clippy::all)]
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.device);
+        w.int(u64::from(*&self.linked_at), 8);
+        w.int(u64::from(*&self.last_used), 8);
+        w.int(u64::from(*&self.len_label), 1);
+        w.bytes(&self.label);
     }
 }
