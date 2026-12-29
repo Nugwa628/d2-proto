@@ -49,6 +49,7 @@ pub mod frame_type {
     pub const SEAT_ABORT_ACK: u16 = 0x0092;
     pub const PUNCH_HINT: u16 = 0x0093;
     pub const CLASSIC_SEAT_OFFER: u16 = 0x0094;
+    pub const SEAT_END: u16 = 0x0095;
 }
 
 /// A bit of [`Hello::edition_mask`] that is no edition: the node takes `ClassicSeatOffer` and sends `SeatTakeDevice`.
@@ -676,6 +677,25 @@ pub struct SeatTakeDevice {
     pub negotiated_manifest: [u8; 32],
 }
 
+wire_enum! {
+    /// Why the hub wants a player gone ([`SeatEnd`]).
+    pub enum SeatEndReason {
+        DeviceRevoked = 1,
+        InviteRevoked = 2,
+        AccountClosed = 3,
+    }
+}
+
+/// The hub asks for one player to leave as if their connection had closed: the hero leaves the game, the node sends the
+/// final save and that releases the lease. Unlike `LeaseRevoked` it costs no progress and the others play on.
+/// Only for a lease that came by [`ClassicSeatOffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatEnd {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub reason: SeatEndReason,
+}
+
 /// Hub-to-node D7 UDP hole-punch hint keyed by `ticket_nonce_hash` (`SHA-256(ticket.nonce)`).
 ///
 /// `Debug` redacts `ticket_nonce_hash` because it serves as the `D2PN` punch authentication key.
@@ -797,6 +817,7 @@ pub enum ControlFrame {
     },
     PunchHint(PunchHint),
     SaveReceipt(SaveReceipt),
+    SeatEnd(SeatEnd),
     LeaseRevoked {
         lease_id: u64,
         lease_epoch: u64,
@@ -870,6 +891,7 @@ impl ControlFrame {
             Self::PunchHint(_) => t::PUNCH_HINT,
             Self::SaveReceipt(_) => t::SAVE_RECEIPT,
             Self::LeaseRevoked { .. } => t::LEASE_REVOKED,
+            Self::SeatEnd(_) => t::SEAT_END,
             Self::SojEnroll { .. } => t::SOJ_ENROLL,
             Self::SojPoll { .. } => t::SOJ_POLL,
             Self::SojAnswer { .. } => t::SOJ_ANSWER,
@@ -1129,6 +1151,11 @@ impl ControlFrame {
                 w.u64(*lease_id);
                 w.u64(*lease_epoch);
                 w.u8(*reason);
+            }
+            Self::SeatEnd(m) => {
+                w.u64(m.lease_id);
+                w.u64(m.lease_epoch);
+                w.u8(m.reason.code());
             }
             Self::SojEnroll {
                 lease_id,
@@ -1472,6 +1499,11 @@ impl ControlFrame {
                 lease_epoch: r.u64()?,
                 reason: r.u8()?,
             },
+            t::SEAT_END => Self::SeatEnd(SeatEnd {
+                lease_id: r.u64()?,
+                lease_epoch: r.u64()?,
+                reason: SeatEndReason::from_code(r.u8()?)?,
+            }),
             t::SOJ_ENROLL => Self::SojEnroll {
                 lease_id: r.u64()?,
                 lease_epoch: r.u64()?,
@@ -2050,10 +2082,19 @@ mod tests {
         }
     }
 
+    fn seat_end() -> ControlFrame {
+        ControlFrame::SeatEnd(SeatEnd {
+            lease_id: 11,
+            lease_epoch: 3,
+            reason: SeatEndReason::DeviceRevoked,
+        })
+    }
+
     fn samples() -> Vec<ControlFrame> {
         let mut frames = older_samples();
         frames.push(classic_offer());
         frames.push(ControlFrame::SeatTakeDevice(device_take()));
+        frames.push(seat_end());
         frames
     }
 
@@ -2179,6 +2220,17 @@ mod tests {
     }
 
     #[test]
+    fn a_seat_end_has_the_documented_layout_and_known_reasons() {
+        let mut body = [11u64.to_le_bytes(), 3u64.to_le_bytes()].concat();
+        body.push(1);
+        assert_eq!(seat_end().encode().unwrap(), envelope(0x0095, &body));
+        for reason in [0, 4, 0xFF] {
+            body[16] = reason;
+            assert!(is_protocol(ControlFrame::decode(&envelope(0x0095, &body))));
+        }
+    }
+
+    #[test]
     fn the_classic_announcement_is_no_edition() {
         let Some(ControlFrame::Hello(mut hello)) = older_samples()
             .into_iter()
@@ -2211,7 +2263,7 @@ mod tests {
             seen.insert(frame.frame_type());
             write_control_frame(&mut stream, frame).unwrap();
         }
-        assert_eq!(seen.len(), 36, "one distinct type per frame");
+        assert_eq!(seen.len(), 37, "one distinct type per frame");
         let mut cursor = std::io::Cursor::new(stream);
         for frame in &frames {
             assert_eq!(&read_control_frame(&mut cursor).unwrap(), frame);
@@ -2259,7 +2311,7 @@ mod tests {
     #[test]
     fn unknown_types_and_oversize_frames_are_refused() {
         for t in [
-            0x0000u16, 0x0007, 0x0013, 0x0080, 0x008D, 0x008E, 0x0094, 0xFFFF,
+            0x0000u16, 0x0007, 0x0013, 0x0080, 0x008D, 0x008E, 0x0094, 0x0095, 0x0096, 0xFFFF,
         ] {
             assert!(
                 is_protocol(ControlFrame::decode(&envelope(t, &[]))),

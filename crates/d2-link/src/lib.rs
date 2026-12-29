@@ -25,8 +25,8 @@ pub use clock::{
     SystemAuthClock, VirtualAuthClock, VirtualFenceClock,
 };
 pub use control::{
-    ClassicSeatOffer, ControlFrame, EDITION_MASK_CLASSIC_SEATS, HeartbeatAck, PunchHint, SeatOffer,
-    SeatTakeDevice, Welcome, read_control_frame, write_control_frame,
+    ClassicSeatOffer, ControlFrame, EDITION_MASK_CLASSIC_SEATS, HeartbeatAck, PunchHint, SeatEnd,
+    SeatEndReason, SeatOffer, SeatTakeDevice, Welcome, read_control_frame, write_control_frame,
 };
 pub use streams::{JournalRecord, SaveGroup, SeatRecord};
 

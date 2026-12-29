@@ -387,6 +387,29 @@ pub fn negotiate_server_with_proof_and_mods<S: Read + Write>(
     verify: impl FnOnce(&ProofPresentation) -> ProofResult,
     manifest: &ModManifest,
 ) -> io::Result<(ProofPresentation, ModHandshake)> {
+    proof_and_mods(stream, profile, challenge, verify, manifest, validate_mod_handshake)
+}
+
+/// [`negotiate_server_with_proof_and_mods`] for a 1.14d seat with the realm proof: `manifest` holds only the mods this seat
+/// may use, and the client must answer with every one of them and no other.
+pub fn negotiate_server_with_proof_and_exact_mods<S: Read + Write>(
+    stream: &mut S,
+    profile: Profile,
+    challenge: &ProofChallenge,
+    verify: impl FnOnce(&ProofPresentation) -> ProofResult,
+    manifest: &ModManifest,
+) -> io::Result<(ProofPresentation, ModHandshake)> {
+    proof_and_mods(stream, profile, challenge, verify, manifest, validate_exact_mod_handshake)
+}
+
+fn proof_and_mods<S: Read + Write>(
+    stream: &mut S,
+    profile: Profile,
+    challenge: &ProofChallenge,
+    verify: impl FnOnce(&ProofPresentation) -> ProofResult,
+    manifest: &ModManifest,
+    validate: fn(&ModManifest, &ModHandshake) -> ModReject,
+) -> io::Result<(ProofPresentation, ModHandshake)> {
     if !profile.supports(CAP_REALM_PROOF) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -400,7 +423,7 @@ pub fn negotiate_server_with_proof_and_mods<S: Read + Write>(
     negotiate_server_profile_blocks(stream, profile)?;
     let presentation = negotiate_server_proof_blocks(stream, challenge, verify)?;
     let handshake = if profile.supports(CAP_MOD_PROTOCOL) {
-        negotiate_server_mod_blocks(stream, manifest, validate_mod_handshake)?
+        negotiate_server_mod_blocks(stream, manifest, validate)?
     } else {
         ModHandshake::default()
     };
@@ -895,6 +918,34 @@ mod proof_and_mods_tests {
             answer
         });
         assert_eq!((extra.issues[0].reason, extra.issues[0].mod_id.as_str()), (ModRejectReason::ClientRefused, "dev"));
+    }
+
+    /// The owner's own 1.14d client is held to the same rule; a D2R client is not.
+    #[test]
+    fn only_the_exact_form_of_the_realm_proof_refuses_a_left_out_mod() {
+        let profile = proof_profile(true);
+        let manifest = ModManifest::default().offering_wide_states();
+        for exact in [false, true] {
+            let (mut client, mut server) = PeerStream::test_pair().unwrap();
+            let offer = manifest.clone();
+            let served = thread::spawn(move || {
+                let challenge = ProofChallenge::new(30, [9; 32]);
+                let accept = |_: &ProofPresentation| ProofResult::accepted();
+                if exact {
+                    negotiate_server_with_proof_and_exact_mods(&mut server, profile, &challenge, accept, &offer)
+                } else {
+                    negotiate_server_with_proof_and_mods(&mut server, profile, &challenge, accept, &offer)
+                }
+            });
+            negotiate_client_profile_blocks(&mut client, profile).unwrap();
+            let challenge = ProofChallenge::read_from(&mut client).unwrap();
+            client.write_all(&presentation(&challenge).encode().unwrap()).unwrap();
+            assert!(ProofResult::read_from(&mut client).unwrap().is_accepted());
+            ModManifest::read_from(&mut client).unwrap();
+            client.write_all(&ModHandshake::default().encode().unwrap()).unwrap();
+            assert_eq!(ModReject::read_from(&mut client).unwrap().accepted, !exact);
+            assert_eq!(served.join().unwrap().is_err(), exact);
+        }
     }
 
     #[test]
