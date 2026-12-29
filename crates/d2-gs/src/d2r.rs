@@ -14,10 +14,11 @@ pub use crate::d2r_events::{
 };
 pub use crate::d2r_mods::{
     BAG_ROWS, ClientModEntry, MAX_MOD_MANIFEST_ENTRIES, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_STRING_LEN,
-    MOD_HANDSHAKE, MOD_MANIFEST, MOD_MESSAGE, MOD_REJECT, ModHandshake, ModManifest,
-    ModManifestEntry, ModNegotiationError, ModReject, ModRejectIssue, ModRejectReason, SemVer, WIDE_STATES, WIDE_STATES_CHANNEL,
-    WIDE_STATES_VERSION,
-    compare_semver, validate_mod_handshake, version_satisfies_min,
+    MISSILE_OUTCOMES, MISSILE_OUTCOMES_CHANNEL, MISSILE_OUTCOMES_VERSION, MOD_HANDSHAKE,
+    MOD_MANIFEST, MOD_MESSAGE, MOD_REJECT, ModHandshake, ModManifest, ModManifestEntry,
+    ModNegotiationError, ModReject, ModRejectIssue, ModRejectReason, SemVer, WIDE_STATES,
+    WIDE_STATES_CHANNEL, WIDE_STATES_VERSION, compare_semver, is_core_handshake_mod,
+    validate_mod_handshake, version_satisfies_min,
 };
 pub use crate::d2r_proof::{
     CHALLENGE_LEN, MACHINE_HASH_SIZE, MAX_PROOF_DETAIL_LEN, MAX_PROOF_TTL_SECS, MAX_TOKEN_LEN,
@@ -512,7 +513,9 @@ fn negotiate_client_mod_blocks<S: Read + Write>(
     build_handshake: impl FnOnce(&ModManifest) -> ModHandshake,
 ) -> Result<ModManifest, ModNegotiationError> {
     let manifest = ModManifest::read_from(stream)?;
-    let handshake = build_handshake(&manifest).answering_wide_states(&manifest);
+    let handshake = build_handshake(&manifest)
+        .answering_wide_states(&manifest)
+        .answering_missile_outcomes(&manifest);
     stream.write_all(&handshake.encode()?)?;
     stream.flush()?;
     let outcome = ModReject::read_from(stream)?;

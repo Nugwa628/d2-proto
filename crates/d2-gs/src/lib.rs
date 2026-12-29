@@ -48,6 +48,7 @@ pub mod item_commands;
 pub mod layout;
 pub mod merchant;
 pub mod merchant_trade;
+pub mod missile_outcomes;
 #[cfg(feature = "serde")]
 pub mod mod_packets;
 pub mod monsters;
