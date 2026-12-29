@@ -25,6 +25,7 @@ pub use crate::d2r_proof::{
     PROOF_ACTION_RESULT, PROOF_OPCODE, PROOF_PROTOCOL_VERSION, PROOF_SIZE, ProofChallenge,
     ProofNegotiationError, ProofPresentation, ProofResult, ProofStatus, SESSION_EXPIRED_MESSAGE,
 };
+use crate::seat_proof::{SeatChallenge, SeatProof};
 
 pub const CAP_NATIVE_TABLES: u32 = 1;
 pub const CAP_NATIVE_SAVE: u32 = 1 << 1;
@@ -405,14 +406,50 @@ pub fn negotiate_server_with_proof_and_mods<S: Read + Write>(
     Ok((presentation, handshake))
 }
 
+/// As [`negotiate_server_with_proof_and_mods`], for a seat whose signed ticket names a device key: `0xED` actions 4 and
+/// 5 stand in the place of 1 and 2. `verify` checks the signature with the ticket's key and this connection's exporter.
+/// `manifest` holds only the mods this seat may use.
+pub fn negotiate_server_with_seat_proof_and_mods<S: Read + Write>(
+    stream: &mut S,
+    profile: Profile,
+    challenge: &SeatChallenge,
+    verify: impl FnOnce(&SeatProof) -> ProofResult,
+    manifest: &ModManifest,
+) -> io::Result<ModHandshake> {
+    if !profile.supports(CAP_REALM_PROOF) {
+        return Err(Error::new(ErrorKind::InvalidInput, "a seat proof requires CAP_REALM_PROOF"));
+    }
+    if profile.supports(CAP_MOD_PROTOCOL) {
+        manifest.validate()?;
+    }
+    let challenge = challenge.encode()?;
+    negotiate_server_profile_blocks(stream, profile)?;
+    exchange_server_proof(stream, &challenge, SeatProof::read_from, verify)?;
+    if profile.supports(CAP_MOD_PROTOCOL) {
+        negotiate_server_mod_blocks(stream, manifest)
+    } else {
+        Ok(ModHandshake::default())
+    }
+}
+
 fn negotiate_server_proof_blocks<S: Read + Write>(
     stream: &mut S,
     challenge: &ProofChallenge,
     verify: impl FnOnce(&ProofPresentation) -> ProofResult,
 ) -> io::Result<ProofPresentation> {
-    stream.write_all(&challenge.encode()?)?;
+    exchange_server_proof(stream, &challenge.encode()?, ProofPresentation::read_from, verify)
+}
+
+/// One attempt at either kind of `0xED` proof: the challenge, the client's answer and the result.
+fn exchange_server_proof<S: Read + Write, P>(
+    stream: &mut S,
+    challenge: &[u8],
+    read_answer: impl FnOnce(&mut S) -> io::Result<P>,
+    verify: impl FnOnce(&P) -> ProofResult,
+) -> io::Result<P> {
+    stream.write_all(challenge)?;
     stream.flush()?;
-    let presentation = match ProofPresentation::read_from(stream) {
+    let presentation = match read_answer(stream) {
         Ok(pres) => pres,
         Err(err) => {
             let status = match err.kind() {
@@ -646,6 +683,16 @@ pub fn negotiate_client_proof_and_mods<S: Read + Write>(
     }
     negotiate_client_profile_blocks(stream, profile).map_err(ProofNegotiationError::Io)?;
     let (challenge, presentation) = negotiate_client_proof_blocks(stream, build_presentation)?;
+    let (base_profile, manifest_accepted) = negotiate_client_after_proof(stream, profile, installed_mods)?;
+    Ok(ProofOutcome { base_profile, manifest_accepted, challenge, presentation })
+}
+
+/// The base profile and, when [`CAP_MOD_PROTOCOL`] is set, the accepted mod manifest.
+fn negotiate_client_after_proof<S: Read + Write>(
+    stream: &mut S,
+    profile: Profile,
+    installed_mods: &[ClientModEntry],
+) -> Result<(Profile, Option<ModManifest>), ModNegotiationError> {
     let manifest_accepted = if profile.supports(CAP_MOD_PROTOCOL) {
         Some(negotiate_client_mod_blocks(stream, |manifest| ModHandshake {
             mods: installed_mods
@@ -658,8 +705,38 @@ pub fn negotiate_client_proof_and_mods<S: Read + Write>(
     } else {
         None
     };
-    let base_profile = Profile { capabilities: profile.capabilities & !CAP_REALM_PROOF, ..profile };
-    Ok(ProofOutcome { base_profile, manifest_accepted, challenge, presentation })
+    Ok((Profile { capabilities: profile.capabilities & !CAP_REALM_PROOF, ..profile }, manifest_accepted))
+}
+
+/// The client side of a combined seat-proof and mod negotiation; the fields are those of [`ProofOutcome`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatProofOutcome {
+    pub base_profile: Profile,
+    pub manifest_accepted: Option<ModManifest>,
+}
+
+/// Client side of [`negotiate_server_with_seat_proof_and_mods`]. `sign` returns the signature over the challenge's nonce,
+/// this connection's exporter and the ticket that was sent. A realm proof challenge is refused and `sign` is not called.
+pub fn negotiate_client_seat_proof_and_mods<S: Read + Write>(
+    stream: &mut S,
+    profile: Profile,
+    installed_mods: &[ClientModEntry],
+    sign: impl FnOnce(&SeatChallenge) -> Result<[u8; 64], ProofNegotiationError>,
+) -> Result<SeatProofOutcome, ProofAndModsError> {
+    if !profile.supports(CAP_REALM_PROOF) {
+        return Err(Error::new(ErrorKind::InvalidInput, "a seat proof requires CAP_REALM_PROOF").into());
+    }
+    negotiate_client_profile_blocks(stream, profile)?;
+    let challenge = SeatChallenge::read_from(stream)?;
+    let proof = SeatProof { signature: sign(&challenge)? };
+    stream.write_all(&proof.encode())?;
+    stream.flush()?;
+    let result = ProofResult::read_from(stream)?;
+    if !result.is_accepted() {
+        return Err(ProofNegotiationError::Rejected(result).into());
+    }
+    let (base_profile, manifest_accepted) = negotiate_client_after_proof(stream, profile, installed_mods)?;
+    Ok(SeatProofOutcome { base_profile, manifest_accepted })
 }
 
 #[cfg(test)]
@@ -753,5 +830,93 @@ mod proof_and_mods_tests {
         })
         .unwrap_err();
         assert!(matches!(error, ProofAndModsError::Proof(ProofNegotiationError::Io(_))));
+    }
+
+    const SIGNATURE: [u8; 64] = [0xC3; 64];
+
+    fn seat_challenge() -> SeatChallenge {
+        SeatChallenge { ttl_secs: 30, nonce: [9; 32] }
+    }
+
+    #[test]
+    fn a_seat_proof_is_followed_by_the_mods_of_that_seat() {
+        let profile = proof_profile(true);
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = thread::spawn(move || {
+            negotiate_server_with_seat_proof_and_mods(
+                &mut server,
+                profile,
+                &seat_challenge(),
+                |proof| {
+                    assert_eq!(proof.signature, SIGNATURE);
+                    ProofResult::accepted()
+                },
+                &ModManifest::default(),
+            )
+        });
+        let outcome = negotiate_client_seat_proof_and_mods(&mut client, profile, &[], |challenge| {
+            assert_eq!(*challenge, seat_challenge());
+            Ok(SIGNATURE)
+        })
+        .unwrap();
+        assert!(served.join().unwrap().unwrap().mods.is_empty());
+        assert_eq!(outcome.base_profile, Profile::new(95032, ALL_CAPABILITIES));
+        assert_eq!(outcome.manifest_accepted, Some(ModManifest::default()));
+    }
+
+    #[test]
+    fn a_refused_seat_proof_ends_before_the_mods() {
+        let profile = proof_profile(true);
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = thread::spawn(move || {
+            negotiate_server_with_seat_proof_and_mods(
+                &mut server,
+                profile,
+                &seat_challenge(),
+                |_| ProofResult::rejected(ProofStatus::InvalidProof, "no"),
+                &ModManifest::default(),
+            )
+        });
+        let error =
+            negotiate_client_seat_proof_and_mods(&mut client, profile, &[], |_| Ok(SIGNATURE)).unwrap_err();
+        assert!(matches!(error, ProofAndModsError::Proof(ProofNegotiationError::Rejected(_))), "{error}");
+        assert_eq!(served.join().unwrap().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    /// Neither side takes the other kind of proof, whoever is the one that asks for it.
+    #[test]
+    fn the_kind_of_proof_can_not_be_changed_on_the_wire() {
+        let profile = proof_profile(false);
+
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = thread::spawn(move || {
+            negotiate_server_with_proof(&mut server, profile, &ProofChallenge::new(30, [9; 32]), |_| {
+                panic!("nothing to verify")
+            })
+        });
+        let error = negotiate_client_seat_proof_and_mods(&mut client, profile, &[], |_| {
+            panic!("a device key must not sign for a realm challenge")
+        })
+        .unwrap_err();
+        assert!(matches!(error, ProofAndModsError::Proof(ProofNegotiationError::Io(_))), "{error}");
+        drop(client);
+        assert!(served.join().unwrap().is_err());
+
+        let (mut client, mut server) = PeerStream::test_pair().unwrap();
+        let served = thread::spawn(move || {
+            negotiate_server_with_seat_proof_and_mods(
+                &mut server,
+                profile,
+                &seat_challenge(),
+                |_| panic!("nothing to verify"),
+                &ModManifest::default(),
+            )
+        });
+        negotiate_client_profile_blocks(&mut client, profile).unwrap();
+        SeatChallenge::read_from(&mut client).unwrap();
+        client.write_all(&presentation(&ProofChallenge::new(30, [9; 32])).encode().unwrap()).unwrap();
+        client.flush().unwrap();
+        assert_eq!(ProofResult::read_from(&mut client).unwrap().status, ProofStatus::Malformed);
+        assert!(served.join().unwrap().is_err());
     }
 }

@@ -57,6 +57,7 @@ pub mod open_game;
 pub mod party_roster;
 pub mod quest_record;
 pub mod quest_status;
+pub mod seat_proof;
 pub mod skill_casts;
 pub mod skill_hotkeys;
 pub mod skill_packets;
