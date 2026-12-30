@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Version 2 tickets: a version 1 body with a [`SeatGrant`], under its own signing domain, for classic seats only.
 
 use ed25519_dalek::Signature;

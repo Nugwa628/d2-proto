@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Device keys: the Ed25519 key a linked or invited 1.14d client signs in with, bound to one TLS connection.
 //!
 //! Both signatures cover `domain || exporter || nonce || SHA-256(payload)`; the domains keep a gateway request

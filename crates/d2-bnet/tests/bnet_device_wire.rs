@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Byte-exact wire tests for the 0xE8 DeviceAuth BNCS extension, cross-checked against the generated `spec/bncs`
 //! layout readers.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! The device-key seat proof: `0xED` actions 4 and 5, for a 1.14d seat whose signed ticket names a device key.
 //!
 //! - `SeatChallenge`, server to client, 38 bytes: `ED 04 | version 1 | flags 0 | ttl_secs u16 (1..=300) | nonce [32]`

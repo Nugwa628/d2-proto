@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! 0xE8 DeviceAuth, version 1: how a 1.14d client announces itself, redeems an invite and signs in with a device key,
 //! and how an owner links and revokes devices (layout: spec/bncs). A gateway takes it only over QUIC.
 //!

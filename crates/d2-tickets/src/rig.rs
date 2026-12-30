@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! TEST ONLY: made-up owner proofs for a local test realm, behind the `rig-proof` feature.
 //!
 //! They stand in for the Battle.net proof and prove nothing. They are still bound to the connection and its nonce.

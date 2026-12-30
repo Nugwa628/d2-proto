@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! What a classic (1.14d) seat is and may do: the signed 48 bytes that a v2 ticket and its seat offer both carry.
 
 use ed25519_dalek::VerifyingKey;
