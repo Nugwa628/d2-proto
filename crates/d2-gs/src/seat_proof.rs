@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The device-key seat proof: `0xED` actions 4 and 5, for a 1.14d seat whose signed ticket names a device key.
+//! The session-key seat proof: `0xED` actions 4 and 5, for a 1.14d seat, whose signed ticket names a session key.
 //!
 //! - `SeatChallenge`, server to client, 38 bytes: `ED 04 | version 1 | flags 0 | ttl_secs u16 (1..=300) | nonce [32]`
 //! - `SeatProof`, client to server, 68 bytes: `ED 05 | version 1 | flags 0 | signature [64]`
 //!
 //! The answer is a [`ProofResult`](crate::d2r_proof::ProofResult) (`ED 03`). What is signed is in `d2-tickets`
-//! (`DeviceKey::sign_seat`). The server chooses this or the realm proof from the ticket alone; neither side accepts the
+//! (`SessionKey::sign_seat`). The server chooses this or the realm proof from the ticket alone; neither side accepts the
 //! other kind in its place.
 
 use std::fmt;

@@ -137,11 +137,8 @@ switch-on = "opcode"
 
 [enums.device_auth_kind]
 0x80 = "announced"
-0x81 = "signed_in"
+0x81 = "bound"
 0x82 = "refused"
-0x83 = "link_code"
-0x84 = "devices"
-0x85 = "device_revoked"
 
 [enums.enroll_status]
 0 = "ok"
@@ -862,8 +859,8 @@ size = "message_len"
 
 [types.device_auth]
 doc = """
-0xE8 DeviceAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. An all-zero
-next_nonce in a refusal means that the gateway closes the connection.
+0xE8 ClassicAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. Bound has no
+payload. An all-zero next_nonce in a refusal means that the gateway closes the connection.
 """
 
 [[types.device_auth.seq]]
@@ -887,11 +884,7 @@ switch-on = "kind"
 
 [types.device_auth.seq.type.cases]
 "device_auth_kind::announced" = "device_auth_announced"
-"device_auth_kind::signed_in" = "device_auth_signed_in"
 "device_auth_kind::refused" = "device_auth_refused"
-"device_auth_kind::link_code" = "device_auth_link_code"
-"device_auth_kind::devices" = "device_auth_devices"
-"device_auth_kind::device_revoked" = "device_auth_device_revoked"
 
 [[types.device_auth_announced.seq]]
 id = "forms"
@@ -902,29 +895,13 @@ min = 1
 max = 1
 
 [[types.device_auth_announced.seq]]
+id = "mod_channels"
+type = "u4"
+
+[[types.device_auth_announced.seq]]
 id = "nonce"
 size = 32
 redact = true
-
-[[types.device_auth_signed_in.seq]]
-id = "principal"
-type = "u1"
-
-[types.device_auth_signed_in.seq.valid]
-min = 1
-max = 2
-
-[[types.device_auth_signed_in.seq]]
-id = "len_account"
-type = "u1"
-
-[types.device_auth_signed_in.seq.valid]
-min = 1
-max = 31
-
-[[types.device_auth_signed_in.seq]]
-id = "account"
-size = "len_account"
 
 [[types.device_auth_refused.seq]]
 id = "reason"
@@ -932,62 +909,9 @@ type = "u4"
 
 [types.device_auth_refused.seq.valid]
 min = 1
-max = 13
+max = 5
 
 [[types.device_auth_refused.seq]]
 id = "next_nonce"
 size = 32
 redact = true
-
-[[types.device_auth_link_code.seq]]
-id = "code"
-size = 5
-redact = true
-
-[[types.device_auth_link_code.seq]]
-id = "seconds_left"
-type = "u2"
-
-[types.device_auth_link_code.seq.valid]
-min = 1
-max = 600
-
-[[types.device_auth_devices.seq]]
-id = "count"
-type = "u1"
-
-[types.device_auth_devices.seq.valid]
-max = 16
-
-[[types.device_auth_devices.seq]]
-id = "devices"
-type = "device_auth_entry"
-repeat = "expr"
-repeat-expr = "count"
-
-[[types.device_auth_device_revoked.seq]]
-id = "device"
-size = 8
-
-[[types.device_auth_entry.seq]]
-id = "device"
-size = 8
-
-[[types.device_auth_entry.seq]]
-id = "linked_at"
-type = "u8"
-
-[[types.device_auth_entry.seq]]
-id = "last_used"
-type = "u8"
-
-[[types.device_auth_entry.seq]]
-id = "len_label"
-type = "u1"
-
-[types.device_auth_entry.seq.valid]
-max = 32
-
-[[types.device_auth_entry.seq]]
-id = "label"
-size = "len_label"

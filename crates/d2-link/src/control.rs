@@ -666,7 +666,8 @@ pub struct ClassicSeatOffer {
     pub grant: SeatGrant,
 }
 
-/// The take of a seat that was proved with a device key. It carries no entitlements: the hub has them in its lease.
+/// The take of a seat that was proved with the session key of its grant (`device_key`). It carries no entitlements: a
+/// classic seat has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeatTakeDevice {
     pub lease_id: u64,
@@ -678,10 +679,8 @@ pub struct SeatTakeDevice {
 }
 
 wire_enum! {
-    /// Why the hub wants a player gone ([`SeatEnd`]).
+    /// Why the hub wants a player gone ([`SeatEnd`]). Codes 1 and 2 were once other reasons and stay refused.
     pub enum SeatEndReason {
-        DeviceRevoked = 1,
-        InviteRevoked = 2,
         AccountClosed = 3,
     }
 }
@@ -795,7 +794,7 @@ pub enum ControlFrame {
         entitlements: u32,
         negotiated_manifest: [u8; 32],
     },
-    /// As `SeatTake`, for a seat proved with a device key; answered by `SeatTakeAck`.
+    /// As `SeatTake`, for a seat proved with a session key; answered by `SeatTakeAck`.
     SeatTakeDevice(SeatTakeDevice),
     SeatTakeAck {
         lease_id: u64,
@@ -1614,7 +1613,7 @@ pub fn read_control_frame<R: Read>(reader: &mut R) -> LinkResult<ControlFrame> {
 
 #[cfg(test)]
 mod tests {
-    use d2_tickets::{DeviceKey, Principal, SeatCapabilities, SeatProofKind};
+    use d2_tickets::{Principal, SeatCapabilities, SeatProofKind, SessionKey};
     use sha2::Digest;
 
     use super::*;
@@ -2047,8 +2046,8 @@ mod tests {
 
     fn grant() -> SeatGrant {
         SeatGrant {
-            principal: Principal::InvitedClassic,
-            proof: SeatProofKind::DeviceKey(DeviceKey::from_seed(&[9; 32]).public()),
+            principal: Principal::Classic,
+            proof: SeatProofKind::SessionKey(SessionKey::from_seed(&[9; 32]).public()),
             capabilities: SeatCapabilities::classic(0x6e),
             entitlements: 0,
         }
@@ -2077,7 +2076,7 @@ mod tests {
             lease_epoch: 3,
             attempt_id: [6; 16],
             identity_ref: [2; 16],
-            device_key: DeviceKey::from_seed(&[9; 32]).public(),
+            device_key: SessionKey::from_seed(&[9; 32]).public(),
             negotiated_manifest: [8; 32],
         }
     }
@@ -2086,7 +2085,7 @@ mod tests {
         ControlFrame::SeatEnd(SeatEnd {
             lease_id: 11,
             lease_epoch: 3,
-            reason: SeatEndReason::DeviceRevoked,
+            reason: SeatEndReason::AccountClosed,
         })
     }
 
@@ -2184,11 +2183,23 @@ mod tests {
     fn a_classic_offer_with_a_forged_grant_is_refused() {
         let good = classic_offer().encode().unwrap();
         let at = good.len() - d2_tickets::SEAT_GRANT_LEN;
-        // Unknown principal, realm proof for an invited player, reserved, no classic seat, unknown channel, entitlements.
-        for (offset, value) in [(0, 3), (1, 1), (2, 1), (4, 0), (8, 0x80), (12, 1)] {
+        // Unknown and old principals and proofs, reserved, no classic seat, unknown channel, entitlements.
+        for (offset, value) in [
+            (0, 1),
+            (0, 3),
+            (1, 1),
+            (1, 3),
+            (2, 1),
+            (4, 0),
+            (8, 0x80),
+            (12, 1),
+        ] {
             let mut bad = good.clone();
             bad[at + offset] = value;
-            assert!(is_protocol(ControlFrame::decode(&bad)), "byte {offset}");
+            assert!(
+                is_protocol(ControlFrame::decode(&bad)),
+                "byte {offset} = {value}"
+            );
         }
         let mut no_key = good;
         no_key[at + 16..].fill(0);
@@ -2222,9 +2233,9 @@ mod tests {
     #[test]
     fn a_seat_end_has_the_documented_layout_and_known_reasons() {
         let mut body = [11u64.to_le_bytes(), 3u64.to_le_bytes()].concat();
-        body.push(1);
+        body.push(3);
         assert_eq!(seat_end().encode().unwrap(), envelope(0x0095, &body));
-        for reason in [0, 4, 0xFF] {
+        for reason in [0, 1, 2, 4, 0xFF] {
             body[16] = reason;
             assert!(is_protocol(ControlFrame::decode(&envelope(0x0095, &body))));
         }

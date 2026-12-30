@@ -431,7 +431,7 @@ fn proof_and_mods<S: Read + Write>(
     Ok((presentation, handshake))
 }
 
-/// As [`negotiate_server_with_proof_and_mods`], for a seat whose signed ticket names a device key: `0xED` actions 4 and
+/// As [`negotiate_server_with_proof_and_mods`], for a seat whose signed ticket names a session key: `0xED` actions 4 and
 /// 5 stand in the place of 1 and 2. `verify` checks the signature with the ticket's key and this connection's exporter.
 /// `manifest` holds only the mods this seat may use; the client must answer with every one of them and no other.
 pub fn negotiate_server_with_seat_proof_and_mods<S: Read + Write>(
@@ -982,7 +982,7 @@ mod proof_and_mods_tests {
             })
         });
         let error = negotiate_client_seat_proof_and_mods(&mut client, profile, &[], |_| {
-            panic!("a device key must not sign for a realm challenge")
+            panic!("a session key must not sign for a realm challenge")
         })
         .unwrap_err();
         assert!(matches!(error, ProofAndModsError::Proof(ProofNegotiationError::Io(_))), "{error}");

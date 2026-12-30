@@ -1,7 +1,7 @@
 //! Ed25519-signed game-join tickets for multi-node realms: 280-byte wire format, key rotation, verification and replay cache.
 //!
-//! Classic (1.14d) seats have a 328-byte v2 ticket with a signed [`SeatGrant`]; linked and invited players prove a seat
-//! with a [`DeviceKey`]. Native seats keep v1 unchanged.
+//! Classic (1.14d) seats have a 328-byte v2 ticket with a signed [`SeatGrant`]; the player proves the seat with
+//! the [`SessionKey`] that the grant names. Native seats keep v1 unchanged.
 
 mod body;
 mod crypto;
@@ -20,11 +20,12 @@ pub use body::{
     encode_character_name, encode_node_id,
 };
 pub use crypto::{
-    account_ref_from_key, generate_nonce, identity_ref_from_user_hash, nonce_hash, ticket_tag,
+    account_ref_from_key, generate_nonce, identity_ref_from_classic, identity_ref_from_user_hash,
+    nonce_hash, ticket_tag,
 };
 pub use device::{
-    DEVICE_SIGNATURE_LEN, DeviceKey, ProofBinding, device_ref, identity_ref_from_invited,
-    verify_device_login, verify_seat_proof,
+    DEVICE_SIGNATURE_LEN, DeviceKey, ProofBinding, SESSION_SIGNATURE_LEN, SessionKey,
+    verify_classic_bind, verify_seat_proof,
 };
 pub use error::{KeyError, ReplayError, TicketError};
 pub use grant::{
@@ -49,6 +50,7 @@ pub const SIGNING_DOMAIN: &[u8] = b"d2-tickets/v1\0";
 pub const SEAT_TICKET_VERSION: u8 = 2;
 pub const SEAT_SIGNING_DOMAIN: &[u8] = b"d2-tickets/v2\0";
 pub const IDENTITY_REF_DOMAIN: &[u8] = b"d2-tickets/uh/v1\0";
+pub const CLASSIC_IDENTITY_REF_DOMAIN: &[u8] = b"d2-tickets/classic/v1\0";
 pub const ACCOUNT_REF_DOMAIN: &[u8] = b"d2-tickets/acct/v1\0";
 pub(crate) const TAG_DOMAIN: &[u8] = b"d2-tickets/tag/v1\0";
 pub const FLAG_HARDCORE: u8 = 0x01;

@@ -133,22 +133,12 @@ pub mod sid {
 /// Enum `device_auth_kind`: the named values.
 pub mod device_auth_kind {
     pub const ANNOUNCE: i64 = 0x0;
-    pub const REDEEM: i64 = 0x1;
-    pub const LOGIN: i64 = 0x2;
-    pub const LINK_CLAIM: i64 = 0x3;
-    pub const LINK_START: i64 = 0x4;
-    pub const LIST_DEVICES: i64 = 0x5;
-    pub const REVOKE_DEVICE: i64 = 0x6;
+    pub const CLASSIC_BIND: i64 = 0x1;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
             0x0 => "announce",
-            0x1 => "redeem",
-            0x2 => "login",
-            0x3 => "link_claim",
-            0x4 => "link_start",
-            0x5 => "list_devices",
-            0x6 => "revoke_device",
+            0x1 => "classic_bind",
             _ => return None,
         })
     }
@@ -2304,9 +2294,8 @@ impl EnrollCommunityNode {
     }
 }
 
-/// 0xE8 DeviceAuth, client to server, version 1: a 1.14d client announces itself, redeems an invite, signs in with a
-/// device key or claims a link code; an owner makes a link code, lists and revokes devices. LinkStart and ListDevices have
-/// no payload. A signature covers the body before it.
+/// 0xE8 ClassicAuth, client to server, version 1: a 1.14d client announces itself, then binds a session key to its
+/// connection before it signs in. The signature covers the body before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceAuth {
     pub version: u8,
@@ -2319,10 +2308,7 @@ pub struct DeviceAuth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceAuthPayload {
     DeviceAuthAnnounce(DeviceAuthAnnounce),
-    DeviceAuthRedeem(DeviceAuthRedeem),
-    DeviceAuthLogin(DeviceAuthLogin),
-    DeviceAuthLinkClaim(DeviceAuthLinkClaim),
-    DeviceAuthRevokeDevice(DeviceAuthRevokeDevice),
+    DeviceAuthClassicBind(DeviceAuthClassicBind),
     /// No case matched: nothing was read.
     NoCase,
 }
@@ -2336,10 +2322,7 @@ impl DeviceAuthPayload {
     fn write(&self, w: &mut Writer) {
         match self {
             Self::DeviceAuthAnnounce(v) => v.write(w),
-            Self::DeviceAuthRedeem(v) => v.write(w),
-            Self::DeviceAuthLogin(v) => v.write(w),
-            Self::DeviceAuthLinkClaim(v) => v.write(w),
-            Self::DeviceAuthRevokeDevice(v) => v.write(w),
+            Self::DeviceAuthClassicBind(v) => v.write(w),
             Self::NoCase => {}
         }
     }
@@ -2363,7 +2346,7 @@ impl DeviceAuth {
         }
         let mut v_payload: DeviceAuthPayload = Default::default();
         {
-            let e = match (v_kind as i64) { 0 => DeviceAuthPayload::DeviceAuthAnnounce(DeviceAuthAnnounce::read(r, p)?), 1 => DeviceAuthPayload::DeviceAuthRedeem(DeviceAuthRedeem::read(r, p)?), 2 => DeviceAuthPayload::DeviceAuthLogin(DeviceAuthLogin::read(r, p)?), 3 => DeviceAuthPayload::DeviceAuthLinkClaim(DeviceAuthLinkClaim::read(r, p)?), 6 => DeviceAuthPayload::DeviceAuthRevokeDevice(DeviceAuthRevokeDevice::read(r, p)?), _ => DeviceAuthPayload::NoCase };
+            let e = match (v_kind as i64) { 0 => DeviceAuthPayload::DeviceAuthAnnounce(DeviceAuthAnnounce::read(r, p)?), 1 => DeviceAuthPayload::DeviceAuthClassicBind(DeviceAuthClassicBind::read(r, p)?), _ => DeviceAuthPayload::NoCase };
             v_payload = e;
         }
         Ok(Self { version: v_version, kind: v_kind, payload: v_payload })
@@ -2417,70 +2400,29 @@ impl DeviceAuthAnnounce {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct DeviceAuthRedeem {
-    pub code: Vec<u8>,
-    pub len_account: u8,
-    pub account: Vec<u8>,
-    pub device_key: Vec<u8>,
-    pub len_label: u8,
-    pub label: Vec<u8>,
+pub struct DeviceAuthClassicBind {
+    pub session_key: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
-impl std::fmt::Debug for DeviceAuthRedeem {
+impl std::fmt::Debug for DeviceAuthClassicBind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("DeviceAuthRedeem");
-        s.field("code_len", &self.code.len());
-        s.field("len_account", &self.len_account);
-        s.field("account", &self.account);
-        s.field("device_key_len", &self.device_key.len());
-        s.field("len_label", &self.len_label);
-        s.field("label", &self.label);
+        let mut s = f.debug_struct("DeviceAuthClassicBind");
+        s.field("session_key_len", &self.session_key.len());
         s.field("signature_len", &self.signature.len());
         s.finish_non_exhaustive()
     }
 }
 
-impl DeviceAuthRedeem {
+impl DeviceAuthClassicBind {
     #[cfg(feature = "server")]
     #[allow(unused_variables, unused_mut, clippy::all)]
     pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_code: Vec<u8> = Default::default();
+        let mut v_session_key: Vec<u8> = Default::default();
         {
-            let mut sub = r.sub(10i64, "code")?;
+            let mut sub = r.sub(32i64, "session_key")?;
             let e = sub.rest();
-            v_code = e;
-        }
-        let mut v_len_account: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (min)")); }
-            if !((e as i64) <= 15i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (max)")); }
-            v_len_account = e;
-        }
-        let mut v_account: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub((v_len_account as i64), "account")?;
-            let e = sub.rest();
-            v_account = e;
-        }
-        let mut v_device_key: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(32i64, "device_key")?;
-            let e = sub.rest();
-            v_device_key = e;
-        }
-        let mut v_len_label: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "len_label: not valid (max)")); }
-            v_len_label = e;
-        }
-        let mut v_label: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub((v_len_label as i64), "label")?;
-            let e = sub.rest();
-            v_label = e;
+            v_session_key = e;
         }
         let mut v_signature: Vec<u8> = Default::default();
         {
@@ -2488,150 +2430,12 @@ impl DeviceAuthRedeem {
             let e = sub.rest();
             v_signature = e;
         }
-        Ok(Self { code: v_code, len_account: v_len_account, account: v_account, device_key: v_device_key, len_label: v_len_label, label: v_label, signature: v_signature })
+        Ok(Self { session_key: v_session_key, signature: v_signature })
     }
     #[cfg(feature = "client")]
     #[allow(clippy::all)]
     pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.code);
-        w.int(u64::from(*&self.len_account), 1);
-        w.bytes(&self.account);
-        w.bytes(&self.device_key);
-        w.int(u64::from(*&self.len_label), 1);
-        w.bytes(&self.label);
+        w.bytes(&self.session_key);
         w.bytes(&self.signature);
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct DeviceAuthLogin {
-    pub device_key: Vec<u8>,
-    pub signature: Vec<u8>,
-}
-
-impl std::fmt::Debug for DeviceAuthLogin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("DeviceAuthLogin");
-        s.field("device_key_len", &self.device_key.len());
-        s.field("signature_len", &self.signature.len());
-        s.finish_non_exhaustive()
-    }
-}
-
-impl DeviceAuthLogin {
-    #[cfg(feature = "server")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_device_key: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(32i64, "device_key")?;
-            let e = sub.rest();
-            v_device_key = e;
-        }
-        let mut v_signature: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(64i64, "signature")?;
-            let e = sub.rest();
-            v_signature = e;
-        }
-        Ok(Self { device_key: v_device_key, signature: v_signature })
-    }
-    #[cfg(feature = "client")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.device_key);
-        w.bytes(&self.signature);
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct DeviceAuthLinkClaim {
-    pub code: Vec<u8>,
-    pub device_key: Vec<u8>,
-    pub len_label: u8,
-    pub label: Vec<u8>,
-    pub signature: Vec<u8>,
-}
-
-impl std::fmt::Debug for DeviceAuthLinkClaim {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("DeviceAuthLinkClaim");
-        s.field("code_len", &self.code.len());
-        s.field("device_key_len", &self.device_key.len());
-        s.field("len_label", &self.len_label);
-        s.field("label", &self.label);
-        s.field("signature_len", &self.signature.len());
-        s.finish_non_exhaustive()
-    }
-}
-
-impl DeviceAuthLinkClaim {
-    #[cfg(feature = "server")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_code: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(5i64, "code")?;
-            let e = sub.rest();
-            v_code = e;
-        }
-        let mut v_device_key: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(32i64, "device_key")?;
-            let e = sub.rest();
-            v_device_key = e;
-        }
-        let mut v_len_label: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "len_label: not valid (max)")); }
-            v_len_label = e;
-        }
-        let mut v_label: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub((v_len_label as i64), "label")?;
-            let e = sub.rest();
-            v_label = e;
-        }
-        let mut v_signature: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(64i64, "signature")?;
-            let e = sub.rest();
-            v_signature = e;
-        }
-        Ok(Self { code: v_code, device_key: v_device_key, len_label: v_len_label, label: v_label, signature: v_signature })
-    }
-    #[cfg(feature = "client")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.code);
-        w.bytes(&self.device_key);
-        w.int(u64::from(*&self.len_label), 1);
-        w.bytes(&self.label);
-        w.bytes(&self.signature);
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceAuthRevokeDevice {
-    pub device: Vec<u8>,
-}
-
-impl DeviceAuthRevokeDevice {
-    #[cfg(feature = "server")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_device: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(8i64, "device")?;
-            let e = sub.rest();
-            v_device = e;
-        }
-        Ok(Self { device: v_device })
-    }
-    #[cfg(feature = "client")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.device);
     }
 }

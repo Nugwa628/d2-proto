@@ -553,9 +553,8 @@ types:
         size: 32
   device_auth:
     doc: |
-      0xE8 DeviceAuth, client to server, version 1: a 1.14d client announces itself, redeems an invite, signs in with a
-      device key or claims a link code; an owner makes a link code, lists and revokes devices. LinkStart and ListDevices have
-      no payload. A signature covers the body before it.
+      0xE8 ClassicAuth, client to server, version 1: a 1.14d client announces itself, then binds a session key to its
+      connection before it signs in. The signature covers the body before it.
     seq:
       - id: version
         type: u1
@@ -570,10 +569,7 @@ types:
           switch-on: kind
           cases:
             device_auth_kind::announce: device_auth_announce
-            device_auth_kind::redeem: device_auth_redeem
-            device_auth_kind::login: device_auth_login
-            device_auth_kind::link_claim: device_auth_link_claim
-            device_auth_kind::revoke_device: device_auth_revoke_device
+            device_auth_kind::classic_bind: device_auth_classic_bind
   device_auth_announce:
     seq:
       - id: client
@@ -585,59 +581,14 @@ types:
         type: u4
       - id: mod_channels
         type: u4
-  device_auth_redeem:
+  device_auth_classic_bind:
     seq:
-      - id: code
-        size: 10
-        redact: true
-      - id: len_account
-        type: u1
-        valid:
-          min: 1
-          max: 15
-      - id: account
-        size: len_account
-      - id: device_key
-        size: 32
-        redact: true
-      - id: len_label
-        type: u1
-        valid:
-          max: 32
-      - id: label
-        size: len_label
-      - id: signature
-        size: 64
-        redact: true
-  device_auth_login:
-    seq:
-      - id: device_key
+      - id: session_key
         size: 32
         redact: true
       - id: signature
         size: 64
         redact: true
-  device_auth_link_claim:
-    seq:
-      - id: code
-        size: 5
-        redact: true
-      - id: device_key
-        size: 32
-        redact: true
-      - id: len_label
-        type: u1
-        valid:
-          max: 32
-      - id: label
-        size: len_label
-      - id: signature
-        size: 64
-        redact: true
-  device_auth_revoke_device:
-    seq:
-      - id: device
-        size: 8
 enums:
   sid:
     0x00: keep_alive
@@ -694,9 +645,4 @@ enums:
     0xe8: device_auth
   device_auth_kind:
     0x00: announce
-    0x01: redeem
-    0x02: login
-    0x03: link_claim
-    0x04: link_start
-    0x05: list_devices
-    0x06: revoke_device
+    0x01: classic_bind

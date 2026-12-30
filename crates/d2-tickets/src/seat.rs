@@ -143,7 +143,7 @@ impl VerifiedSeatTicket {
 pub enum AnyTicket {
     /// v1: a native seat of an owner, proved with the realm proof.
     Native(VerifiedTicket),
-    /// v2: a classic seat, proved as its grant says.
+    /// v2: a classic seat, proved with its grant's session key.
     Classic(VerifiedSeatTicket),
 }
 

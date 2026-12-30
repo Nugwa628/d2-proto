@@ -10,7 +10,7 @@ pub const SEAT_GRANT_LEN: usize = 48;
 
 /// The seat plays with the 1.14d client. Set in every grant: a native seat has no grant.
 pub const SEAT_CAP_CLASSIC_114D: u32 = 1;
-/// An invited player may sit in an edition 3 game without the entitlement; never as class 7.
+/// The player may sit in an edition 3 game without the entitlement; never as class 7.
 pub const SEAT_CAP_EDITION3_WITHOUT_DLC: u32 = 1 << 1;
 const SEAT_CAPS_KNOWN: u32 = SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC;
 
@@ -38,10 +38,8 @@ pub fn seat_channel_bit(name: &str) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Principal {
-    /// Proved to own the game with a Battle.net identity.
-    Owner = 1,
-    /// Let in by an invite, without a Battle.net identity.
-    InvitedClassic = 2,
+    /// Signed in to a classic account with its name and password. Code 1 was once another kind and stays refused.
+    Classic = 2,
 }
 
 impl Principal {
@@ -51,8 +49,7 @@ impl Principal {
 
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
-            1 => Some(Self::Owner),
-            2 => Some(Self::InvitedClassic),
+            2 => Some(Self::Classic),
             _ => None,
         }
     }
@@ -61,18 +58,16 @@ impl Principal {
 /// How the seat proves itself to the game server.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SeatProofKind {
-    /// The Battle.net identity proof (`0xED` actions 1 to 3).
-    RealmProof,
     /// A signature of this Ed25519 key over the connection (`0xED` actions 4 and 5).
-    DeviceKey([u8; 32]),
+    SessionKey([u8; 32]),
 }
+
+/// Code 1 was once another kind and stays refused.
+const PROOF_SESSION_KEY: u8 = 2;
 
 impl std::fmt::Debug for SeatProofKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::RealmProof => "RealmProof",
-            Self::DeviceKey(_) => "DeviceKey",
-        })
+        f.write_str("SessionKey")
     }
 }
 
@@ -105,7 +100,7 @@ pub struct SeatGrant {
     pub principal: Principal,
     pub proof: SeatProofKind,
     pub capabilities: SeatCapabilities,
-    /// Entitlements the gateway vouches for; only a linked device of an owner has any.
+    /// Always 0: a classic seat has no entitlements.
     pub entitlements: u32,
 }
 
@@ -123,41 +118,22 @@ impl SeatGrant {
         if caps.flags & !SEAT_CAPS_KNOWN != 0
             || caps.flags & SEAT_CAP_CLASSIC_114D == 0
             || caps.mod_channels & !SEAT_CHANNELS_KNOWN != 0
+            || self.entitlements != 0
         {
             return Err(TicketError::BadGrant);
         }
-        let without_dlc = caps.flags & SEAT_CAP_EDITION3_WITHOUT_DLC != 0;
-        match (self.principal, &self.proof) {
-            (Principal::Owner, SeatProofKind::RealmProof)
-                if self.entitlements == 0 && !without_dlc =>
-            {
-                Ok(())
-            }
-            (Principal::Owner, SeatProofKind::DeviceKey(key)) if !without_dlc => {
-                device_verifying_key(key).map(drop)
-            }
-            (Principal::InvitedClassic, SeatProofKind::DeviceKey(key))
-                if self.entitlements == 0 =>
-            {
-                device_verifying_key(key).map(drop)
-            }
-            _ => Err(TicketError::BadGrant),
-        }
+        device_verifying_key(self.session_key()).map(drop)
     }
 
     pub fn encode(&self) -> Result<[u8; SEAT_GRANT_LEN], TicketError> {
         self.validate()?;
-        let (proof, key) = match self.proof {
-            SeatProofKind::RealmProof => (1, [0; 32]),
-            SeatProofKind::DeviceKey(key) => (2, key),
-        };
         let mut out = [0; SEAT_GRANT_LEN];
         out[0] = self.principal.code();
-        out[1] = proof;
+        out[1] = PROOF_SESSION_KEY;
         out[4..8].copy_from_slice(&self.capabilities.flags.to_le_bytes());
         out[8..12].copy_from_slice(&self.capabilities.mod_channels.to_le_bytes());
         out[12..16].copy_from_slice(&self.entitlements.to_le_bytes());
-        out[16..].copy_from_slice(&key);
+        out[16..].copy_from_slice(self.session_key());
         Ok(out)
     }
 
@@ -165,18 +141,14 @@ impl SeatGrant {
         let u32_at = |at: usize| {
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
-        if bytes[2..4] != [0, 0] {
+        if bytes[1] != PROOF_SESSION_KEY || bytes[2..4] != [0, 0] {
             return Err(TicketError::BadGrant);
         }
         let mut key = [0; 32];
         key.copy_from_slice(&bytes[16..]);
         let grant = Self {
             principal: Principal::from_code(bytes[0]).ok_or(TicketError::BadGrant)?,
-            proof: match bytes[1] {
-                1 if key == [0; 32] => SeatProofKind::RealmProof,
-                2 => SeatProofKind::DeviceKey(key),
-                _ => return Err(TicketError::BadGrant),
-            },
+            proof: SeatProofKind::SessionKey(key),
             capabilities: SeatCapabilities {
                 flags: u32_at(4),
                 mod_channels: u32_at(8),
@@ -187,11 +159,9 @@ impl SeatGrant {
         Ok(grant)
     }
 
-    /// The key the seat must sign with; `None` when it needs the realm proof.
-    pub fn device_key(&self) -> Option<&[u8; 32]> {
-        match &self.proof {
-            SeatProofKind::DeviceKey(key) => Some(key),
-            SeatProofKind::RealmProof => None,
-        }
+    /// The key the seat must sign with.
+    pub fn session_key(&self) -> &[u8; 32] {
+        let SeatProofKind::SessionKey(key) = &self.proof;
+        key
     }
 }

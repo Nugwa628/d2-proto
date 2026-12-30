@@ -127,20 +127,14 @@ pub mod sid {
 /// Enum `device_auth_kind`: the named values.
 pub mod device_auth_kind {
     pub const ANNOUNCED: i64 = 0x80;
-    pub const SIGNED_IN: i64 = 0x81;
+    pub const BOUND: i64 = 0x81;
     pub const REFUSED: i64 = 0x82;
-    pub const LINK_CODE: i64 = 0x83;
-    pub const DEVICES: i64 = 0x84;
-    pub const DEVICE_REVOKED: i64 = 0x85;
     /// The name of a value.
     pub fn name(v: i64) -> Option<&'static str> {
         Some(match v {
             0x80 => "announced",
-            0x81 => "signed_in",
+            0x81 => "bound",
             0x82 => "refused",
-            0x83 => "link_code",
-            0x84 => "devices",
-            0x85 => "device_revoked",
             _ => return None,
         })
     }
@@ -2255,8 +2249,8 @@ impl EnrollCommunityNodeErr {
     }
 }
 
-/// 0xE8 DeviceAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. An all-zero
-/// next_nonce in a refusal means that the gateway closes the connection.
+/// 0xE8 ClassicAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. Bound has no
+/// payload. An all-zero next_nonce in a refusal means that the gateway closes the connection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceAuth {
     pub version: u8,
@@ -2269,11 +2263,7 @@ pub struct DeviceAuth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceAuthPayload {
     DeviceAuthAnnounced(DeviceAuthAnnounced),
-    DeviceAuthSignedIn(DeviceAuthSignedIn),
     DeviceAuthRefused(DeviceAuthRefused),
-    DeviceAuthLinkCode(DeviceAuthLinkCode),
-    DeviceAuthDevices(DeviceAuthDevices),
-    DeviceAuthDeviceRevoked(DeviceAuthDeviceRevoked),
     /// No case matched: nothing was read.
     NoCase,
 }
@@ -2287,11 +2277,7 @@ impl DeviceAuthPayload {
     fn write(&self, w: &mut Writer) {
         match self {
             Self::DeviceAuthAnnounced(v) => v.write(w),
-            Self::DeviceAuthSignedIn(v) => v.write(w),
             Self::DeviceAuthRefused(v) => v.write(w),
-            Self::DeviceAuthLinkCode(v) => v.write(w),
-            Self::DeviceAuthDevices(v) => v.write(w),
-            Self::DeviceAuthDeviceRevoked(v) => v.write(w),
             Self::NoCase => {}
         }
     }
@@ -2315,7 +2301,7 @@ impl DeviceAuth {
         }
         let mut v_payload: DeviceAuthPayload = Default::default();
         {
-            let e = match (v_kind as i64) { 128 => DeviceAuthPayload::DeviceAuthAnnounced(DeviceAuthAnnounced::read(r, p)?), 129 => DeviceAuthPayload::DeviceAuthSignedIn(DeviceAuthSignedIn::read(r, p)?), 130 => DeviceAuthPayload::DeviceAuthRefused(DeviceAuthRefused::read(r, p)?), 131 => DeviceAuthPayload::DeviceAuthLinkCode(DeviceAuthLinkCode::read(r, p)?), 132 => DeviceAuthPayload::DeviceAuthDevices(DeviceAuthDevices::read(r, p)?), 133 => DeviceAuthPayload::DeviceAuthDeviceRevoked(DeviceAuthDeviceRevoked::read(r, p)?), _ => DeviceAuthPayload::NoCase };
+            let e = match (v_kind as i64) { 128 => DeviceAuthPayload::DeviceAuthAnnounced(DeviceAuthAnnounced::read(r, p)?), 130 => DeviceAuthPayload::DeviceAuthRefused(DeviceAuthRefused::read(r, p)?), _ => DeviceAuthPayload::NoCase };
             v_payload = e;
         }
         Ok(Self { version: v_version, kind: v_kind, payload: v_payload })
@@ -2332,6 +2318,7 @@ impl DeviceAuth {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DeviceAuthAnnounced {
     pub forms: u32,
+    pub mod_channels: u32,
     pub nonce: Vec<u8>,
 }
 
@@ -2339,6 +2326,7 @@ impl std::fmt::Debug for DeviceAuthAnnounced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("DeviceAuthAnnounced");
         s.field("forms", &self.forms);
+        s.field("mod_channels", &self.mod_channels);
         s.field("nonce_len", &self.nonce.len());
         s.finish_non_exhaustive()
     }
@@ -2355,61 +2343,25 @@ impl DeviceAuthAnnounced {
             if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "forms: not valid (max)")); }
             v_forms = e;
         }
+        let mut v_mod_channels: u32 = Default::default();
+        {
+            let e = r.int(4)? as u32;
+            v_mod_channels = e;
+        }
         let mut v_nonce: Vec<u8> = Default::default();
         {
             let mut sub = r.sub(32i64, "nonce")?;
             let e = sub.rest();
             v_nonce = e;
         }
-        Ok(Self { forms: v_forms, nonce: v_nonce })
+        Ok(Self { forms: v_forms, mod_channels: v_mod_channels, nonce: v_nonce })
     }
     #[cfg(feature = "server")]
     #[allow(clippy::all)]
     pub fn write(&self, w: &mut Writer) {
         w.int(u64::from(*&self.forms), 4);
+        w.int(u64::from(*&self.mod_channels), 4);
         w.bytes(&self.nonce);
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceAuthSignedIn {
-    pub principal: u8,
-    pub len_account: u8,
-    pub account: Vec<u8>,
-}
-
-impl DeviceAuthSignedIn {
-    #[cfg(feature = "client")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_principal: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "principal: not valid (min)")); }
-            if !((e as i64) <= 2i64) { return Err(Error::new(ErrorKind::Invalid, "principal: not valid (max)")); }
-            v_principal = e;
-        }
-        let mut v_len_account: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (min)")); }
-            if !((e as i64) <= 31i64) { return Err(Error::new(ErrorKind::Invalid, "len_account: not valid (max)")); }
-            v_len_account = e;
-        }
-        let mut v_account: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub((v_len_account as i64), "account")?;
-            let e = sub.rest();
-            v_account = e;
-        }
-        Ok(Self { principal: v_principal, len_account: v_len_account, account: v_account })
-    }
-    #[cfg(feature = "server")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.int(u64::from(*&self.principal), 1);
-        w.int(u64::from(*&self.len_account), 1);
-        w.bytes(&self.account);
     }
 }
 
@@ -2436,7 +2388,7 @@ impl DeviceAuthRefused {
         {
             let e = r.int(4)? as u32;
             if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "reason: not valid (min)")); }
-            if !((e as i64) <= 13i64) { return Err(Error::new(ErrorKind::Invalid, "reason: not valid (max)")); }
+            if !((e as i64) <= 5i64) { return Err(Error::new(ErrorKind::Invalid, "reason: not valid (max)")); }
             v_reason = e;
         }
         let mut v_next_nonce: Vec<u8> = Default::default();
@@ -2452,162 +2404,5 @@ impl DeviceAuthRefused {
     pub fn write(&self, w: &mut Writer) {
         w.int(u64::from(*&self.reason), 4);
         w.bytes(&self.next_nonce);
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct DeviceAuthLinkCode {
-    pub code: Vec<u8>,
-    pub seconds_left: u16,
-}
-
-impl std::fmt::Debug for DeviceAuthLinkCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("DeviceAuthLinkCode");
-        s.field("code_len", &self.code.len());
-        s.field("seconds_left", &self.seconds_left);
-        s.finish_non_exhaustive()
-    }
-}
-
-impl DeviceAuthLinkCode {
-    #[cfg(feature = "client")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_code: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(5i64, "code")?;
-            let e = sub.rest();
-            v_code = e;
-        }
-        let mut v_seconds_left: u16 = Default::default();
-        {
-            let e = r.int(2)? as u16;
-            if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "seconds_left: not valid (min)")); }
-            if !((e as i64) <= 600i64) { return Err(Error::new(ErrorKind::Invalid, "seconds_left: not valid (max)")); }
-            v_seconds_left = e;
-        }
-        Ok(Self { code: v_code, seconds_left: v_seconds_left })
-    }
-    #[cfg(feature = "server")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.code);
-        w.int(u64::from(*&self.seconds_left), 2);
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceAuthDevices {
-    pub count: u8,
-    pub devices: Vec<DeviceAuthEntry>,
-}
-
-impl DeviceAuthDevices {
-    #[cfg(feature = "client")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_count: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) <= 16i64) { return Err(Error::new(ErrorKind::Invalid, "count: not valid (max)")); }
-            v_count = e;
-        }
-        let mut v_devices: Vec<DeviceAuthEntry> = Default::default();
-        {
-            let mut items = Vec::new();
-            for _ in 0..(v_count as i64) {
-                let e = DeviceAuthEntry::read(r, p)?;
-                items.push(e);
-            }
-            v_devices = items;
-        }
-        Ok(Self { count: v_count, devices: v_devices })
-    }
-    #[cfg(feature = "server")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.int(u64::from(*&self.count), 1);
-        for e in (&self.devices).iter() {
-            (e).write(w);
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceAuthDeviceRevoked {
-    pub device: Vec<u8>,
-}
-
-impl DeviceAuthDeviceRevoked {
-    #[cfg(feature = "client")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_device: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(8i64, "device")?;
-            let e = sub.rest();
-            v_device = e;
-        }
-        Ok(Self { device: v_device })
-    }
-    #[cfg(feature = "server")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.device);
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceAuthEntry {
-    pub device: Vec<u8>,
-    pub linked_at: u64,
-    pub last_used: u64,
-    pub len_label: u8,
-    pub label: Vec<u8>,
-}
-
-impl DeviceAuthEntry {
-    #[cfg(feature = "client")]
-    #[allow(unused_variables, unused_mut, clippy::all)]
-    pub fn read(r: &mut Reader, p: &Params) -> Result<Self, Error> {
-        let mut v_device: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub(8i64, "device")?;
-            let e = sub.rest();
-            v_device = e;
-        }
-        let mut v_linked_at: u64 = Default::default();
-        {
-            let e = r.int(8)? as u64;
-            v_linked_at = e;
-        }
-        let mut v_last_used: u64 = Default::default();
-        {
-            let e = r.int(8)? as u64;
-            v_last_used = e;
-        }
-        let mut v_len_label: u8 = Default::default();
-        {
-            let e = r.int(1)? as u8;
-            if !((e as i64) <= 32i64) { return Err(Error::new(ErrorKind::Invalid, "len_label: not valid (max)")); }
-            v_len_label = e;
-        }
-        let mut v_label: Vec<u8> = Default::default();
-        {
-            let mut sub = r.sub((v_len_label as i64), "label")?;
-            let e = sub.rest();
-            v_label = e;
-        }
-        Ok(Self { device: v_device, linked_at: v_linked_at, last_used: v_last_used, len_label: v_len_label, label: v_label })
-    }
-    #[cfg(feature = "server")]
-    #[allow(clippy::all)]
-    pub fn write(&self, w: &mut Writer) {
-        w.bytes(&self.device);
-        w.int(u64::from(*&self.linked_at), 8);
-        w.int(u64::from(*&self.last_used), 8);
-        w.int(u64::from(*&self.len_label), 1);
-        w.bytes(&self.label);
     }
 }

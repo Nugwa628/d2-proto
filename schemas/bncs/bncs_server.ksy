@@ -525,8 +525,8 @@ types:
         size: message_len
   device_auth:
     doc: |
-      0xE8 DeviceAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. An all-zero
-      next_nonce in a refusal means that the gateway closes the connection.
+      0xE8 ClassicAuth, server to client, version 1: the answers to the requests of the same id in bncs_client. Bound has no
+      payload. An all-zero next_nonce in a refusal means that the gateway closes the connection.
     seq:
       - id: version
         type: u1
@@ -541,11 +541,7 @@ types:
           switch-on: kind
           cases:
             device_auth_kind::announced: device_auth_announced
-            device_auth_kind::signed_in: device_auth_signed_in
             device_auth_kind::refused: device_auth_refused
-            device_auth_kind::link_code: device_auth_link_code
-            device_auth_kind::devices: device_auth_devices
-            device_auth_kind::device_revoked: device_auth_device_revoked
   device_auth_announced:
     seq:
       - id: forms
@@ -553,71 +549,21 @@ types:
         valid:
           min: 1
           max: 1
+      - id: mod_channels
+        type: u4
       - id: nonce
         size: 32
         redact: true
-  device_auth_signed_in:
-    seq:
-      - id: principal
-        type: u1
-        valid:
-          min: 1
-          max: 2
-      - id: len_account
-        type: u1
-        valid:
-          min: 1
-          max: 31
-      - id: account
-        size: len_account
   device_auth_refused:
     seq:
       - id: reason
         type: u4
         valid:
           min: 1
-          max: 13
+          max: 5
       - id: next_nonce
         size: 32
         redact: true
-  device_auth_link_code:
-    seq:
-      - id: code
-        size: 5
-        redact: true
-      - id: seconds_left
-        type: u2
-        valid:
-          min: 1
-          max: 600
-  device_auth_devices:
-    seq:
-      - id: count
-        type: u1
-        valid:
-          max: 16
-      - id: devices
-        type: device_auth_entry
-        repeat: expr
-        repeat-expr: count
-  device_auth_device_revoked:
-    seq:
-      - id: device
-        size: 8
-  device_auth_entry:
-    seq:
-      - id: device
-        size: 8
-      - id: linked_at
-        type: u8
-      - id: last_used
-        type: u8
-      - id: len_label
-        type: u1
-        valid:
-          max: 32
-      - id: label
-        size: len_label
 enums:
   sid:
     0x00: keep_alive
@@ -671,11 +617,8 @@ enums:
     0xe8: device_auth
   device_auth_kind:
     0x80: announced
-    0x81: signed_in
+    0x81: bound
     0x82: refused
-    0x83: link_code
-    0x84: devices
-    0x85: device_revoked
   enroll_status:
     '0': ok
     '1': err

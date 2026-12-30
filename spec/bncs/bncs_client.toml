@@ -139,12 +139,7 @@ switch-on = "opcode"
 
 [enums.device_auth_kind]
 0x00 = "announce"
-0x01 = "redeem"
-0x02 = "login"
-0x03 = "link_claim"
-0x04 = "link_start"
-0x05 = "list_devices"
-0x06 = "revoke_device"
+0x01 = "classic_bind"
 
 [[types.get_adv_list_ex.seq]]
 id = "game_type"
@@ -919,9 +914,8 @@ size = 32
 
 [types.device_auth]
 doc = """
-0xE8 DeviceAuth, client to server, version 1: a 1.14d client announces itself, redeems an invite, signs in with a
-device key or claims a link code; an owner makes a link code, lists and revokes devices. LinkStart and ListDevices have
-no payload. A signature covers the body before it.
+0xE8 ClassicAuth, client to server, version 1: a 1.14d client announces itself, then binds a session key to its
+connection before it signs in. The signature covers the body before it.
 """
 
 [[types.device_auth.seq]]
@@ -945,10 +939,7 @@ switch-on = "kind"
 
 [types.device_auth.seq.type.cases]
 "device_auth_kind::announce" = "device_auth_announce"
-"device_auth_kind::redeem" = "device_auth_redeem"
-"device_auth_kind::login" = "device_auth_login"
-"device_auth_kind::link_claim" = "device_auth_link_claim"
-"device_auth_kind::revoke_device" = "device_auth_revoke_device"
+"device_auth_kind::classic_bind" = "device_auth_classic_bind"
 
 [[types.device_auth_announce.seq]]
 id = "client"
@@ -966,80 +957,12 @@ type = "u4"
 id = "mod_channels"
 type = "u4"
 
-[[types.device_auth_redeem.seq]]
-id = "code"
-size = 10
-redact = true
-
-[[types.device_auth_redeem.seq]]
-id = "len_account"
-type = "u1"
-
-[types.device_auth_redeem.seq.valid]
-min = 1
-max = 15
-
-[[types.device_auth_redeem.seq]]
-id = "account"
-size = "len_account"
-
-[[types.device_auth_redeem.seq]]
-id = "device_key"
+[[types.device_auth_classic_bind.seq]]
+id = "session_key"
 size = 32
 redact = true
 
-[[types.device_auth_redeem.seq]]
-id = "len_label"
-type = "u1"
-
-[types.device_auth_redeem.seq.valid]
-max = 32
-
-[[types.device_auth_redeem.seq]]
-id = "label"
-size = "len_label"
-
-[[types.device_auth_redeem.seq]]
+[[types.device_auth_classic_bind.seq]]
 id = "signature"
 size = 64
 redact = true
-
-[[types.device_auth_login.seq]]
-id = "device_key"
-size = 32
-redact = true
-
-[[types.device_auth_login.seq]]
-id = "signature"
-size = 64
-redact = true
-
-[[types.device_auth_link_claim.seq]]
-id = "code"
-size = 5
-redact = true
-
-[[types.device_auth_link_claim.seq]]
-id = "device_key"
-size = 32
-redact = true
-
-[[types.device_auth_link_claim.seq]]
-id = "len_label"
-type = "u1"
-
-[types.device_auth_link_claim.seq.valid]
-max = 32
-
-[[types.device_auth_link_claim.seq]]
-id = "label"
-size = "len_label"
-
-[[types.device_auth_link_claim.seq]]
-id = "signature"
-size = 64
-redact = true
-
-[[types.device_auth_revoke_device.seq]]
-id = "device"
-size = 8

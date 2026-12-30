@@ -65,7 +65,7 @@ impl fmt::Display for TicketError {
             Self::NotYetValid => "ticket is issued in the future",
             Self::Expired => "ticket has expired",
             Self::BadGrant => "invalid seat grant",
-            Self::BadDeviceKey => "unusable device key",
+            Self::BadDeviceKey => "unusable session key",
         })
     }
 }
