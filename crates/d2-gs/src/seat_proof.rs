@@ -53,7 +53,7 @@ fn whole<const N: usize>(data: &[u8]) -> io::Result<[u8; N]> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SeatChallenge {
     pub ttl_secs: u16,
-    /// Fresh random bytes, used for one connection and one attempt.
+    /// Fresh random bytes, never all zero, used for one connection and one attempt.
     pub nonce: [u8; 32],
 }
 
@@ -67,6 +67,9 @@ impl SeatChallenge {
     pub fn encode(&self) -> io::Result<[u8; SEAT_CHALLENGE_LEN]> {
         if !(1..=MAX_PROOF_TTL_SECS).contains(&self.ttl_secs) {
             return Err(Error::new(ErrorKind::InvalidInput, "seat challenge ttl must be 1..=300"));
+        }
+        if self.nonce == [0; 32] {
+            return Err(Error::new(ErrorKind::InvalidInput, "seat challenge nonce must not be zero"));
         }
         let mut out = [0; SEAT_CHALLENGE_LEN];
         out[..4].copy_from_slice(&[PROOF_OPCODE, PROOF_ACTION_SEAT_CHALLENGE, SEAT_PROOF_VERSION, 0]);
@@ -87,6 +90,9 @@ impl SeatChallenge {
         }
         let mut nonce = [0; 32];
         nonce.copy_from_slice(&frame[6..]);
+        if nonce == [0; 32] {
+            return Err(invalid_data("seat challenge nonce must not be zero"));
+        }
         Ok(Self { ttl_secs, nonce })
     }
 }
@@ -169,6 +175,22 @@ mod tests {
             changed[4..6].copy_from_slice(&u16::to_le_bytes(ttl_secs));
             assert!(SeatChallenge::decode(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn a_zero_nonce_is_not_encoded() {
+        let error = SeatChallenge { nonce: [0; 32], ..CHALLENGE }.encode().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_zero_nonce_is_not_decoded() {
+        let mut frame = CHALLENGE.encode().unwrap();
+        frame[6..].fill(0);
+        assert_eq!(SeatChallenge::decode(&frame).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(SeatChallenge::read_from(&mut frame.as_slice()).unwrap_err().kind(), ErrorKind::InvalidData);
+        frame[37] = 1;
+        assert!(SeatChallenge::decode(&frame).is_ok());
     }
 
     #[test]
