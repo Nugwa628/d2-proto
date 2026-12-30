@@ -232,6 +232,67 @@ fn bag_rows_are_an_offer_without_an_answer() {
 }
 
 #[test]
+fn missile_outcomes_compatibility_matrix_and_core_filter() {
+    assert_eq!(MISSILE_OUTCOMES, "core-missile-outcomes");
+    assert_eq!(MISSILE_OUTCOMES_VERSION, "1.0.0");
+    assert_eq!(MISSILE_OUTCOMES_CHANNEL, 0xFFFD);
+    assert!(is_core_handshake_mod(WIDE_STATES));
+    assert!(is_core_handshake_mod(MISSILE_OUTCOMES));
+    assert!(!is_core_handshake_mod(BAG_ROWS));
+    assert!(!is_core_handshake_mod("example-mod"));
+
+    let old_server = ModManifest::default();
+    let new_server = ModManifest::default().offering_missile_outcomes();
+    new_server.validate().unwrap();
+    assert!(!old_server.offers_missile_outcomes());
+    assert!(new_server.offers_missile_outcomes());
+    assert_eq!(new_server.clone().offering_missile_outcomes(), new_server);
+
+    let old_client = ModHandshake::default();
+    for (manifest, new_client, expected_accept) in [
+        (&new_server, false, false),
+        (&old_server, true, false),
+        (&new_server, true, true),
+        (&old_server, false, false),
+    ] {
+        let handshake = if new_client {
+            old_client.clone().answering_missile_outcomes(manifest)
+        } else {
+            old_client.clone()
+        };
+        assert!(validate_mod_handshake(manifest, &handshake).accepted);
+        assert_eq!(handshake.accepts_missile_outcomes(), expected_accept);
+        if !expected_accept {
+            assert_eq!(handshake.encode().unwrap(), old_client.encode().unwrap());
+        }
+    }
+
+    let answered = old_client.answering_missile_outcomes(&new_server);
+    assert_eq!(answered.clone().answering_missile_outcomes(&new_server), answered);
+
+    let full_offer = ModManifest::default()
+        .offering_wide_states()
+        .offering_bag_rows()
+        .offering_missile_outcomes();
+    full_offer.validate().unwrap();
+    let hello = PROFILE.hello().unwrap();
+    let select = PROFILE.select(&hello).unwrap();
+    let expected_handshake = ModHandshake::default()
+        .answering_wide_states(&full_offer)
+        .answering_missile_outcomes(&full_offer);
+    let mut server = wire([select.as_slice(), &expected_handshake.encode().unwrap()].concat());
+    let received = negotiate_server_with_mods(&mut server, PROFILE, &full_offer).unwrap();
+    assert!(received.accepts_wide_states());
+    assert!(received.accepts_missile_outcomes());
+    let mut client = wire(server.output);
+    let got_manifest = negotiate_client_with_mods(&mut client, PROFILE, &[]).unwrap();
+    assert!(got_manifest.offers_wide_states());
+    assert!(got_manifest.offers_bag_rows());
+    assert!(got_manifest.offers_missile_outcomes());
+    assert_eq!(client.output, [select.as_slice(), &expected_handshake.encode().unwrap()].concat());
+}
+
+#[test]
 fn mod_handshake_accepts_valid_mods_and_rejects_missing_or_outdated() {
     let manifest = ModManifest {
         mods: vec![

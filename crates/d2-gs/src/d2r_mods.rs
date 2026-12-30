@@ -50,6 +50,16 @@ pub const BAG_ROWS: &str = "core-bag-rows";
 const BAG_ROWS_VERSION: &str = "1.0.0";
 const BAG_ROWS_CHANNEL: u16 = u16::MAX - 1;
 
+/// Reserved mod id for authoritative missile outcome events on [`MISSILE_OUTCOMES_CHANNEL`].
+pub const MISSILE_OUTCOMES: &str = "core-missile-outcomes";
+pub const MISSILE_OUTCOMES_VERSION: &str = "1.0.0";
+pub const MISSILE_OUTCOMES_CHANNEL: u16 = u16::MAX - 2;
+
+/// Returns true for built-in protocol entries clients echo in [`ModHandshake`] that are not game mods.
+pub fn is_core_handshake_mod(mod_id: &str) -> bool {
+    matches!(mod_id, WIDE_STATES | MISSILE_OUTCOMES)
+}
+
 fn invalid_data(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
@@ -248,12 +258,32 @@ impl ModManifest {
         self
     }
 
+    /// Offer missile outcome events to the client; sent only when [`ModHandshake::accepts_missile_outcomes`].
+    #[must_use]
+    pub fn offering_missile_outcomes(mut self) -> Self {
+        if !self.offers_missile_outcomes() {
+            self.mods.push(ModManifestEntry {
+                channel_id: MISSILE_OUTCOMES_CHANNEL,
+                mod_id: MISSILE_OUTCOMES.to_owned(),
+                min_version: MISSILE_OUTCOMES_VERSION.to_owned(),
+                required: false,
+            });
+        }
+        self
+    }
+
     pub fn offers_bag_rows(&self) -> bool {
         self.mods.iter().any(|entry| entry.mod_id == BAG_ROWS && entry.channel_id == BAG_ROWS_CHANNEL)
     }
 
     pub fn offers_wide_states(&self) -> bool {
         self.mods.iter().any(|entry| entry.mod_id == WIDE_STATES && entry.channel_id == WIDE_STATES_CHANNEL)
+    }
+
+    pub fn offers_missile_outcomes(&self) -> bool {
+        self.mods
+            .iter()
+            .any(|entry| entry.mod_id == MISSILE_OUTCOMES && entry.channel_id == MISSILE_OUTCOMES_CHANNEL)
     }
 
     pub fn validate(&self) -> io::Result<()> {
@@ -397,6 +427,22 @@ impl ModHandshake {
     pub(crate) fn answering_wide_states(mut self, manifest: &ModManifest) -> Self {
         if manifest.offers_wide_states() && !self.accepts_wide_states() {
             self.mods.push(ClientModEntry { mod_id: WIDE_STATES.to_owned(), version: WIDE_STATES_VERSION.to_owned() });
+        }
+        self
+    }
+
+    pub fn accepts_missile_outcomes(&self) -> bool {
+        self.mods.iter().any(|entry| entry.mod_id == MISSILE_OUTCOMES)
+    }
+
+    /// Accept missile outcome events when `manifest` offers them.
+    #[must_use]
+    pub fn answering_missile_outcomes(mut self, manifest: &ModManifest) -> Self {
+        if manifest.offers_missile_outcomes() && !self.accepts_missile_outcomes() {
+            self.mods.push(ClientModEntry {
+                mod_id: MISSILE_OUTCOMES.to_owned(),
+                version: MISSILE_OUTCOMES_VERSION.to_owned(),
+            });
         }
         self
     }
