@@ -20,7 +20,7 @@ pub const SEAT_TICKET_LEN: usize = SEAT_TICKET_BODY_LEN + TICKET_SIG_LEN;
 /// The signed part of a classic seat's ticket.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatTicketBody {
-    /// `dev_menu` must be false.
+    /// `dev_menu` must be false; classic seats authorize dev-menu via grant `mod_channels` bit 7.
     pub ticket: TicketBody,
     pub grant: SeatGrant,
 }

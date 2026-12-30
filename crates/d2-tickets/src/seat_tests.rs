@@ -179,7 +179,7 @@ fn grants_outside_the_rules_are_refused_by_both_directions() {
         ("not classic", &|b| b[4] &= !1),
         ("unknown capability", &|b| b[4] |= 4),
         ("unknown capability high", &|b| b[7] |= 0x80),
-        ("unknown channel", &|b| b[8] |= 0x80),
+        ("unknown channel", &|b| b[9] |= 1),
         ("unknown channel high", &|b| b[11] |= 0x80),
         ("entitlements", &|b| b[12] = 1),
         ("entitlements high", &|b| b[15] = 0x80),
@@ -240,7 +240,7 @@ fn grants_outside_the_rules_are_refused_by_both_directions() {
             ..classic()
         },
         SeatGrant {
-            capabilities: SeatCapabilities::classic(1 << 7),
+            capabilities: SeatCapabilities::classic(1 << SEAT_CHANNELS.len()),
             ..classic()
         },
     ];
@@ -315,8 +315,42 @@ fn the_developer_menu_is_no_seat_right() {
     let mut wire = unsigned.to_vec();
     wire.extend_from_slice(&signer().sign_message(&[SEAT_SIGNING_DOMAIN, &unsigned[..]].concat()));
     assert_eq!(verify(&wire), Err(TicketError::BadFlags));
-    assert_eq!(seat_channel_bit("dev-menu"), None);
-    assert!(!SeatCapabilities::classic(SEAT_CHANNELS_KNOWN).allows_channel("dev-menu"));
+}
+
+#[test]
+fn the_developer_menu_is_channel_bit_7() {
+    assert_eq!(seat_channel_bit("dev-menu"), Some(1 << 7));
+    assert_eq!(SEAT_CHANNELS_KNOWN, 0xFF);
+    let others = SEAT_CHANNELS_KNOWN & !(1 << 7);
+    assert!(SeatCapabilities::classic(1 << 7).allows_channel("dev-menu"));
+    assert!(!SeatCapabilities::classic(others).allows_channel("dev-menu"));
+    for (mod_channels, allowed) in [(1 << 7, true), (others, false)] {
+        let grant = SeatGrant {
+            capabilities: SeatCapabilities::classic(mod_channels),
+            ..classic()
+        };
+        let read = SeatGrant::decode(&grant.encode().unwrap()).unwrap();
+        assert_eq!(read, grant);
+        let verified = verify(&seat_bytes(grant)).unwrap();
+        assert_eq!(verified.grant(), Some(&grant));
+        assert_eq!(
+            verified
+                .grant()
+                .unwrap()
+                .capabilities
+                .allows_channel("dev-menu"),
+            allowed
+        );
+        assert!(!verified.body().dev_menu);
+    }
+    let unknown = SeatGrant {
+        capabilities: SeatCapabilities::classic(1 << 8),
+        ..classic()
+    };
+    assert_eq!(unknown.encode(), Err(TicketError::BadGrant));
+    let mut bytes = classic().encode().unwrap();
+    bytes[9] |= 1;
+    assert_eq!(SeatGrant::decode(&bytes), Err(TicketError::BadGrant));
 }
 
 #[test]

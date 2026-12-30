@@ -14,8 +14,8 @@ pub const SEAT_CAP_CLASSIC_114D: u32 = 1;
 pub const SEAT_CAP_EDITION3_WITHOUT_DLC: u32 = 1 << 1;
 const SEAT_CAPS_KNOWN: u32 = SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC;
 
-/// The mod channels a grant can name, by built-in name; the bit is the index. The developer menu has no bit.
-pub const SEAT_CHANNELS: [&str; 7] = [
+/// Channels a grant can name, bit = index; `dev-menu` (bit 7) is opt-in by policy, not a default.
+pub const SEAT_CHANNELS: [&str; 8] = [
     "core-wide-states",
     "player-pages",
     "stash-send",
@@ -23,6 +23,7 @@ pub const SEAT_CHANNELS: [&str; 7] = [
     "vendor-refresh",
     "belt-refill",
     "combat-telemetry",
+    "dev-menu",
 ];
 pub const SEAT_CHANNELS_KNOWN: u32 = (1 << SEAT_CHANNELS.len()) - 1;
 
