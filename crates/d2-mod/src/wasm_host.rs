@@ -60,7 +60,7 @@
 //!   success or negative error.
 //! - `query_monsters_and_corpses(out_ptr: i32, out_cap: i32) -> i32`
 //!   Returns the byte length (when `out_cap == 0`) or writes the canonical binary world-unit list
-//!   (`[abi_ver=1][count: u16 LE]` + `count` × 24-byte LE [`crate::WorldUnitSnapshot`] records)
+//!   (`[abi_ver=1][count: u16 LE]` + `count` Ã— 24-byte LE [`crate::WorldUnitSnapshot`] records)
 //!   into `out_ptr`.
 //! - `set_corpse_airborne(unit_id: u32, airborne: i32) -> i32`
 //!   Sets (`!= 0`) or clears (`0`) the authoritative airborne state on a dead monster corpse.
@@ -299,8 +299,8 @@ struct WasmRuntime {
     invoke: Option<TypedFunc<(u32, i32, i32), i64>>,
     on_net_message: Option<TypedFunc<(u32, u32, i32, i32), i32>>,
     on_packet: Option<TypedFunc<(i32, u32, u32, i32, i32), i32>>,
-    /// Set by the first guest trap; a trapped instance is never entered again.
-    stopped: bool,
+    // Includes failed initialization, guest traps and normal shutdown. Queued calls must skip all three.
+    retired: bool,
 }
 
 impl WasmRuntime {
@@ -309,8 +309,18 @@ impl WasmRuntime {
     /// A trap leaves the guest mid-function: the shadow stack pointer is never restored and locks held by the guest
     /// stay held, so the next call fails with a misleading out-of-bounds trap or `unreachable`.
     fn stop_after_trap(&mut self) {
-        self.stopped = true;
+        self.retired = true;
         self.store.data().hooks.deregister_plugin(self.plugin_id.as_str());
+    }
+
+    fn release_buffer(&mut self, ptr: i32, len: i32) -> Result<(), String> {
+        if let Some(dealloc) = self.dealloc {
+            self.store.set_fuel(self.limits.cleanup_fuel).map_err(|e| e.to_string())?;
+            if let Err(e) = dealloc.call(&mut self.store, (ptr, len)) {
+                return Err(self.trapped("d2r_mod_dealloc", e));
+            }
+        }
+        Ok(())
     }
 
     fn sync_context(&mut self, ctx: &ModContext) {
@@ -330,7 +340,7 @@ impl WasmRuntime {
         callback_id: u32,
         payload_json: &[u8],
     ) -> Result<SerializedHookOutcome, String> {
-        if self.stopped {
+        if self.retired {
             return Ok(SerializedHookOutcome::Unchanged(HookFlow::Continue));
         }
         let Some(invoke) = self.invoke else {
@@ -376,10 +386,7 @@ impl WasmRuntime {
             Err(e) => return Err(self.trapped("d2r_mod_invoke", e)),
         };
 
-        if let Some(dealloc) = self.dealloc {
-            let _ = self.store.set_fuel(self.limits.cleanup_fuel);
-            let _ = dealloc.call(&mut self.store, (in_ptr, payload_len));
-        }
+        self.release_buffer(in_ptr, payload_len)?;
 
         if ret == 0 {
             return Ok(SerializedHookOutcome::Unchanged(HookFlow::Continue));
@@ -413,10 +420,7 @@ impl WasmRuntime {
                 .map_err(|e| format!("failed to read return payload from wasm memory: {e}"))?;
         }
 
-        if let Some(dealloc) = self.dealloc {
-            let _ = self.store.set_fuel(self.limits.cleanup_fuel);
-            let _ = dealloc.call(&mut self.store, (out_ptr as i32, out_len as i32));
-        }
+        self.release_buffer(out_ptr as i32, out_len as i32)?;
 
         let flow = if cancel {
             HookFlow::Cancel
@@ -435,7 +439,10 @@ impl WasmRuntime {
         channel_id: u16,
         payload: &[u8],
     ) -> ModResult<()> {
-        let Some(on_net_message) = self.on_net_message.filter(|_| !self.stopped) else {
+        if self.retired {
+            return Ok(());
+        }
+        let Some(on_net_message) = self.on_net_message else {
             return Ok(());
         };
         if payload.len() > MAX_MOD_MESSAGE_PAYLOAD || payload.len() > self.limits.max_memory_bytes {
@@ -477,11 +484,8 @@ impl WasmRuntime {
             Err(e) => return Err(self.trapped_error("d2r_mod_on_net_message", e)),
         };
 
-        if payload_len > 0
-            && let Some(dealloc) = self.dealloc
-        {
-            let _ = self.store.set_fuel(self.limits.cleanup_fuel);
-            let _ = dealloc.call(&mut self.store, (in_ptr, payload_len));
+        if payload_len > 0 {
+            self.release_buffer(in_ptr, payload_len).map_err(ModError::Wasm)?;
         }
         if ret < 0 {
             return Err(ModError::Wasm(format!(
@@ -499,7 +503,10 @@ impl WasmRuntime {
         opcode: u8,
         packet_bin: &mut Vec<u8>,
     ) -> ModResult<PacketVerdict> {
-        let Some(on_packet) = self.on_packet.filter(|_| !self.stopped) else {
+        if self.retired {
+            return Ok(PacketVerdict::Allow);
+        }
+        let Some(on_packet) = self.on_packet else {
             return Ok(PacketVerdict::Allow);
         };
         if packet_bin.len() > MAX_MOD_PACKET_BIN || packet_bin.len() > self.limits.max_memory_bytes
@@ -545,11 +552,8 @@ impl WasmRuntime {
             Err(e) => return Err(self.trapped_error("d2r_mod_on_packet", e)),
         };
 
-        if bin_len > 0
-            && let Some(dealloc) = self.dealloc
-        {
-            let _ = self.store.set_fuel(self.limits.cleanup_fuel);
-            let _ = dealloc.call(&mut self.store, (in_ptr, bin_len));
+        if bin_len > 0 {
+            self.release_buffer(in_ptr, bin_len).map_err(ModError::Wasm)?;
         }
 
         match PacketVerdict::from_abi(ret) {
@@ -1278,7 +1282,7 @@ impl ModPlugin for WasmPlugin {
             invoke,
             on_net_message,
             on_packet,
-            stopped: false,
+            retired: false,
         }));
 
         {
@@ -1288,7 +1292,7 @@ impl ModPlugin for WasmPlugin {
                 .set_fuel(self.limits.init_fuel)
                 .map_err(|e| ModError::Wasm(format!("failed to set init fuel: {e}")))?;
             if let Err(err) = init.call(&mut rt.store, ()) {
-                rt.stopped = true;
+                rt.retired = true;
                 drop(rt);
                 self.c2s_mask.store(self.metadata.c2s_opcodes);
                 self.s2c_mask.store(self.metadata.s2c_opcodes);
@@ -1312,12 +1316,12 @@ impl ModPlugin for WasmPlugin {
     fn on_disable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
         if let Some(rt_arc) = self.runtime.take() {
             let res = lock_wasm_runtime(&rt_arc).map(|mut rt| {
-                if let Some(shutdown) = rt.shutdown.filter(|_| !rt.stopped) {
+                if let Some(shutdown) = rt.shutdown.filter(|_| !rt.retired) {
                     let cleanup_fuel = rt.limits.cleanup_fuel;
                     let _ = rt.store.set_fuel(cleanup_fuel);
                     let _ = shutdown.call(&mut rt.store, ());
                 }
-                rt.stopped = true;
+                rt.retired = true;
             });
             self.c2s_mask.store(self.metadata.c2s_opcodes);
             self.s2c_mask.store(self.metadata.s2c_opcodes);
