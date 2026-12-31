@@ -45,6 +45,10 @@ fn replies() -> Vec<(DeviceReply, Vec<u8>)> {
             DeviceReply::Announced { forms: 1, mod_channels: 0x8000_0001, nonce: NONCE },
             cat(&[&[1, 0x80], &[1, 0, 0, 0], &[1, 0, 0, 0x80], &NONCE]),
         ),
+        (
+            DeviceReply::Announced { forms: 3, mod_channels: 0, nonce: NONCE },
+            cat(&[&[1, 0x80], &[3, 0, 0, 0], &[0; 4], &NONCE]),
+        ),
         (DeviceReply::Bound, vec![1, 0x81]),
         (
             DeviceReply::Refused { reason: DeviceRefusal::Disabled, next_nonce: None },
@@ -124,16 +128,19 @@ fn values_outside_the_rules_are_refused_in_both_directions() {
 
     for bad in [
         DeviceReply::Announced { forms: 0, mod_channels: 0, nonce: NONCE },
-        DeviceReply::Announced { forms: 3, mod_channels: 0, nonce: NONCE },
+        DeviceReply::Announced { forms: 7, mod_channels: 0, nonce: NONCE },
+        DeviceReply::Announced { forms: 2, mod_channels: 0, nonce: NONCE },
         DeviceReply::Announced { forms: 1, mod_channels: 0, nonce: [0; 32] },
         DeviceReply::Refused { reason: DeviceRefusal::BadProof, next_nonce: Some([0; 32]) },
     ] {
         assert!(bad.to_body().is_err(), "{bad:?}");
     }
     assert!(DeviceReply::from_body(&cat(&[&[1, 0x80, 1, 0, 0, 0], &[0; 4], &[0; 32]])).is_err(), "zero nonce");
+    // The layout can only bound the range, so class 7 alone is refused by the codec only.
+    assert!(DeviceReply::from_body(&cat(&[&[1, 0x80, 2, 0, 0, 0], &[0; 4], &NONCE])).is_err(), "class 7 alone");
     let bodies: [Vec<u8>; 5] = [
         cat(&[&[1, 0x80, 0, 0, 0, 0], &[0; 4], &NONCE]),
-        cat(&[&[1, 0x80, 3, 0, 0, 0], &[0; 4], &NONCE]),
+        cat(&[&[1, 0x80, 7, 0, 0, 0], &[0; 4], &NONCE]),
         cat(&[&[1, 0x82, 0, 0, 0, 0], &NONCE]),
         cat(&[&[1, 0x82, 6, 0, 0, 0], &NONCE]),
         cat(&[&[1, 0x82, 13, 0, 0, 0], &NONCE]),

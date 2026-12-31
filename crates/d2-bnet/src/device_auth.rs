@@ -18,7 +18,9 @@ pub const DEVICE_AUTH_VERSION: u8 = 1;
 pub const CLIENT_114D: u8 = 1;
 /// `forms`: the side knows version 2 tickets and the seat proofs that belong to them.
 pub const FORM_SEAT_TICKETS_V2: u32 = 1;
-const FORMS_KNOWN: u32 = FORM_SEAT_TICKETS_V2;
+/// `forms`: the side knows class 7 seats; only valid together with [`FORM_SEAT_TICKETS_V2`].
+pub const FORM_CLASS7: u32 = 1 << 1;
+const FORMS_KNOWN: u32 = FORM_SEAT_TICKETS_V2 | FORM_CLASS7;
 
 const SIGNATURE_LEN: usize = 64;
 
@@ -184,7 +186,7 @@ impl fmt::Debug for DeviceReply {
 }
 
 fn check_announced(forms: u32, nonce: &[u8; 32]) -> WireResult<()> {
-    if forms == 0 || forms & !FORMS_KNOWN != 0 {
+    if forms & FORM_SEAT_TICKETS_V2 == 0 || forms & !FORMS_KNOWN != 0 {
         return invalid("forms");
     }
     if *nonce == [0; 32] {
@@ -235,5 +237,38 @@ impl Body for DeviceReply {
             }
             _ => return invalid("kind"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONCE: [u8; 32] = [0xf3; 32];
+
+    fn announced_body(forms: u32) -> Vec<u8> {
+        [&[1, 0x80][..], &forms.to_le_bytes(), &[0; 4], &NONCE].concat()
+    }
+
+    #[test]
+    fn class7_form_round_trips_with_v2() {
+        let forms = FORM_SEAT_TICKETS_V2 | FORM_CLASS7;
+        let reply = DeviceReply::Announced { forms, mod_channels: 0, nonce: NONCE };
+        assert_eq!(reply.to_body().unwrap(), announced_body(3));
+        assert_eq!(DeviceReply::from_body(&announced_body(3)).unwrap(), reply);
+    }
+
+    #[test]
+    fn class7_form_alone_is_refused() {
+        let reply = DeviceReply::Announced { forms: FORM_CLASS7, mod_channels: 0, nonce: NONCE };
+        assert!(reply.to_body().is_err());
+        assert!(DeviceReply::from_body(&announced_body(2)).is_err());
+    }
+
+    #[test]
+    fn an_announcement_keeps_unknown_forms() {
+        let request = DeviceRequest::Announce { forms: 0x8000_0007, mod_channels: 0 };
+        let body = request.to_body().unwrap();
+        assert_eq!(DeviceRequest::from_body(&body).unwrap(), request);
     }
 }

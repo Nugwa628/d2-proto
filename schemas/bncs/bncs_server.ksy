@@ -548,7 +548,7 @@ types:
         type: u4
         valid:
           min: 1
-          max: 1
+          max: 3
       - id: mod_channels
         type: u4
       - id: nonce

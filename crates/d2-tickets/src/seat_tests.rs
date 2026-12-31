@@ -177,7 +177,7 @@ fn grants_outside_the_rules_are_refused_by_both_directions() {
         ("reserved", &|b| b[2] = 1),
         ("reserved high", &|b| b[3] = 1),
         ("not classic", &|b| b[4] &= !1),
-        ("unknown capability", &|b| b[4] |= 4),
+        ("unknown capability", &|b| b[4] |= 8),
         ("unknown capability high", &|b| b[7] |= 0x80),
         ("unknown channel", &|b| b[9] |= 1),
         ("unknown channel high", &|b| b[11] |= 0x80),

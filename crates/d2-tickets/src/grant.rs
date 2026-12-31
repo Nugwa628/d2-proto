@@ -10,9 +10,11 @@ pub const SEAT_GRANT_LEN: usize = 48;
 
 /// The seat plays with the 1.14d client. Set in every grant: a native seat has no grant.
 pub const SEAT_CAP_CLASSIC_114D: u32 = 1;
-/// The player may sit in an edition 3 game without the entitlement; never as class 7.
+/// The player may sit in an edition 3 game without the entitlement; class 7 also needs [`SEAT_CAP_CLASS7`].
 pub const SEAT_CAP_EDITION3_WITHOUT_DLC: u32 = 1 << 1;
-const SEAT_CAPS_KNOWN: u32 = SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC;
+/// The seat may play class 7; needs [`SEAT_CAP_EDITION3_WITHOUT_DLC`].
+pub const SEAT_CAP_CLASS7: u32 = 1 << 2;
+const SEAT_CAPS_KNOWN: u32 = SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC | SEAT_CAP_CLASS7;
 
 /// Channels a grant can name, bit = index; `dev-menu` (bit 7) is opt-in by policy, not a default.
 pub const SEAT_CHANNELS: [&str; 8] = [
@@ -120,6 +122,7 @@ impl SeatGrant {
             || caps.flags & SEAT_CAP_CLASSIC_114D == 0
             || caps.mod_channels & !SEAT_CHANNELS_KNOWN != 0
             || self.entitlements != 0
+            || (caps.flags & SEAT_CAP_CLASS7 != 0 && caps.flags & SEAT_CAP_EDITION3_WITHOUT_DLC == 0)
         {
             return Err(TicketError::BadGrant);
         }
@@ -164,5 +167,50 @@ impl SeatGrant {
     pub fn session_key(&self) -> &[u8; 32] {
         let SeatProofKind::SessionKey(key) = &self.proof;
         key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Ed25519 base point, a valid key that is not of small order.
+    const KEY: [u8; 32] = {
+        let mut key = [0x66; 32];
+        key[0] = 0x58;
+        key
+    };
+
+    fn grant(flags: u32) -> SeatGrant {
+        SeatGrant {
+            principal: Principal::Classic,
+            proof: SeatProofKind::SessionKey(KEY),
+            capabilities: SeatCapabilities { flags, mod_channels: 0x6e },
+            entitlements: 0,
+        }
+    }
+
+    fn wire(flags: u8) -> Vec<u8> {
+        [&[2, 2, 0, 0, flags, 0, 0, 0, 0x6e, 0, 0, 0, 0, 0, 0, 0][..], &KEY].concat()
+    }
+
+    #[test]
+    fn class7_cap_needs_edition3() {
+        let alone = grant(SEAT_CAP_CLASSIC_114D | SEAT_CAP_CLASS7);
+        assert_eq!(alone.encode(), Err(TicketError::BadGrant));
+        assert_eq!(SeatGrant::decode(&wire(5).try_into().unwrap()), Err(TicketError::BadGrant));
+
+        let both = grant(SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC | SEAT_CAP_CLASS7);
+        assert_eq!(both.encode().unwrap().to_vec(), wire(7));
+        assert_eq!(SeatGrant::decode(&wire(7).try_into().unwrap()), Ok(both));
+    }
+
+    #[test]
+    fn a_grant_without_class7_has_the_old_bytes() {
+        for flags in [SEAT_CAP_CLASSIC_114D, SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC] {
+            let bytes = wire(flags as u8);
+            assert_eq!(grant(flags).encode().unwrap().to_vec(), bytes);
+            assert_eq!(SeatGrant::decode(&bytes.try_into().unwrap()), Ok(grant(flags)));
+        }
     }
 }

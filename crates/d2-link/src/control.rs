@@ -55,6 +55,8 @@ pub mod frame_type {
 /// A bit of [`Hello::edition_mask`] that is no edition: the node takes `ClassicSeatOffer` and sends `SeatTakeDevice`.
 /// Older hubs only test the mask against their own editions and so ignore it.
 pub const EDITION_MASK_CLASSIC_SEATS: u16 = 0x8000;
+/// Set in `Hello.edition_mask` by a node that takes class 7 classic seats; counts only with [`EDITION_MASK_CLASSIC_SEATS`].
+pub const EDITION_MASK_CLASSIC_CLASS7: u16 = 0x4000;
 
 /// The `Request.kind` the gateway uses to ask a node to create a game; the payload is a [`CreateGameRequest`].
 pub const REQUEST_KIND_CREATE_GAME: u16 = 1;
@@ -328,7 +330,7 @@ pub struct Hello {
     pub protocol: u32,
     pub data_hash: [u8; 32],
     pub manifest: [u8; 32],
-    /// Edition bits, and [`EDITION_MASK_CLASSIC_SEATS`].
+    /// Edition bits, [`EDITION_MASK_CLASSIC_SEATS`] and [`EDITION_MASK_CLASSIC_CLASS7`].
     pub edition_mask: u16,
     pub boot_id: [u8; 16],
     pub hello_nonce: [u8; 16],
@@ -347,9 +349,14 @@ impl Hello {
         self.edition_mask & EDITION_MASK_CLASSIC_SEATS != 0
     }
 
+    /// Whether the node also takes class 7 on its classic seats.
+    pub fn accepts_classic_class7(&self) -> bool {
+        self.accepts_classic_seats() && self.edition_mask & EDITION_MASK_CLASSIC_CLASS7 != 0
+    }
+
     /// The edition bits alone.
     pub fn editions(&self) -> u16 {
-        self.edition_mask & !EDITION_MASK_CLASSIC_SEATS
+        self.edition_mask & !(EDITION_MASK_CLASSIC_SEATS | EDITION_MASK_CLASSIC_CLASS7)
     }
 
     fn put(&self, w: &mut Writer) -> LinkResult<()> {
@@ -2253,6 +2260,15 @@ mod tests {
         let editions = hello.edition_mask;
         assert_eq!(hello.editions(), editions);
         hello.edition_mask |= EDITION_MASK_CLASSIC_SEATS;
+        assert!(hello.accepts_classic_seats());
+        assert_eq!(hello.editions(), editions);
+        assert!(!hello.accepts_classic_class7());
+        hello.edition_mask = editions | EDITION_MASK_CLASSIC_CLASS7;
+        assert!(!hello.accepts_classic_class7());
+        assert!(!hello.accepts_classic_seats());
+        assert_eq!(hello.editions(), editions);
+        hello.edition_mask = editions | 0xC000;
+        assert!(hello.accepts_classic_class7());
         assert!(hello.accepts_classic_seats());
         assert_eq!(hello.editions(), editions);
         let bytes = ControlFrame::Hello(hello.clone()).encode().unwrap();

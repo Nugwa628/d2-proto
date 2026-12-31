@@ -29,9 +29,9 @@ pub use device::{
 };
 pub use error::{KeyError, ReplayError, TicketError};
 pub use grant::{
-    Principal, SEAT_CAP_CLASSIC_114D, SEAT_CAP_EDITION3_WITHOUT_DLC, SEAT_CHANNELS,
-    SEAT_CHANNELS_KNOWN, SEAT_GRANT_LEN, SeatCapabilities, SeatGrant, SeatProofKind,
-    seat_channel_bit,
+    Principal, SEAT_CAP_CLASS7, SEAT_CAP_CLASSIC_114D, SEAT_CAP_EDITION3_WITHOUT_DLC,
+    SEAT_CHANNELS, SEAT_CHANNELS_KNOWN, SEAT_GRANT_LEN, SeatCapabilities, SeatGrant,
+    SeatProofKind, seat_channel_bit,
 };
 pub use keys::{KeyRing, KeyState, PublicKeyEntry, SigningKeyPair, VerifierKeys};
 pub use replay::ReplayCache;

@@ -2340,7 +2340,7 @@ impl DeviceAuthAnnounced {
         {
             let e = r.int(4)? as u32;
             if !((e as i64) >= 1i64) { return Err(Error::new(ErrorKind::Invalid, "forms: not valid (min)")); }
-            if !((e as i64) <= 1i64) { return Err(Error::new(ErrorKind::Invalid, "forms: not valid (max)")); }
+            if !((e as i64) <= 3i64) { return Err(Error::new(ErrorKind::Invalid, "forms: not valid (max)")); }
             v_forms = e;
         }
         let mut v_mod_channels: u32 = Default::default();
